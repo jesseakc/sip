@@ -217,4 +217,3 @@ type = "ui"
 [marketplace]
 category = "ui"
 tags = ["official", "web", "nextjs", "administration"]
-homepage = "https://github.com/jesseakc/sip"

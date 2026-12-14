@@ -21,6 +21,52 @@ Migrations are prefixed with a timestamp and should be named descriptively:
 - `0001_create_organization_table.sql`
 - `0002_create_user_and_rbac.sql`
 
+## Removed migrations: 004 and 011
+
+Two migrations were deleted from this directory:
+
+- `004_seed_data.sql` created a demo organization (`Acme Manufacturing`, slug
+  `acme-manufacturing`, fixed UUID `00000000-0000-0000-0000-000000000001`) with
+  seeded users, assets and work orders.
+- `011_remove_demo_seed_data.sql` existed only to undo the seed.
+
+The seed was demo data with fake credentials; a public repository must not ship
+either. Migration numbers **004 and 011 are intentionally skipped** and must
+never be reused.
+
+### Fresh installs
+
+Nothing to do: `sqlx migrate run` applies 001-003, 005-010 and 012-014 in order
+and the database starts empty. There is no seeded account; create the first
+administrator with `POST /api/v1/auth/bootstrap`, using the token configured in
+`security.bootstrap_token` and sent as the `x-bootstrap-token` header.
+
+### Existing databases (upgrade plan)
+
+SQLx records a checksum per applied migration in `_sqlx_migrations`. A database
+that already applied 004 (or 011) will make `sqlx migrate run` refuse because
+the files are no longer in this directory. Choose one of:
+
+1. **Recreate the database (recommended for demo/local installs).** Stop the
+   stack, discard the Postgres volume (`docker compose down -v`), start again so
+   the remaining migrations run against an empty database, then bootstrap the
+   first administrator.
+2. **Keep existing data.** Back up the database first, then remove the stale
+   migration records inside a transaction:
+
+   ```sql
+   BEGIN;
+   DELETE FROM _sqlx_migrations WHERE version IN (4, 11);
+   COMMIT;
+   ```
+
+   `sqlx migrate run` will then treat 004 and 011 as absent from both sides and
+   apply any later migrations normally. The seeded demo organization is **not**
+   deleted automatically; if it exists and should be removed, delete the
+   organization with id `00000000-0000-0000-0000-000000000001` (and its
+   tenant-scoped rows) as a separate, reviewed operation after the backup.
+   Existing databases that never ran 004/011 need no action.
+
 ## Policies
 
 - Migrations must be immutable after merge. If a change is needed, create a new migration.

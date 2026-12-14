@@ -22,7 +22,7 @@ teams responsible for keeping equipment running.
 You need Git, Docker, and Docker Compose v2.
 
 ```bash
-git clone https://github.com/jesseakc/sip.git
+git clone https://github.com/OWNER/sip.git
 cd sip
 cp .env.example .env
 docker compose up -d --build

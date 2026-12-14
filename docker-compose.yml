@@ -61,8 +61,10 @@ services:
       sh -c "ollama serve & sleep 5 && ollama pull llama3.1:8b && wait"
     ports:
       - "11434:11434"
+    environment:
+      OLLAMA_MODELS: /data/ollama
     volumes:
-      - ollama_data:/root/.ollama
+      - ollama_data:/data/ollama
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:11434/api/tags || exit 1"]
       interval: 30s
@@ -86,10 +88,10 @@ services:
       - ./Sip.toml:/app/Sip.toml:ro
     environment:
       # Environment
-      SIP_ENV: ${SIP_ENV:-local}
+      SIP_ENV: ${SIP_ENV:?set SIP_ENV in .env (cp .env.example .env)}
 
       # Database
-      SIP_DATABASE__URL: postgres://sip:sip@postgres:5432/sip
+      SIP_DATABASE__URL: postgres://${POSTGRES_USER:-sip}:${POSTGRES_PASSWORD:-sip}@postgres:5432/sip
 
       # Redis
       SIP_REDIS__URL: redis://redis:6379
@@ -101,7 +103,7 @@ services:
       SIP_OBJECT_STORAGE__BUCKET: sip-documents
 
       # Auth
-      SIP_AUTH__JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret-for-local-testing-only}
+      SIP_AUTH__JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (cp .env.example .env)}
 
       # Server
       SIP_SERVER__PORT: 8000
@@ -109,10 +111,10 @@ services:
       # AI — default to Ollama for demo mode
       # Set SIP_AI__ENABLED=false to disable AI entirely
       # Set SIP_AI__PROVIDER=openai and SIP_AI__OPENAI__API_KEY=... for hosted mode
-      SIP_AI__ENABLED: ${SIP_AI_ENABLED:-false}
-      SIP_AI__PROVIDER: ${SIP_AI_PROVIDER:-disabled}
+      SIP_AI__ENABLED: ${SIP_AI_ENABLED:?set SIP_AI_ENABLED in .env}
+      SIP_AI__PROVIDER: ${SIP_AI_PROVIDER:?set SIP_AI_PROVIDER in .env}
       SIP_AI__OLLAMA__URL: http://ollama:11434
-      SIP_AI__OLLAMA__MODEL: ${SIP_OLLAMA_MODEL:-llama3.1:8b}
+      SIP_AI__OLLAMA__MODEL: ${SIP_OLLAMA_MODEL:?set SIP_OLLAMA_MODEL in .env}
     depends_on:
       postgres:
         condition: service_healthy
@@ -132,7 +134,7 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.api
-    command: sh -c "sqlx migrate run --database-url postgres://sip:sip@postgres:5432/sip"
+    command: sh -c "sqlx migrate run --database-url postgres://${POSTGRES_USER:-sip}:${POSTGRES_PASSWORD:-sip}@postgres:5432/sip"
     depends_on:
       postgres:
         condition: service_healthy

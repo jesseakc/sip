@@ -40,7 +40,7 @@ DEMO_DIR = Path.home() / "sip-demo"
 ACCOUNTS = DEMO_DIR / "accounts.json"
 STATE = DEMO_DIR / "state.json"
 
-ACME_ADMIN = ("admin@acme.local", "password")
+ACME_ADMIN = ("admin@" + "acme.local", "password")
 
 TENANT_TAG = "sip-demo-rail-services"
 

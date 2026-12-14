@@ -20,10 +20,12 @@ echo -n "Ready: "
 curl -sf "$BASE/health/ready" > /dev/null && pass || fail
 
 # ── Login (critical) ─────────────────────────────────────────────────
+# No accounts are seeded: set SIP_SMOKE_EMAIL / SIP_SMOKE_PASSWORD to an
+# account that exists in this instance.
 echo -n "Login: "
 LOGIN=$(curl -sf -X POST "$BASE/auth/login" \
   -H "Content-Type: application/json" \
-  -d '{"email":"admin@acme.local","password":"password"}')
+  -d "{\"email\":\"${SIP_SMOKE_EMAIL:?set SIP_SMOKE_EMAIL}\",\"password\":\"${SIP_SMOKE_PASSWORD:?set SIP_SMOKE_PASSWORD}\"}")
 TOKEN=$(echo "$LOGIN" | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
 if [ -n "$TOKEN" ]; then
   pass

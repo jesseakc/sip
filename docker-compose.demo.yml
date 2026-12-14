@@ -5,7 +5,7 @@
 # its own host ports. Nothing here touches another project's containers, volumes
 # or database.
 #
-#   cd /home/jesseakc/sip
+#   cd ~/sip
 #   SIP_BUILD_COMMIT=$(git rev-parse --short HEAD) sudo docker compose \
 #     -p sip-demo \
 #     --env-file ~/sip-demo/secrets.env \
@@ -75,11 +75,11 @@ services:
         # thrashing swap during the release build.
         CARGO_BUILD_JOBS: "2"
         # Build identity, surfaced at GET /api/v1/capabilities as build.commit.
-        SIP_BUILD_COMMIT: ${SIP_BUILD_COMMIT:-unknown}
+        SIP_BUILD_COMMIT: ${SIP_BUILD_COMMIT:?set SIP_BUILD_COMMIT in build.env or the --env-file}
     volumes: !override
       # Replaces the base file's mount. Carries no secrets; it exists to set the
       # CORS origin for this stack's frontend port.
-      - /home/jesseakc/sip-demo/demo.toml:/app/Sip.toml:ro
+      - ${SIP_DEMO_DIR:?set SIP_DEMO_DIR in the --env-file}/demo.toml:/app/Sip.toml:ro
     environment:
       SIP_ENV: local
 
@@ -104,12 +104,12 @@ services:
       # Providers are configured generically (api_key + base_url + model), so a
       # customer points SIP at whatever they use. Per-tenant provider config is
       # deliberately not built yet; this is the deployment-level setting.
-      SIP_AI__ENABLED: ${AI_ENABLED:-false}
-      SIP_AI__PROVIDER: ${AI_PROVIDER:-disabled}
+      SIP_AI__ENABLED: ${AI_ENABLED:?set AI_ENABLED in the --env-file}
+      SIP_AI__PROVIDER: ${AI_PROVIDER:?set AI_PROVIDER in the --env-file}
       SIP_AI__STREAMING_ENABLED: "true"
       SIP_AI__OPENAI__API_KEY: ${SIP_DEEPSEEK_API_KEY:-}
-      SIP_AI__OPENAI__BASE_URL: ${AI_BASE_URL:-https://api.deepseek.com/v1}
-      SIP_AI__OPENAI__MODEL: ${AI_MODEL:-deepseek-chat}
+      SIP_AI__OPENAI__BASE_URL: ${AI_BASE_URL:?set AI_BASE_URL in the --env-file}
+      SIP_AI__OPENAI__MODEL: ${AI_MODEL:?set AI_MODEL in the --env-file}
 
   # ── Frontend ─────────────────────────────────────────────────────────────
 
