@@ -7,7 +7,7 @@
 ## 1. Fresh Install
 
 ```bash
-git clone https://github.com/jesseakc/sip.git
+git clone https://github.com/OWNER/sip.git
 cd sip
 cp .env.example .env
 ```
@@ -32,10 +32,9 @@ Open http://localhost:3000 — SIP frontend should load.
 
 ## 4. Login
 
-| Role | Email | Password |
-|------|-------|----------|
-| Admin | admin@acme.local | password |
-| Manager | manager@acme.local | password |
+No accounts are seeded. On a fresh database, create the first administrator with
+`POST /api/v1/auth/bootstrap` (configure `security.bootstrap_token` and send it
+as the `x-bootstrap-token` header), then sign in at http://localhost:3000.
 
 ## 5. Run Preflight
 
@@ -107,9 +106,10 @@ Verify assets appear again. Then rollback again.
 ## 8. API-Only Migration Test
 
 ```bash
+# set SIP_EMAIL and SIP_PASSWORD to an account that exists in this instance
 TOKEN=$(curl -s -X POST http://localhost:8000/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"admin@acme.local","password":"password"}' | jq -r '.token')
+  -d "{\"email\":\"${SIP_EMAIL}\",\"password\":\"${SIP_PASSWORD}\"}" | jq -r '.token')
 
 # Create job
 JOB=$(curl -s -X POST http://localhost:8000/api/v1/migrations \

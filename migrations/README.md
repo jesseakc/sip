@@ -21,6 +21,59 @@ Migrations are prefixed with a timestamp and should be named descriptively:
 - `0001_create_organization_table.sql`
 - `0002_create_user_and_rbac.sql`
 
+## Removed migration: 004
+
+`004_seed_data.sql` created a demo organization (`Acme Manufacturing`, slug
+`acme-manufacturing`, fixed UUID `00000000-0000-0000-0000-000000000001`) with
+seeded users, assets and work orders. The seed was demo data with fake
+credentials; a public repository must not ship it, so **004 is intentionally
+skipped and its number must never be reused**.
+
+`011_remove_demo_seed_data.sql` remains as the forward cleanup migration. It
+deletes the seeded organization (if present) without touching any other tenant,
+and is a harmless no-op on a fresh database where 004 was never applied. It was
+updated in PR #1 to resolve deletion order at runtime; see
+[`docs/deployment/migration-recovery.md`](../docs/deployment/migration-recovery.md)
+for the approved-migration checksum reconciliation procedure.
+
+### Fresh installs
+
+Nothing to do: `sqlx migrate run` applies the remaining migrations in order
+(including 011, which finds nothing to delete) and the database starts empty.
+There is no seeded account; create the first administrator with
+`POST /api/v1/auth/bootstrap`, using the token configured in
+`security.bootstrap_token` and sent as the `x-bootstrap-token` header.
+
+### Existing databases (upgrade plan)
+
+SQLx records a checksum per applied migration in `_sqlx_migrations`. A database
+that already applied 004 will make `sqlx migrate run` refuse because the file is
+no longer in this directory. Choose one of:
+
+1. **Recreate the database (recommended for demo/local installs).** Stop the
+   stack, discard the Postgres volume (`docker compose down -v`), start again so
+   the remaining migrations run against an empty database, then bootstrap the
+   first administrator.
+2. **Keep existing data.** Back up the database first, then remove the stale
+   004 record inside a transaction:
+
+   ```sql
+   BEGIN;
+   DELETE FROM _sqlx_migrations WHERE version = 4;
+   COMMIT;
+   ```
+
+   `sqlx migrate run` will then treat 004 as absent from both sides and apply
+   011 (if it has not already run) plus any later migrations normally. The
+   seeded demo organization is **not** deleted by removing the row; 011 removes
+   it when applied, or delete the organization with id
+   `00000000-0000-0000-0000-000000000001` (and its tenant-scoped rows) as a
+   separate, reviewed operation after the backup. Existing databases that never
+   ran 004 need no action. If a database already applied an earlier revision of
+   a reviewed migration (for example 008 or 011), run
+   `scripts/reconcile-reviewed-migrations.sql` as described in
+   `docs/deployment/migration-recovery.md`.
+
 ## Policies
 
 - Migrations must be immutable after merge. If a change is needed, create a new migration.

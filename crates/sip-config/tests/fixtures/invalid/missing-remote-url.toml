@@ -1,0 +1,13 @@
+# Fixture: broken deployment — remote capability with no endpoint.
+#
+# `mode = "remote"` says "this capability is served by a hosted provider", but
+# no `remote_url` is declared, so there is nowhere to send the request. Loading
+# succeeds (the schema is well-formed); `validate_providers()` fails closed.
+#
+# Expected error: providers.search ... requires remote_url
+#
+# See docs/deployment/providers.md.
+
+[providers.search]
+mode = "remote"
+# @ref env SIP_SEARCH_PROVIDER_TOKEN

@@ -46,4 +46,3 @@ type = "ui"
 [marketplace]
 category = "ui"
 tags = ["testing", "harness", "migration", "observability"]
-homepage = "https://github.com/jesseakc/sip"

@@ -369,7 +369,7 @@
 ### Admin
 | # | Endpoint | Status |
 |---|----------|--------|
-| 81 | GET /admin/config/status | ✅ |
+| 81 | GET /api/v1/admin/config/status | ✅ |
 | 82 | GET /health | ✅ |
 | 83 | GET /health/ready | ✅ |
 | 84 | GET /capabilities | ✅ |

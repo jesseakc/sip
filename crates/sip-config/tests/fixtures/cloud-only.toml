@@ -1,0 +1,32 @@
+# Fixture: cloud-only deployment.
+#
+# Every capability is delegated to a hosted provider. Note that this file
+# declares *references* only (`env:NAME`), never a credential value: a credential
+# belongs in the environment or a mounted file, not in a file that gets baked
+# into an image and pasted into tickets.
+#
+# See docs/deployment/providers.md.
+
+[providers.ai]
+mode = "remote"
+remote_url = "https://ai.example.com/v1"
+# @ref env SIP_AI_PROVIDER_TOKEN
+required = true
+
+[providers.embeddings]
+mode = "remote"
+remote_url = "https://embeddings.example.com/v1"
+# @ref env SIP_EMBEDDINGS_PROVIDER_TOKEN
+
+[providers.search]
+mode = "remote"
+remote_url = "https://search.example.com"
+# @ref env SIP_SEARCH_PROVIDER_TOKEN
+
+# Documents shows the `file:` form, which is what a Docker/Kubernetes secret
+# mount looks like. The file next to this fixture stands in for the mount: only
+# the path is ever stored in the configuration, never the value.
+[providers.documents]
+mode = "remote"
+remote_url = "https://documents.example.com"
+# @ref file tests/fixtures/secrets/cloud-provider-token
