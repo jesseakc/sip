@@ -8,11 +8,13 @@ export default function LoginPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const { login } = useAuth();
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    setSubmitting(true);
     try {
       const res = await fetch(`${API_BASE}/auth/login`, {
         method: 'POST',
@@ -23,9 +25,11 @@ export default function LoginPage() {
       if (!res.ok) {
         throw new Error(data.error?.message || 'Login failed');
       }
-      login(data.token);
+      // Store token and redirect — AuthProvider will validate on next page load
+      localStorage.setItem('sip_token', data.token);
       window.location.href = '/';
     } catch (err: any) {
+      setSubmitting(false);
       setError(err.message);
     }
   }
@@ -58,14 +62,12 @@ export default function LoginPage() {
           </div>
           <button
             type="submit"
-            className="w-full bg-blue-600 text-white rounded-md px-4 py-2 hover:bg-blue-700"
+            disabled={submitting}
+            className="w-full bg-blue-600 text-white rounded-md px-4 py-2 hover:bg-blue-700 disabled:opacity-50"
           >
-            Sign In
+            {submitting ? 'Signing In...' : 'Sign In'}
           </button>
         </form>
-        <p className="mt-4 text-sm text-gray-500 text-center">
-          Demo: admin@acme.local / password
-        </p>
       </div>
     </div>
   );
