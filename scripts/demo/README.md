@@ -58,7 +58,7 @@ left the base bindings in place and collided with any already-running stack.
 ## First run
 
 ```bash
-cd /home/jesseakc/sip
+cd ~/sip
 
 # 0. Build the loadable fixture from the committed raw corpus, if absent.
 #    fixture/ is generated (not committed) because it is ~17 MB.
@@ -70,10 +70,10 @@ cd /home/jesseakc/sip
 # 2. Start the isolated stack. Needs an interactive sudo password, so run it from
 #    a real terminal. Records the build identity so the running revision can be
 #    confirmed later.
-printf 'SIP_BUILD_COMMIT=%s\n' "$(git rev-parse --short HEAD)" > /home/jesseakc/sip-demo/build.env
+printf 'SIP_BUILD_COMMIT=%s\n' "$(git rev-parse --short HEAD)" > ~/sip-demo/build.env
 sudo docker compose -p sip-demo \
-  --env-file /home/jesseakc/sip-demo/secrets.env \
-  --env-file /home/jesseakc/sip-demo/build.env \
+  --env-file ~/sip-demo/secrets.env \
+  --env-file ~/sip-demo/build.env \
   -f docker-compose.yml -f docker-compose.demo.yml \
   up -d --build 2>&1 | tee /tmp/sip-demo-up.log
 
@@ -87,8 +87,8 @@ sudo docker compose -p sip-demo \
 Validate the configuration without starting anything:
 
 ```bash
-cd /home/jesseakc/sip && docker compose -p sip-demo \
-  --env-file /home/jesseakc/sip-demo/secrets.env \
+cd ~/sip && docker compose -p sip-demo \
+  --env-file ~/sip-demo/secrets.env \
   -f docker-compose.yml -f docker-compose.demo.yml config
 ```
 
@@ -102,16 +102,16 @@ Data lives in this project's own named volumes (`sip-demo-postgres-data`,
 everything:
 
 ```bash
-cd /home/jesseakc/sip
+cd ~/sip
 
 # stop, keeping data
 sudo docker compose -p sip-demo \
-  --env-file /home/jesseakc/sip-demo/secrets.env \
+  --env-file ~/sip-demo/secrets.env \
   -f docker-compose.yml -f docker-compose.demo.yml stop
 
 # start again
 sudo docker compose -p sip-demo \
-  --env-file /home/jesseakc/sip-demo/secrets.env \
+  --env-file ~/sip-demo/secrets.env \
   -f docker-compose.yml -f docker-compose.demo.yml up -d
 ```
 

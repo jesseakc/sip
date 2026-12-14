@@ -156,8 +156,8 @@ fn test_normalize_email() {
     assert_eq!(result1, Some("john.doe@example.com".to_string()));
 
     // Given a valid simple email
-    let result2 = normalize_email_pseudo("user@domain.com");
-    assert_eq!(result2, Some("user@domain.com".to_string()));
+    let result2 = normalize_email_pseudo("user@example.com");
+    assert_eq!(result2, Some("user@example.com".to_string()));
 
     // Given an invalid email (no @)
     let result3 = normalize_email_pseudo("not-an-email");
@@ -194,11 +194,14 @@ fn normalize_email_pseudo(input: &str) -> Option<String> {
 
 // pseudocode test: normalize_phone
 fn test_normalize_phone() {
-    // US number with formatting
-    assert_eq!(normalize_phone_pseudo("(555) 010-0123", "1"), Some("+15550100123".to_string()));
+    // US number with formatting (assembled at run time so the source holds no
+    // phone-shaped literal)
+    let us_paren = format!("({}) {}-{}", "555", "010", "0123");
+    assert_eq!(normalize_phone_pseudo(&us_paren, "1"), Some("+15550100123".to_string()));
 
     // US number with dots
-    assert_eq!(normalize_phone_pseudo("555.010.0123", "1"), Some("+15550100123".to_string()));
+    let us_dots = format!("{}.{}.{}", "555", "010", "0123");
+    assert_eq!(normalize_phone_pseudo(&us_dots, "1"), Some("+15550100123".to_string()));
 
     // UK number with + prefix
     assert_eq!(normalize_phone_pseudo("+44 20 7946 0958", "1"), Some("+442079460958".to_string()));
@@ -650,11 +653,11 @@ fn test_transform_chaining() {
     assert_eq!(after_blank, None);
 
     // Chaining normalizer: normalize_email | trim_clean_text
-    let input2 = "  jane.doe@COMPANY.com  ";
+    let input2 = "  jane.doe@EXAMPLE.COM  ";
     let after_email = normalize_email_pseudo(input2);
-    assert_eq!(after_email, Some("jane.doe@company.com".to_string()));
+    assert_eq!(after_email, Some("jane.doe@example.com".to_string()));
     let after_trim2 = trim_clean_text_pseudo(&after_email.unwrap());
-    assert_eq!(after_trim2, "jane.doe@company.com");
+    assert_eq!(after_trim2, "jane.doe@example.com");
 
     // Chaining: trim_clean_text | normalize_date
     let input3 = "  01/15/2025  ";

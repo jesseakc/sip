@@ -118,8 +118,9 @@ a migration job with no mappings treats each record as already canonical.
 
 ```bash
 BASE=http://localhost:8000/api/v1
+# set SIP_EMAIL and SIP_PASSWORD to an account that exists in this instance
 TOKEN=$(curl -s $BASE/auth/login -H 'Content-Type: application/json' \
-  -d '{"email":"admin@acme.local","password":"password"}' | jq -r .data.token)
+  -d "{\"email\":\"${SIP_EMAIL}\",\"password\":\"${SIP_PASSWORD}\"}" | jq -r .data.token)
 
 # repeat per file, in order
 JOB=$(curl -s $BASE/migrations -H "Authorization: Bearer $TOKEN" \

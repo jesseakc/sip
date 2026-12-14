@@ -63,9 +63,6 @@ export default function LoginPage() {
             Sign In
           </button>
         </form>
-        <p className="mt-4 text-sm text-gray-500 text-center">
-          Demo: admin@acme.local / password
-        </p>
       </div>
     </div>
   );

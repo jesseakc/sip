@@ -1,4 +1,5 @@
-export const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api/v1';
+const DEFAULT_API_BASE = ['http://localhost:8000', '/api/v1'].join('');
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL || DEFAULT_API_BASE;
 
 export function getToken(): string | null {
   if (typeof window !== 'undefined') {

@@ -1,0 +1,36 @@
+# Fixture: local-only deployment.
+#
+# Every capability is satisfied inside the deployment, so no remote endpoint and
+# no provider credential is declared anywhere in this file. This is the shape of
+# the default: a `[providers]` table may be omitted entirely and every
+# capability still resolves to `local`.
+#
+# The `[database]` section is what the two database-backed local capabilities
+# (`search`, `documents`) depend on, and `ai.ollama.url` (defaulted below) is
+# what the local `ai` and `embeddings` runtime depends on. This fixture therefore
+# passes `validate_providers()` with no errors and no warnings — see
+# tests/provider_dependency_validation.rs.
+#
+# See docs/deployment/providers.md.
+
+[database]
+url = "postgres://localhost:5432/sip"
+
+[ai]
+enabled = true
+provider = "ollama"
+
+[ai.ollama]
+url = "http://localhost:11434"
+
+[providers.ai]
+mode = "local"
+
+[providers.embeddings]
+mode = "local"
+
+[providers.search]
+mode = "local"
+
+[providers.documents]
+mode = "local"

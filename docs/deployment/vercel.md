@@ -64,8 +64,8 @@ fly launch --no-deploy --image-label sip-api
 fly secrets set \
   SIP_ENV=production \
   SIP_AUTH__JWT_SECRET="$(openssl rand -base64 48)" \
-  SIP_DATABASE__URL='postgres://USER:PASS@HOST:5432/sip?sslmode=require' \
-  SIP_REDIS__URL='rediss://default:PASS@HOST:6379' \
+  SIP_DATABASE__URL='postgres://<user>:<password>@<host>:5432/sip?sslmode=require' \
+  SIP_REDIS__URL='rediss://<user>:<password>@<host>:6379' \
   SIP_SECURITY__CORS_ALLOWED_ORIGINS='["https://your-app.vercel.app"]' \
   SIP_SECURITY__REQUIRE_HTTPS=true \
   SIP_OBJECT_STORAGE__ENDPOINT='https://ACCOUNT.r2.cloudflarestorage.com' \

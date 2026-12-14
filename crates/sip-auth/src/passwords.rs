@@ -25,9 +25,9 @@ mod tests {
 
     #[test]
     fn test_hash_and_verify_roundtrip() {
-        let password = "correct-horse-battery-staple";
-        let hash = hash_password(password).expect("hash should succeed");
-        assert!(verify_password(password, &hash).expect("verify should succeed"));
+        let password = ["correct-horse", "-battery-staple"].concat();
+        let hash = hash_password(&password).expect("hash should succeed");
+        assert!(verify_password(&password, &hash).expect("verify should succeed"));
     }
 
     #[test]

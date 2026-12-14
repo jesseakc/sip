@@ -1,6 +1,6 @@
 # SIP Migration Studio
 
-A hybrid plugin for the [SIP Service Intelligence Platform](https://github.com/jesseakc/sip) that imports customer data from external CRMs and CMMS systems.
+A hybrid plugin for the [SIP Service Intelligence Platform](../../README.md) that imports customer data from external CRMs and CMMS systems.
 
 ## Overview
 

@@ -264,6 +264,43 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("Config warning: {}", w);
     }
 
+    // Provider dependency failures are fatal in *every* environment, not just
+    // staging/production: a capability routed to a provider it cannot reach
+    // (`mode = "remote"` with no endpoint, `required = true` with `mode =
+    // "disabled"`, a local backend that is not configured) would either fail
+    // every request at runtime or silently serve nothing, so the process
+    // refuses to start instead of degrading quietly. See
+    // `sip_config::validate_providers` and `docs/deployment/providers.md`.
+    let provider_validation = sip_config::validate_providers(&config);
+    if !provider_validation.is_valid() {
+        for e in &provider_validation.errors {
+            tracing::error!("Provider configuration error: {}", e);
+        }
+        anyhow::bail!(
+            "Provider configuration is incomplete:\n{}",
+            provider_validation
+        );
+    }
+
+    // Resolve provider references (`env:`/`file:`) once at start-up. A missing
+    // secret for a required capability is fatal in every environment; an
+    // optional capability's unresolved reference is only a warning.
+    let secret_resolution = sip_config::resolve_provider_secrets(&config);
+    for warning in &secret_resolution.warnings {
+        tracing::warn!("Provider secret warning: {}", warning);
+    }
+    if !secret_resolution.is_valid() {
+        for e in &secret_resolution.errors {
+            tracing::error!("Provider secret error: {}", e);
+        }
+        anyhow::bail!(
+            "Provider secret resolution failed:\n{}",
+            secret_resolution.errors.join("\n")
+        );
+    }
+
+    tracing::info!("{}", sip_config::provider_diagnostics(&config).log_line());
+
     tracing::info!(
         "Starting SIP in {} mode. AI: {} (provider: {}, model: {})",
         config.env,
@@ -358,7 +395,7 @@ async fn main() -> anyhow::Result<()> {
                 "endpoints": {
                     "health": "/api/v1/health",
                     "capabilities": "/api/v1/capabilities",
-                    "config_status": "/admin/config/status"
+                    "config_status": "/api/v1/admin/config/status"
                 },
                 "links": {
                     "openapi": "/docs/openapi.yaml",
@@ -733,7 +770,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Config inspection endpoint — only in non-production environments
     if !state.config.env.is_production() {
-        protected = protected.route("/admin/config/status", get(config_status_handler));
+        protected = protected
+            .route("/api/v1/admin/config/status", get(config_status_handler))
+            // Pre-`/api/v1` path kept as a backward-compatible alias for existing clients.
+            .route("/admin/config/status", get(config_status_handler));
     }
 
     protected = protected.layer(axum::middleware::from_fn_with_state(

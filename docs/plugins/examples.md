@@ -231,7 +231,7 @@ name = "Work Order Created → Slack"
 description = "Posts a message to Slack when a new work order is created."
 event = "work_order.created"
 url = "https://hooks.slack.com/services/..."
-secret_env = "SLACK_WEBHOOK_SECRET"
+secret_env = "<ENV_VAR>"
 
 [[backend.mcp_tools]]
 id = "search_work_orders_by_asset"
