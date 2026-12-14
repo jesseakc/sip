@@ -9,10 +9,11 @@ You need Git, Docker, Docker Compose v2, and enough memory to build the Rust API
 and Next.js frontend. Local AI needs additional memory. The setup-token example
 below also uses OpenSSL.
 
-Fresh installations have no demo accounts or customer records: the demo seed
-migration was removed (see [`migrations/README.md`](migrations/README.md) for the
-upgrade plan on a database that already applied it). The old shared demo
-credentials no longer apply.
+Fresh installations have no demo accounts or customer records: the 004 demo seed
+migration was removed, while migration 011 remains as a safe forward cleanup for
+a database that already applied it (see
+[`migrations/README.md`](migrations/README.md) for the upgrade plan). The old
+shared demo credentials no longer apply.
 
 ## Start SIP
 

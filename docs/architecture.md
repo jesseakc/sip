@@ -503,10 +503,12 @@ password on this machine), so:
 - Whether the seeded demo hash matches its documented password — it does **not**; see below
 
 **Known defects I found while tracing this**
-- The demo seed (`004_seed_data.sql`) and its cleanup migration (`011`) were removed:
-  a fresh database now starts empty and the operator creates their own accounts.
-  The upgrade path for a database that already applied them is in
-  [`migrations/README.md`](../migrations/README.md).
+- The demo seed (`004_seed_data.sql`) was removed: a fresh database starts empty
+  and the operator creates their own accounts. The forward cleanup migration
+  (`011_remove_demo_seed_data.sql`) remains and deletes the old demo tenant when
+  present without touching other tenants. The upgrade path is in
+  [`migrations/README.md`](../migrations/README.md) and
+  [`docs/deployment/migration-recovery.md`](deployment/migration-recovery.md).
 - `locations.geo` (JSONB) was never selected, so coordinates were always null until
   typed columns were added.
 - Create work order used `RETURNING *`, which returned raw `NUMERIC` that could not
