@@ -25,15 +25,16 @@ PostgreSQL needs `uuid-ossp`, `vector`, `ltree`, and `pg_trgm`; PostGIS is not r
 
 ```bash
 cargo install sqlx-cli --no-default-features --features postgres,rustls
-sqlx migrate run --database-url postgres://sip:sip@localhost:5432/sip
-export SIP_DATABASE__URL=postgres://sip:sip@localhost:5432/sip
+# substitute your local PostgreSQL credentials for <user> and <password>
+sqlx migrate run --database-url postgres://<user>:<password>@localhost:5432/sip
+export SIP_DATABASE__URL=postgres://<user>:<password>@localhost:5432/sip
 cargo run -p sip-api
 ```
 
 Use an existing local PostgreSQL service, or start Compose's data services with
 `docker compose up -d postgres redis minio`. Avoid binding a second API to port
-8000 if the Compose API is still running. Run all migrations, including the one
-that removes the old demo tenant, and create your own administrator.
+8000 if the Compose API is still running. Run all migrations (fresh databases start empty), and create your own
+administrator.
 
 The `sip-cli` binary exposes command names, but its command bodies are placeholders.
 Use SQLx for migrations rather than relying on `sip-cli migrate` or `sip-cli seed`.

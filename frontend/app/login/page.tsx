@@ -13,6 +13,7 @@ export default function LoginPage() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setError('');
     setSubmitting(true);
     try {
@@ -25,8 +26,7 @@ export default function LoginPage() {
       if (!res.ok) {
         throw new Error(data.error?.message || 'Login failed');
       }
-      // Store token and redirect — AuthProvider will validate on next page load
-      localStorage.setItem('sip_token', data.token);
+      login(data.token);
       window.location.href = '/';
     } catch (err: any) {
       setSubmitting(false);

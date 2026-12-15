@@ -59,7 +59,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   function login(token: string) {
     localStorage.setItem('sip_token', token);
     fetchUser();
-    setLoading(true);
   }
 
   function logout() {

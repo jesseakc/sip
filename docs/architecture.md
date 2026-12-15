@@ -364,9 +364,37 @@ permission check, the row-level policies still return only that tenant's rows.
   than 32 characters in staging/production, warns when CORS still has the localhost
   default, and warns when HTTPS is not enforced (`sip-config/src/lib.rs`).
 
-Two things to know about the defaults: the committed `Sip.toml` contains a
-development JWT secret, and leaving CORS unset in production falls back to a
+Two things to know about the defaults: the committed `Sip.toml` carries no JWT
+secret (supply one with `SIP_AUTH__JWT_SECRET`; docker compose passes
+`JWT_SECRET` from `.env`), and leaving CORS unset in production falls back to a
 **permissive** CORS layer with only a warning.
+
+**Provider selection.** Each capability (`ai`, `embeddings`, `search`,
+`documents`) can independently be `local`, `remote` or `disabled` via
+`[providers.<capability>]`. A remote provider takes a `remote_url` plus a
+`secret_ref` that is a *reference* (`env:NAME` / `file:/path`), never a raw
+credential. Sections may be omitted, in which case the capability is `local`;
+unknown capability names, unknown keys and modes outside the three accepted
+values are load errors rather than silent fallbacks. Any key can also be set
+from the environment as `SIP_PROVIDERS__<CAPABILITY>__<KEY>`, which wins over
+the file (`Sip.toml` is merged first, then `SIP_*` variables), and override
+values are validated the same way — an unknown capability, key or mode is a
+load error rather than a fallback to the file value. Changing any provider
+value requires a restart because configuration is read once at startup.
+
+Status: the mode schema/parsing/defaults, `SIP_PROVIDERS__*` environment
+overrides, typed `secret_ref` references (`env:NAME` / `file:/path`),
+required-dependency validation (fail-closed at start-up; `remote_url` must be an
+absolute `http(s)` URL with a host and `https://` in staging/production) and the
+redacted effective-diagnostics report (start-up log line plus
+`GET /api/v1/admin/config/status`; the pre-`/api/v1` `/admin/config/status`
+remains an alias) are implemented. **Secret-value resolution** also runs at
+start-up: `env:`/`file:` references resolve into redacted `SecretValue`s, and a
+missing secret for a `required` capability fails start-up. Dispatching requests
+to a `remote` provider is not implemented yet — configuration resolves to a
+validated route and credential reference now, but no outbound provider client
+is wired. Full details, including local-only, cloud-only and hybrid examples,
+are in [`docs/deployment/providers.md`](./deployment/providers.md).
 
 ---
 
@@ -475,9 +503,12 @@ password on this machine), so:
 - Whether the seeded demo hash matches its documented password — it does **not**; see below
 
 **Known defects I found while tracing this**
-- The committed seed in `004_seed_data.sql` has a placeholder password hash that
-  does **not** verify against `password`, so a fresh database cannot log in as the
-  README describes.
+- The demo seed (`004_seed_data.sql`) was removed: a fresh database starts empty
+  and the operator creates their own accounts. The forward cleanup migration
+  (`011_remove_demo_seed_data.sql`) remains and deletes the old demo tenant when
+  present without touching other tenants. The upgrade path is in
+  [`migrations/README.md`](../migrations/README.md) and
+  [`docs/deployment/migration-recovery.md`](deployment/migration-recovery.md).
 - `locations.geo` (JSONB) was never selected, so coordinates were always null until
   typed columns were added.
 - Create work order used `RETURNING *`, which returned raw `NUMERIC` that could not
@@ -519,7 +550,7 @@ waiting for a client.
 ## Diagrams
 
 Editable Mermaid source is inline above; the files below were rendered from it with
-Mermaid 11. Each has a `.svg` (scales cleanly) and a `.png` (opens anywhere) copy.
+Mermaid 11. Each has an `.svg` copy (scales cleanly).
 To change a diagram, edit the Mermaid block above and re-render — the Markdown is the
 source of truth, the SVG/PNG are outputs.
 

@@ -203,4 +203,3 @@ metadata = { section_id = "migration-settings", label = "Migration", order = 200
 [marketplace]
 category = "integration"
 tags = ["official", "migration", "import", "csv", "json", "salesforce", "servicenow", "maximo"]
-homepage = "https://github.com/jesseakc/sip"

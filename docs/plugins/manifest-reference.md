@@ -354,7 +354,7 @@ schema = { type = "object", properties = { api_key = { type = "string", descript
 [marketplace]
 category = "ui"
 tags = ["official", "web", "nextjs", "administration"]
-homepage = "https://github.com/jesseakc/sip"
+homepage = "https://github.com/example/sip"
 ```
 
 ## Icon Names

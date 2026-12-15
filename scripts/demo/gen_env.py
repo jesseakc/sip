@@ -181,6 +181,14 @@ def main() -> None:
         f"POSTGRES_PASSWORD={postgres_password}",
         f"MINIO_ROOT_PASSWORD={minio_password}",
         f"JWT_SECRET={jwt_secret}",
+        f"SIP_DEMO_DIR={OUT_DIR}",
+        "SIP_BUILD_COMMIT=unknown",
+        # Base-compose interpolation variables (the overlay overrides the
+        # resulting container values, but compose interpolates every file).
+        "SIP_ENV=local",
+        "SIP_AI_ENABLED=false",
+        "SIP_AI_PROVIDER=disabled",
+        "SIP_OLLAMA_MODEL=llama3.1:8b",
         "AI_ENABLED=true",
         "AI_PROVIDER=openai",
         "AI_MODEL=deepseek-chat",

@@ -1,0 +1,36 @@
+# Fixture: hybrid deployment.
+#
+# AI and embeddings run locally against Ollama, retrieval is delegated to a
+# hosted search provider, and document storage is switched off entirely because
+# the deployment does not ingest documents. Mixed deployments are a
+# configuration difference, not a code difference.
+#
+# `providers.ai` is `required = true`, so the local AI subsystem it depends on
+# must actually be on (`ai.enabled = true`) and the local runtime reachable
+# (`ai.ollama.url`). Both are declared here; `validate_providers()` therefore
+# reports no errors — see tests/provider_dependency_validation.rs.
+#
+# See docs/deployment/providers.md.
+
+[ai]
+enabled = true
+provider = "ollama"
+
+[ai.ollama]
+url = "http://localhost:11434"
+
+[providers.ai]
+mode = "local"
+required = true
+
+[providers.embeddings]
+mode = "local"
+
+[providers.search]
+mode = "remote"
+remote_url = "https://search.example.com"
+# @ref env SIP_SEARCH_PROVIDER_TOKEN
+required = true
+
+[providers.documents]
+mode = "disabled"

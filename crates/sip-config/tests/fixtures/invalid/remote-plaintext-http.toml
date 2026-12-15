@@ -1,0 +1,15 @@
+# Fixture: broken deployment — plaintext endpoint in a strict environment.
+#
+# The provider credential travels with every request, so staging and production
+# require https://. In development/local this same file is accepted, which is
+# what makes it a useful fixture: the test loads it twice with different
+# `SIP_ENV` values and checks that only the strict environment fails closed.
+#
+# Expected error (env = staging/production): providers.search.remote_url uses plaintext http://
+#
+# See docs/deployment/providers.md.
+
+[providers.search]
+mode = "remote"
+remote_url = "http://search.internal.example.com"
+# @ref env SIP_SEARCH_PROVIDER_TOKEN
