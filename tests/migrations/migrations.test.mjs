@@ -20,7 +20,8 @@ async function apply(db, name) {
 const fixtures = `
 INSERT INTO organizations (id,name,slug) VALUES ('eeeeeeee-0000-0000-0000-000000000001','Regression tenant','regression-tenant');
 INSERT INTO users (id,organization_id,email,name,password_hash) VALUES ('eeeeeeee-0000-0000-0000-000000000002','eeeeeeee-0000-0000-0000-000000000001','test@example.invalid','Regression user','unused');
-INSERT INTO assets (id,organization_id,asset_type_id,name) VALUES ('eeeeeeee-0000-0000-0000-000000000003','eeeeeeee-0000-0000-0000-000000000001','10000000-0000-0000-0000-000000000001','Regression asset');
+INSERT INTO asset_types (id,organization_id,name,category) VALUES ('eeeeeeee-0000-0000-0000-000000000007','eeeeeeee-0000-0000-0000-000000000001','Regression type','test');
+INSERT INTO assets (id,organization_id,asset_type_id,name) VALUES ('eeeeeeee-0000-0000-0000-000000000003','eeeeeeee-0000-0000-0000-000000000001','eeeeeeee-0000-0000-0000-000000000007','Regression asset');
 INSERT INTO work_orders (id,organization_id,asset_id,title,description,display_number,created_by_id) VALUES ('eeeeeeee-0000-0000-0000-000000000004','eeeeeeee-0000-0000-0000-000000000001','eeeeeeee-0000-0000-0000-000000000003','Regression work','test','WO-TEST','eeeeeeee-0000-0000-0000-000000000002');
 INSERT INTO inspections (id,work_order_id) VALUES ('eeeeeeee-0000-0000-0000-000000000005','eeeeeeee-0000-0000-0000-000000000004');
 INSERT INTO inspection_checklist_items (inspection_id,question,response_type,result) VALUES ('eeeeeeee-0000-0000-0000-000000000005','Check','NUMERIC','FAIL');
@@ -32,9 +33,24 @@ test('migration sequence preserves enum values and removes only the demo tenant'
   const db = new PGlite({ extensions: { 'uuid-ossp': uuid_ossp, ltree, pg_trgm } });
   try {
     const files = (await readdir(migrations)).filter(n => /^\d+.*\.sql$/.test(n)).sort();
+    const demoId = '00000000-0000-0000-0000-000000000001';
+    const demoCount = async () => (await db.query(
+      'SELECT count(*)::int AS n FROM organizations WHERE id = $1', [demoId]
+    )).rows[0].n;
+    const cleanup = '011_remove_demo_seed_data.sql';
+    assert.ok(files.includes(cleanup));
     for (const file of files) {
       if (file.startsWith('008')) await db.exec(fixtures);
+      if (file === cleanup) {
+        await db.query("INSERT INTO organizations (id,name,slug) VALUES ($1,'Demo fixture','demo-fixture')", [demoId]);
+        await db.query("INSERT INTO users (organization_id,email,name,password_hash) VALUES ($1,'demo@example.invalid','Demo fixture','unused')", [demoId]);
+        assert.equal(await demoCount(), 1);
+      }
       await apply(db, file);
+      if (file === cleanup) {
+        assert.equal(await demoCount(), 0, '011 must remove the demo tenant');
+        await apply(db, cleanup); // Repeating cleanup must preserve the other tenant.
+      }
     }
     assert.deepEqual((await db.query('SELECT role,content FROM ai_messages')).rows,
       [{role:'ASSISTANT',content:'Retain this value'}]);
@@ -43,7 +59,6 @@ test('migration sequence preserves enum values and removes only the demo tenant'
     assert.deepEqual((await db.query('SELECT slug FROM organizations')).rows,[{slug:'regression-tenant'}]);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM users')).rows[0].n,1);
     assert.equal((await db.query('SELECT count(*)::int AS n FROM assets')).rows[0].n,1);
-    await apply(db,'011_remove_demo_seed_data.sql'); // absent demo tenant is harmless
     const reconciliation = await readFile(new URL('../../scripts/reconcile-reviewed-migrations.sql', import.meta.url),'utf8');
     await db.exec('CREATE TABLE _sqlx_migrations (version bigint PRIMARY KEY, checksum bytea NOT NULL, success boolean NOT NULL)');
     const current = checksum(await readFile(new URL('008_convert_enums_to_text.sql', migrations),'utf8'));
