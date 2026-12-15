@@ -224,7 +224,7 @@ name = "Example Webhook"
 description = "Fires on item creation"
 event = "example_item.created"
 url = "https://my-service.example.com/hook"
-secret_env = "EXAMPLE_WEBHOOK_SECRET"
+secret_env = "<ENV_VAR>"
 
 [[backend.mcp_tools]]
 id = "search-examples"
@@ -251,6 +251,6 @@ config_schema = { type = "object", properties = { channel = { type = "string", d
 [marketplace]
 category = "ui"
 tags = ["official", "web", "example", "reference"]
-homepage = "https://github.com/jesseakc/sip"
-repository = "https://github.com/jesseakc/sip"
+homepage = "https://github.com/example/sip"
+repository = "https://github.com/example/sip"
 support_email = "plugins@example.com"

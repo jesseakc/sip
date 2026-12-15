@@ -1,0 +1,17 @@
+# Fixture: broken deployment — required local capability with no local backend.
+#
+# `providers.embeddings` is required and runs locally, but the local inference
+# runtime it needs is empty, so the capability cannot serve a single request.
+# Local capabilities are only fatal when `required = true`; an optional local
+# capability in the same state is a warning.
+#
+# Expected error: providers.embeddings ... ai.ollama.url ... not configured
+#
+# See docs/deployment/providers.md.
+
+[ai.ollama]
+url = ""
+
+[providers.embeddings]
+mode = "local"
+required = true

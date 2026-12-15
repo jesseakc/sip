@@ -1,0 +1,13 @@
+# Fixture: broken deployment — a required capability switched off.
+#
+# `required = true` means "this deployment cannot function without it"; `mode =
+# "disabled"` means "it is off". Both at once is a contradiction the validation
+# refuses to resolve silently.
+#
+# Expected error: providers.documents ... required capability cannot be switched off
+#
+# See docs/deployment/providers.md.
+
+[providers.documents]
+mode = "disabled"
+required = true

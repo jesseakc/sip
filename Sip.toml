@@ -1,5 +1,7 @@
-[auth]
-jwt_secret = "dev-jwt-secret-for-local-testing-only"
+# [auth]
+# jwt_secret is supplied through SIP_AUTH__JWT_SECRET (docker compose passes
+# JWT_SECRET through as that variable); it is deliberately not committed here.
+# See .env.example.
 
 [server]
 port = 8000
@@ -7,3 +9,40 @@ port = 8000
 [features]
 plugin_system_enabled = true
 marketplace_enabled = true
+
+# Per-capability providers. Every capability can run `local`, be delegated to a
+# `remote` provider, or be `disabled`. Omitted sections default to `local`, so
+# this stack keeps working unchanged. Credentials are always *references*: the
+# `secret_ref` key names an environment variable (`env:NAME`) or a mounted file
+# (`file:/run/secrets/name`) - never the credential itself.
+# Any key below can also be set from the environment, which wins over this file:
+#   SIP_PROVIDERS__SEARCH__MODE=remote
+#   SIP_PROVIDERS__SEARCH__REMOTE_URL=https://search.example.com
+# Unknown capabilities, unknown keys and modes other than
+# local/remote/disabled are load errors, not silent fallbacks.
+# Changing any of these values requires a restart — configuration is read once at
+# startup.
+#
+# Status: schema, parsing, environment overrides, typed secret references,
+# redacted diagnostics and required-dependency validation are implemented. A
+# capability that cannot be served (remote without remote_url, required but
+# disabled, required local capability without its backend) is a start-up error in
+# every environment — the API refuses to start rather than degrade quietly.
+# References are resolved at start-up (`resolve_provider_secrets`): a missing
+# credential for a required capability fails start-up; optional ones warn.
+# See docs/deployment/providers.md.
+#
+# [providers.ai]
+# mode = "local"                   # local Ollama
+#
+# [providers.embeddings]
+# mode = "local"
+#
+# [providers.search]
+# mode = "remote"
+# remote_url = "https://search.example.com"
+# `secret_ref` points at a mounted file, e.g. file:/run/secrets/search_token
+# required = true
+#
+# [providers.documents]
+# mode = "disabled"

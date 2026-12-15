@@ -145,11 +145,10 @@ connection failures; the fixture-driven parts (load plan, counts) still work.
 
 ### Identity and permissions
 
-The API Explorer's *login as* uses the shared seed password `password` for
-`admin@acme.local`, `manager@acme.local`, `tech1@acme.local`, `viewer@acme.local`,
-`vendor@acme.local` and `auditor@acme.local`. Adopting a token updates the status
-strip identity so it is always explicit which identity the current token belongs
-to.
+The API Explorer's *login as* signs in as an existing user of the instance; no
+accounts are seeded, so create the users you want to adopt first. Adopting a
+token updates the status strip identity so it is always explicit which identity
+the current token belongs to.
 
 ### Rollback expectations
 

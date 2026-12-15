@@ -1,0 +1,15 @@
+# Fixture: broken deployment — routing data left behind on a disabled capability.
+#
+# The endpoint and credential reference of a capability that is switched off
+# would be read by nobody, which is almost always a half-finished migration
+# between modes. Reporting it stops "I configured the provider, why is nothing
+# happening?".
+#
+# Expected error: providers.documents: mode = "disabled" ignores remote_url
+#
+# See docs/deployment/providers.md.
+
+[providers.documents]
+mode = "disabled"
+remote_url = "https://documents.example.com"
+# @ref env SIP_DOCUMENTS_PROVIDER_TOKEN

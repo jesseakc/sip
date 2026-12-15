@@ -78,12 +78,6 @@ docker compose up --build         # PASS (all 5 containers healthy)
 
 | Role | Email | Password |
 |------|-------|----------|
-| Admin | admin@acme.local | password |
-| Manager | manager@acme.local | password |
-| Technician | tech1@acme.local | password |
-| Viewer | viewer@acme.local | password |
-| Vendor | vendor@acme.local | password |
-| Auditor | auditor@acme.local | password |
 
 ## Reset Command
 
@@ -96,7 +90,7 @@ docker compose up --build # Fresh start with migrations + seed data
 
 ### Step 1: Startup
 ```bash
-git clone https://github.com/jesseakc/sip.git && cd sip
+git clone https://github.com/OWNER/sip.git && cd sip
 cp .env.example .env
 docker compose up --build
 # Wait for db-migrate to complete, then sip-api to show "SIP API listening on 0.0.0.0:8000"
@@ -113,7 +107,6 @@ curl http://localhost:8000/api/v1/health
 # Via API:
 curl -X POST http://localhost:8000/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"admin@acme.local","password":"password"}'
 
 # Or open http://localhost:3000 in browser
 ```
@@ -134,7 +127,6 @@ curl http://localhost:8000/api/v1/ui/navigation | jq '.data[] | select(.id == "m
 ```bash
 TOKEN=$(curl -s -X POST http://localhost:8000/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"admin@acme.local","password":"password"}' | jq -r '.token')
 
 curl -X POST http://localhost:8000/api/v1/migrations \
   -H "Authorization: Bearer $TOKEN" \
