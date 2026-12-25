@@ -18,9 +18,11 @@ SIP Migration Studio is the **reference implementation** for SIP's Migration Cor
 
 ## Quick Start
 
+The [Blood CLI](../../blood/README.md) can inspect this plugin's manifest. Imports require the web application.
+
 ### Prerequisites
 
-- SIP API running (see [main SIP README](../../README.md#quick-start))
+- SIP API running (see [web application quick start](../../QUICKSTART.md))
 - The `plugins` Cargo feature must be enabled (it is in the default `full` build)
 
 ### Enable the Plugin

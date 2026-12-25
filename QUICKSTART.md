@@ -1,4 +1,6 @@
-# Quick Start
+# Web application quick start
+
+For the **Blood CLI**, follow the [Blood quick start](blood/README.md). Its synthetic demo runs without Docker or a database. The instructions below start the Rust API and Next.js web application.
 
 Run SIP locally, create your own administrator, and start adding service records.
 For hosted deployments, use the [deployment guide](docs/deployment/vercel.md).
@@ -18,7 +20,7 @@ shared demo credentials no longer apply.
 ## Start SIP
 
 ```bash
-git clone https://github.com/OWNER/sip.git
+git clone --branch main https://github.com/jesseakc/sip.git
 cd sip
 cp .env.example .env
 docker compose up -d --build

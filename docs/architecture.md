@@ -1,11 +1,31 @@
-# SIP — Service Intelligence Platform: Architecture Guide
+# SIP architecture
 
-This guide describes SIP as the code in this repository actually behaves. It was
-written by reading the Rust workspace, the HTTP route table, the database
-migrations, and the deployment files — not by trusting earlier documentation.
+## Blood runtime
 
-Where the code and the docs disagreed, the code won. Where something exists but
-nothing calls it, that is stated plainly rather than drawn as if it worked.
+The [Blood prototype](../blood/README.md) runs as a standalone CLI. The web application described below remains the reference for the data model and response shapes. The CLI never connects to its database or API.
+
+```mermaid
+flowchart TD
+    A["CLI and synthetic session"] --> B["Plugin host"]
+    C["Manifest fields"] --> B
+    D["Compiled bindings"] --> B
+    B --> E{"Eligible for this call?"}
+    E -->|No| F["Hide or return unavailable"]
+    E -->|Yes| G{"Operation"}
+    G -->|List| H["Sorted capability names"]
+    G -->|Get| I["Organization-scoped lookup"]
+    I --> J["Record or not found"]
+```
+
+The [app](../blood/app/main.blood) chooses linked handlers and supplies fixture permissions. The [TOML reader](../blood/manifest/parse.blood) projects eight fields. The [kernel](../blood/kernel/lib.blood) checks the session, tenant policy, compiled descriptor, health flag, permissions and dependencies. Health is a fixture value. No external probe runs.
+
+For example, `sip-work-orders` depends on `sip-assets` by ID. Withholding `asset:read` removes both lookups. Withholding only `work_order:read` leaves the asset lookup available. A caller cannot reuse an earlier discovery result to bypass an updated policy. [Host tests](../blood/app/host_tests.blood) exercise these cases.
+
+A successful lookup returns a minimal JSON projection. The CLI writes a separate diagnostic event for each lookup, including rejected ones. Persistent state, network authentication, cross-process traces and storage providers remain [planned work](../blood/MIGRATION.md#work-sequence).
+
+## Web application architecture
+
+The following sections describe the Rust and Next.js stack, including the services that are configured but have no active runtime path.
 
 **Status labels used throughout**
 
@@ -43,7 +63,7 @@ flowchart LR
   end
 
   subgraph sip["SIP — this repository"]
-    fe["sip-frontend<br/>Next.js 15 · port 3000"]
+    fe["sip-frontend<br/>Next.js 16 · port 3000"]
     api["sip-api<br/>Rust + Axum · port 8000"]
     plug["Plugin bundles<br/>plugins/*/dist"]
   end
@@ -113,7 +133,7 @@ why the business rules are testable without a database.
 
 | Component | What it does | Status |
 |---|---|---|
-| `sip-frontend` | Next.js 15 app-router UI. 21 client-side pages plus a catch-all route that hosts plugin UIs in a sandboxed iframe. | **Implemented** |
+| `sip-frontend` | Next.js 16 app-router UI. 21 client-side pages plus a catch-all route that hosts plugin UIs in a sandboxed iframe. | **Implemented** |
 | `sip-api` | The only backend. Axum HTTP server: authentication, ~90 handlers, SSE streaming for AI, plugin bundle serving. | **Implemented** |
 | `sip-domain` | Entities (asset, work order, part, location…), ID types, error types, repository traits. No I/O. | **Implemented** |
 | `sip-application` | Business rules and orchestration: services plus the migration importer. | **Implemented** |
@@ -500,7 +520,6 @@ password on this machine), so:
 **Unknown / unverified**
 - Composed Docker deployment, image builds, Ollama model availability, Vercel deployment
 - Behaviour under concurrency (the display-number allocation retries on collision, but I did not load-test it)
-- Whether the seeded demo hash matches its documented password — it does **not**; see below
 
 **Known defects I found while tracing this**
 - The demo seed (`004_seed_data.sql`) was removed: a fresh database starts empty

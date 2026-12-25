@@ -7,19 +7,20 @@
 ## 1. Fresh Install
 
 ```bash
-git clone https://github.com/OWNER/sip.git
+git clone --branch main https://github.com/jesseakc/sip.git
 cd sip
 cp .env.example .env
 ```
 
-## 2. Start (AI Disabled — Fastest Path)
+## 2. Start with AI disabled
+
+Use a disposable test environment for the migration scenarios. To start the services in the background, run the following command.
 
 ```bash
-docker compose down -v      # clean slate
-docker compose up --build   # builds + starts everything
+docker compose up -d --build
 ```
 
-Wait for `db-migrate` to complete, then `sip-api` to print `SIP API listening on 0.0.0.0:8000`.
+Wait for `db-migrate` to finish. Use `docker compose logs db-migrate sip-api` to check progress.
 
 ## 3. Verify Health
 
@@ -30,11 +31,9 @@ curl http://localhost:8000/api/v1/health
 
 Open http://localhost:3000 — SIP frontend should load.
 
-## 4. Login
+## 4. Sign in
 
-No accounts are seeded. On a fresh database, create the first administrator with
-`POST /api/v1/auth/bootstrap` (configure `security.bootstrap_token` and send it
-as the `x-bootstrap-token` header), then sign in at http://localhost:3000.
+Fresh installations start empty. Follow [Create your first administrator](../QUICKSTART.md#create-your-first-administrator) and sign in at [localhost:3000](http://localhost:3000).
 
 ## 5. Run Preflight
 
@@ -42,13 +41,9 @@ as the `x-bootstrap-token` header), then sign in at http://localhost:3000.
 ./scripts/preflight.sh
 ```
 
-## 6. Run Smoke Test
+## 6. Run the smoke test
 
-```bash
-./scripts/smoke.sh
-```
-
-This tests the full API pipeline: health → login → create migration → upload records → map → validate → dry run → import → verify → rollback.
+Set `SIP_SMOKE_EMAIL` and `SIP_SMOKE_PASSWORD` in your local environment for a test account with migration permissions. Run `./scripts/smoke.sh` on the disposable instance. It creates a migration job and exercises import and rollback. Keep credentials out of source control and public logs.
 
 ## 7. Manual Migration Test (via UI)
 

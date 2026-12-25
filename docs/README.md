@@ -3,7 +3,18 @@
 SIP helps service teams manage equipment, maintenance work, and operational
 knowledge. Start with the guide for what you want to do.
 
-## Get started
+## Blood prototype
+
+The [Blood CLI](../blood/README.md) runs a read-only demonstration with synthetic data. Use the following guides on the `blood/plugin-foundation` branch.
+
+- [Build and run on Linux](../blood/README.md#build-on-linux)
+- [How the host and plugins work](architecture.md#blood-runtime)
+- [Add a read plugin](../blood/README.md#add-a-trusted-read-plugin)
+- [Development log and measurements](../blood/DEVLOG.md)
+- [Progress and next checks](PROGRESS.md#blood-prototype)
+- [Migration plan and PR register](../blood/MIGRATION.md)
+
+## Get started with the web application
 
 - [Quick Start](../QUICKSTART.md): run locally, create your administrator, and import data.
 - [Vercel deployment](deployment/vercel.md): host the frontend on Vercel and the API separately.
@@ -18,7 +29,7 @@ knowledge. Start with the guide for what you want to do.
 - [Platform reference](platform-reference.md): capabilities, endpoint examples, entities, roles, and database structure.
 - [Development](development.md): local development, configuration, build options, and checks.
 
-## Build plugins
+## Build plugins for the web application
 
 - [Plugin overview](plugins/overview.md): architecture, plugin types, and lifecycle.
 - [Manifest reference](plugins/manifest-reference.md): the `plugin.toml` contract.
@@ -45,7 +56,7 @@ parts are connected to the running application.
 ## Test and contribute
 
 - [Development checks](development.md#checks): backend and frontend commands.
-- [Manual testing guide](testing-weekend.md): workflow scenarios. Its demo-login instructions predate empty-database setup; use your own accounts.
+- [Web application scenarios](testing-weekend.md) use an administrator you create on a fresh installation.
 - [Test Bench plugin](../plugins/sip-test-bench/README.md): test harness and trace inspection.
 - [Maintenance-log dataset tools](../data/smrt-maintenance-logs/README.md): optional local test data preparation.
 - [Demo tooling](../scripts/demo/README.md): historical demo setup. It assumes the removed Acme seed account and needs adaptation for a fresh installation.

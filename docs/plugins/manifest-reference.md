@@ -1,6 +1,27 @@
-# Plugin Manifest Reference
+# Plugin manifest reference
 
-Every SIP plugin is defined by a `plugin.toml` file. This document is the canonical reference for every field.
+## Blood manifest subset
+
+The [Blood reader](../../blood/manifest/parse.blood) projects eight fields for inspection. The CLI uses the following rules when matching a functional plugin to its [compiled binding](../../blood/sdk/contract.blood).
+
+| Field | Reader | Runnable demo binding |
+| --- | --- | --- |
+| `id` | Nonblank string | Unique plugin ID |
+| `version` | Nonblank string | Exact compiled version |
+| `sip_version` | Nonblank string | `0.1.0` |
+| `plugin_type` | `ui`, `hybrid` or `functional` | `functional` |
+| `enabled_by_default` | Explicit boolean | Both sample bindings declare `false`. The app explicitly selects them. |
+| `permissions` | Optional string list | At least one permission. The actor needs every listed permission. |
+| `capabilities` | Optional string list | Exactly one capability with a unique name |
+| `dependencies` | Optional string list | Each dependency must also be available to this caller. |
+
+Missing lists become empty. Duplicate or blank list items are invalid. All eight parsed fields must equal the compiled descriptor, including list order. Other fields, including UI configuration, stay outside the projection. Passing `inspect` only confirms that the shared fields can be read.
+
+See the [asset manifest](../../blood/plugins/assets/plugin.toml), [work-order manifest](../../blood/plugins/orders/plugin.toml) and [plugin walkthrough](../../blood/README.md#add-a-trusted-read-plugin).
+
+## Web application manifests
+
+The remaining sections describe `plugin.toml` for the Rust registry. Its defaults and directory layout differ from the Blood demo.
 
 ## File Location
 
@@ -12,7 +33,7 @@ The `plugin-id` must match the `id` field in the manifest. Example: `plugins/sip
 
 ## Complete Specification
 
-### `[identity]` — Top-Level Fields
+### Top-level fields
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -23,7 +44,7 @@ The `plugin-id` must match the `id` field in the manifest. Example: `plugins/sip
 | `author` | string | No | Plugin author or organization |
 | `license` | string | No | SPDX license identifier. Example: `"AGPL-3.0-or-later"` |
 | `sip_version` | string | No | Minimum SIP version compatibility. Default: `"0.1.0"` |
-| `plugin_type` | string | **Yes** | `"ui"`, `"functional"`, or `"hybrid"` |
+| `plugin_type` | string | No | `"ui"`, `"functional"` or `"hybrid"`. Rust defaults to `"functional"`. |
 | `enabled_by_default` | bool | No | Whether the plugin is enabled on first load. Default: `true` |
 | `dependencies` | string[] | No | Plugin IDs this plugin depends on. Warnings are generated if dependencies are missing |
 | `permissions` | string[] | No | Permission scopes the plugin requires. Format: `resource:action` (e.g., `"assets:read"`, `"work_orders:write"`) |

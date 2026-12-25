@@ -1,6 +1,14 @@
-# SIP Testing Status — May 2026
+# SIP testing status
 
-> Current state after full install, build, and Docker E2E testing.
+## Blood CLI
+
+On 25 December 2026 the [published prototype](https://github.com/jesseakc/sip/commit/769a5b17a0b8e89949499b11ce8ae303051a7786) passed 18 native tests and seven Python checks on Linux x86-64 with Blood 0.0.23. Reproduce the run with `./blood/verify.sh` from the repository root. See the [development log](blood/DEVLOG.md) for test coverage, build measurements and limits.
+
+The [GitHub migration workflow](.github/workflows/migration-integrity.yml) tests SQL migrations only. Run the Blood checks locally before proposing a change.
+
+## Web application test history
+
+The remaining results come from the May 2026 Rust, web and Docker test run. Follow the [current quick start](QUICKSTART.md) for account setup.
 
 ## Commands Run and Verified
 
@@ -79,22 +87,11 @@ docker compose up --build         # PASS (all 5 containers healthy)
 | Role | Email | Password |
 |------|-------|----------|
 
-## Reset Command
+## Weekend manual test script
 
-```bash
-docker compose down -v    # Destroys containers + volumes
-docker compose up --build # Fresh start with migrations + seed data
-```
+### Step 1. Start the web application
 
-## Weekend Manual Test Script
-
-### Step 1: Startup
-```bash
-git clone https://github.com/OWNER/sip.git && cd sip
-cp .env.example .env
-docker compose up --build
-# Wait for db-migrate to complete, then sip-api to show "SIP API listening on 0.0.0.0:8000"
-```
+Follow the [web quick start](QUICKSTART.md#start-sip) on a disposable installation. New databases have no seed accounts.
 
 ### Step 2: Verify health
 ```bash
@@ -102,14 +99,9 @@ curl http://localhost:8000/api/v1/health
 # Expected: { "status": "ok" }
 ```
 
-### Step 3: Login
-```bash
-# Via API:
-curl -X POST http://localhost:8000/api/v1/auth/login \
-  -H "Content-Type: application/json" \
+### Step 3. Sign in
 
-# Or open http://localhost:3000 in browser
-```
+[Create the first administrator](QUICKSTART.md#create-your-first-administrator) if needed, then sign in at [localhost:3000](http://localhost:3000). Use the [web testing guide](docs/testing-weekend.md) for the scripted migration test.
 
 ### Step 4: Check plugins loaded
 ```bash

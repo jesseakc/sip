@@ -1,55 +1,49 @@
 # SIP
 
-**Service Intelligence Platform**
+**Service Intelligence Platform** helps teams track physical equipment, parts, work orders and service history.
 
-SIP is open-source software for teams that maintain physical equipment. It brings
-assets, work orders, parts, and service history together, with APIs and optional
-AI tools to help people find and use that knowledge.
+## SIP in Blood
 
-It is built for field service, robotics, facilities, fleet maintenance, and other
-teams responsible for keeping equipment running.
+We’re building the next version of SIP in public on [`blood/plugin-foundation`](https://github.com/jesseakc/sip/tree/blood/plugin-foundation). The first working prototype is a native, read-only CLI. Assets and work orders live in separate plugins. The host checks permissions and dependencies when listing capabilities and again when calling them.
 
-## What you can do
+Try the same work order in two synthetic organizations. The north record is `IN_PROGRESS` and the south record is `ON_HOLD`. No database, Docker installation or account is needed for this demo.
 
-- **Keep equipment records together.** Track assets, locations, parts, and repair history.
-- **Manage maintenance work.** Create work orders, assign technicians, schedule recurring work, and record inspections.
-- **Bring your existing data.** Import CSV and JSON records through Migration Studio.
-- **Ask about service history.** Connect an AI provider to query operational records with source references.
-- **Build on the platform.** Use the REST API and plugins for integrations, automation, and new interfaces.
+With [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Clang 16+, Git and Python 3.11+ available on Linux, run these commands in a fresh directory.
 
-## Run locally
-
-You need Git, Docker, and Docker Compose v2.
-
-```bash
-git clone https://github.com/OWNER/sip.git
-cd sip
-cp .env.example .env
-docker compose up -d --build
+```sh
+git clone --branch blood/plugin-foundation --single-branch https://github.com/jesseakc/sip.git sip-blood
+cd sip-blood/blood
+./verify.sh
+./out/sip list north
+./out/sip get north sip_work_orders_get W1
+./out/sip get south sip_work_orders_get W1
 ```
 
-Open [localhost:3000](http://localhost:3000). Fresh installations have no demo
-accounts. Follow the [Quick Start](QUICKSTART.md#create-your-first-administrator)
-to create your first administrator and sign in.
+The CLI reads local fixtures. It has no login, HTTP server, persistent storage or write path. Keep customer data and credentials out of the demo.
 
-AI is disabled by default. The [Quick Start](QUICKSTART.md) covers setup,
-importing data, and troubleshooting.
+| To do this | Start here |
+| --- | --- |
+| Build the CLI and check expected output | [Blood quick start](blood/README.md) |
+| Add a trusted, statically linked plugin | [Plugin walkthrough](blood/README.md#add-a-trusted-read-plugin) |
+| Follow test results, disk usage and open questions | [Development log](blood/DEVLOG.md) |
+| Find the next engineering milestone | [Progress tracker](docs/PROGRESS.md#blood-prototype) |
+| Look up a proposal from the 106-PR review | [Migration register](blood/MIGRATION.md#pr-register) |
+
+## Run the web application
+
+The existing Rust API, Next.js frontend and PostgreSQL database remain available on [`main`](https://github.com/jesseakc/sip/tree/main). Use that stack for the browser interface, scheduling, inspections, Migration Studio and optional AI features.
+
+Follow the [web application quick start](QUICKSTART.md) to run Docker Compose, create the first administrator and import data. Fresh installations start empty and AI is disabled by default.
 
 ## Documentation
 
-- [Documentation home](docs/README.md): guides and technical references.
-- [Architecture](docs/architecture.md): how SIP works and current implementation gaps.
-- [API reference](docs/openapi.yaml): endpoint definitions.
-- [Plugin development](docs/plugins/overview.md): extend SIP and build integrations.
-- [Product vision](docs/product-vision.md): the ideas behind SIP and future direction.
-- [Development](docs/development.md): source layout, configuration, and checks.
-
-## Project status
-
-SIP is under active development. Some capabilities are still being connected or
-expanded. See the [architecture guide](docs/architecture.md) for implementation
-details and the [progress tracker](docs/PROGRESS.md) for development status.
+- [Documentation home](docs/README.md)
+- [Architecture and runtime boundaries](docs/architecture.md)
+- [Web API specification](docs/openapi.yaml)
+- [Plugin development](docs/plugins/overview.md)
+- [Development and checks](docs/development.md)
+- [Product vision](docs/product-vision.md)
 
 ## License
 
-[GNU Affero General Public License v3.0](LICENSE).
+[GNU Affero General Public License v3.0](LICENSE)

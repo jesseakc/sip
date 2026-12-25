@@ -2,11 +2,21 @@
 
 [Documentation home](README.md)
 
-Use the [Quick Start](../QUICKSTART.md) for a local installation and your first
-administrator. This page covers working on the source.
+## Blood development
+
+Use the [Blood quick start](../blood/README.md#build-on-linux) to check out `blood/plugin-foundation`. Keep the entire repository. The compatibility tests read the Rust status definitions and three web plugin manifests without compiling Rust or launching the service.
+
+From the repository root, run the full local check with `./blood/verify.sh`. Run demo commands from inside `blood/` so the CLI can find its manifests.
+
+- Keep domain behavior in [plugin packages](../blood/plugins/) and shared types in [the SDK](../blood/sdk/contract.blood). Only the [app](../blood/app/main.blood) selects concrete implementations.
+- Add a test for a rejected call as well as the successful lookup. Check both discovery and invocation after a grant changes.
+- Include the tested commit, compiler version, commands and results in a contribution. Use [synthetic examples](../blood/README.md#verify-and-report-compiler-issues) for reproducible compiler reports.
+
+The remaining sections describe the existing web application. Use the [web quick start](../QUICKSTART.md) to run it locally and create an administrator.
 
 ## Source layout
 
+- `blood/` contains the independent CLI, kernel, SDK, TOML adapter, plugins and tests.
 - `crates/`: the Rust API, application services, domain model, and supporting libraries.
 - `frontend/`: the Next.js and TypeScript web interface.
 - `plugins/`: plugin manifests, source, examples, and deployable UI bundles.
@@ -129,7 +139,9 @@ feature does not complete an unfinished implementation.
 
 ## Checks
 
-From the repository root:
+Use `./blood/verify.sh` for the Blood workspace. The [migration workflow](../.github/workflows/migration-integrity.yml) runs the SQL migration tests separately.
+
+For Rust, run these commands from the repository root.
 
 ```bash
 cargo test --workspace --all-features
@@ -146,8 +158,5 @@ npx tsc --noEmit
 npm run build
 ```
 
-`scripts/preflight.sh` checks local prerequisites. The existing `scripts/smoke.sh`
-and parts of the [manual testing guide](testing-weekend.md) still assume the
-removed Acme demo account. Adapt those credentials and data assumptions before
-using them with an empty installation. The [Test Bench](../plugins/sip-test-bench/README.md)
+`scripts/preflight.sh` checks local prerequisites. Run `scripts/smoke.sh` against a disposable test installation with `SIP_SMOKE_EMAIL` and `SIP_SMOKE_PASSWORD` set for an existing test account. The script creates a migration job and exercises writes. See the [web testing guide](testing-weekend.md). The [Test Bench](../plugins/sip-test-bench/README.md)
 provides additional workflow and trace inspection tools.

@@ -5,7 +5,7 @@
 
 **Start with the plugin host and keep the current SIP implementation as the behavioral reference.** The first useful milestone is a read-only asset and work-order workflow with authorization checked again at invocation. Prove it against the existing manifests and API shapes before replacing the web UI or taking writes.
 
-The proposed patch adds a parallel `blood/` workspace only. It changes no Rust or frontend files, migrations, workflows, PRs, branch protections, deployments or PR Worker settings. No existing proposal is marked complete by this review.
+The [first public commit](https://github.com/jesseakc/sip/commit/769a5b17a0b8e89949499b11ce8ae303051a7786) added an independent `blood/` workspace. [Run the prototype](README.md) or [follow its development](DEVLOG.md). The PR register records the review date above. The rollout sequence is a proposal and leaves the existing queue intact.
 
 ## What the PRs actually contain
 
@@ -51,7 +51,7 @@ Of the 95 drafts, the last tagged worker reports in the retrieved discussions in
 
 ## Evidence from the starter
 
-The patch contains six Blood packages and a pinned TOML dependency. Two functional plugins each export a lookup through the same SDK. The work-order plugin depends on the asset plugin by ID and never imports its implementation. The kernel imports neither. The third-handler test adds an implementation without changing the kernel. The host uses a fixed-point check so unresolved cycles and missing dependencies stay unavailable.
+The first public build contains six Blood packages and a pinned TOML dependency. Two functional plugins each export a lookup through the same SDK. The work-order plugin depends on the asset plugin by ID and never imports its implementation. The kernel imports neither. The third-handler test adds an implementation without changing the kernel. The host uses a fixed-point check so unresolved cycles and missing dependencies stay unavailable.
 
 | Verified here on Linux x86-64 | Limit |
 | --- | --- |

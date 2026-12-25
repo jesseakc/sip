@@ -1,93 +1,48 @@
-# SIP Plugin Architecture
+# SIP plugin architecture
 
-## Overview
+The Blood CLI and the web application both read TOML. They use different code to register and run features.
 
-SIP is built on a plugin engine from day one. **The official web frontend is itself a UI plugin** (`sip-core-ui`) — it is not a special case. Every UI surface, backend module, integration, and AI tool that ships with SIP or that the community builds runs through the same plugin framework.
+| Question | Blood CLI | Rust and Next.js application |
+| --- | --- | --- |
+| Where are plugins? | [blood/plugins](../../blood/plugins/) | [plugins](../../plugins/) |
+| How are they registered? | The app links handlers and reads two manifests at runtime. | The Rust registry scans a directory and separately registers the core UI. |
+| What can I call? | The host exposes eligible, compiled lookups for the fixture actor. | The web API exposes plugin metadata and navigation. The backend registers routes separately. |
+| How do I get started? | [Add a trusted read plugin](../../blood/README.md#add-a-trusted-read-plugin) | [UI plugin guide](ui-plugins.md) and [examples](examples.md) |
 
-This design means:
-- Future mobile apps, CLIs, dashboards, and AI agents can discover SIP capabilities through the same API
-- Community plugins work exactly like first-party ones
-- The sidebar, dashboards, resource views, and settings panels are all extension points
-- Navigation is declarative — no code changes needed to add a menu item
+## Blood plugin lifecycle
 
-## Plugin Types
+1. The [app](../../blood/app/main.blood) registers a trusted SDK binding with a file path. Adding code requires rebuilding the binary.
+2. The reader checks the [shared manifest fields](manifest-reference.md#blood-manifest-subset). Missing or incompatible metadata leaves the binding unavailable.
+3. The [host](../../blood/kernel/lib.blood) requires a current fixture session, matching organization, installation and tenant selections, a healthy binding and all required permissions. Duplicate IDs or capability names disqualify the conflicting bindings.
+4. The host admits plugins whose dependencies are already available. It repeats until the eligible set stops growing. Missing and cyclic dependencies remain unavailable.
+5. Discovery lists eligible capabilities. Invocation repeats the checks before calling a handler. The host passes the organization from the session to the lookup.
 
-| Type | Purpose | Examples |
-|------|---------|----------|
-| **UI** (`plugin_type = "ui"`) | Contributes visual surfaces — navigation, routes, dashboards, forms, custom views, mobile app metadata | `sip-core-ui` (the default web frontend), a future mobile app, a customer portal |
-| **Functional** (`plugin_type = "functional"`) | Contributes backend logic — API routes, jobs, automations, integrations, webhooks, MCP tools, AI tools, data model extensions | A billing module, an ERP connector, a custom report generator, an MLOps pipeline |
-| **Hybrid** (`plugin_type = "hybrid"`) | Contributes both UI surfaces and backend logic | A full parts inventory module with its own pages and backend routes, a compliance dashboard with background audit jobs |
+A manifest can describe a capability without providing an implementation. For example, `inspect` can read the Migration Studio manifest. This does not give the CLI the ability to import records.
 
-## How It Works
+## Web application plugin types
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│                    SIP API Server                             │
-│                                                              │
-│  ┌─────────────┐  ┌──────────────────────────────────────┐   │
-│  │ Plugin      │  │ Plugin Registry (in-memory, RwLock)  │   │
-│  │ Discovery    │  │                                      │   │
-│  │ Endpoints   │  │  ┌──────────┐  ┌──────────┐         │   │
-│  │ /api/v1/    │──▶│  │sip-core  │  │billing   │  ...    │   │
-│  │   plugins   │  │  │  -ui     │  │  -plugin │         │   │
-│  │   ui/nav    │  │  └──────────┘  └──────────┘         │   │
-│  └─────────────┘  └──────────────────────────────────────┘   │
-│                         ▲                                     │
-│                         │ loads on startup                    │
-│                   ┌─────┴─────┐                               │
-│                   │ plugins/  │                               │
-│                   │  ├─ sip-core-ui/plugin.toml               │
-│                   │  └─ billing-plugin/plugin.toml            │
-│                   └───────────┘                               │
-└──────────────────────────────────────────────────────────────┘
-         │
-         │ GET /api/v1/ui/navigation
-         ▼
-┌──────────────────────┐      ┌──────────────────────────┐
-│   SIP Frontend        │      │   Third-Party App         │
-│   (Next.js shell.tsx) │      │   (mobile, CLI, TUI)      │
-│                       │      │                           │
-│   Fetches nav from    │      │   Fetches same API as     │
-│   /ui/navigation      │      │   the first-party UI      │
-│   Falls back to       │      │                           │
-│   embedded defaults   │      │                           │
-└──────────────────────┘      └──────────────────────────┘
-```
+| Type | Role | Example |
+| --- | --- | --- |
+| `ui` | Navigation, pages and UI contributions | [SIP Core UI](../../plugins/sip-core-ui/plugin.toml) and [Test Bench](../../plugins/sip-test-bench/plugin.toml) |
+| `functional` | Declared backend capabilities that need a separately implemented handler | A custom integration |
+| `hybrid` | UI and backend declarations together | [Migration Studio](../../plugins/sip-migration-studio/plugin.toml) |
 
 ## Lifecycle
 
-1. **Startup**: SIP loads all `plugin.toml` files from the `plugins/` directory (or uses embedded defaults if the directory is missing)
-2. **Validation**: Each manifest is validated — duplicate IDs, invalid paths, missing required fields
-3. **Registration**: Valid manifests are inserted into the in-memory `PluginRegistry`
-4. **Enable/Disable**: Plugins are enabled based on `enabled_by_default`, overridable via `SIP_ENABLED_PLUGINS` config
-5. **Discovery**: Clients (frontends, mobile apps, AI agents) query the public plugin API endpoints
-6. **Navigation**: The frontend fetches `/api/v1/ui/navigation` and renders the sidebar from the aggregated response
+The [Rust API startup code](../../crates/sip-api/src/main.rs) reads `SIP_PLUGIN_DIR`, defaulting to `plugins/`. When the plugin system is enabled, the registry looks for a `plugin.toml` in each child directory. It then loads `plugins/sip-core-ui/plugin.toml` separately, with fallback navigation if that file is missing. Disabling the plugin system also selects fallback navigation.
+
+The [registry](../../crates/sip-plugins/src/registry.rs) initializes enablement from `enabled_by_default`. Its validation and enable-list helpers are separate from the startup path. The API does not currently apply `SIP_ENABLED_PLUGINS`. Keep secrets out of manifests and enforce access on each backend route. Hiding a navigation item alone cannot restrict direct calls.
+
+The UI reads `GET /api/v1/ui/navigation` for sidebar entries. The [discovery routes](../../crates/sip-api/src/routes/plugins.rs) expose metadata. Adding a manifest does not install executable code or create a new API route.
 
 ## Directory Structure
 
-```
-plugins/
-├── sip-core-ui/            # First-party web UI (ships with SIP)
-│   └── plugin.toml
-├── your-custom-plugin/     # Your plugin
-│   ├── plugin.toml         #   Manifest (required)
-│   ├── src/                #   Frontend source (for UI plugins)
-│   └── README.md           #   Plugin documentation
-└── another-plugin/
-    └── plugin.toml
-```
+Place web plugin manifests at `plugins/<plugin-id>/plugin.toml`. See [plugin hosting](../plugin-hosting.md) for UI bundles. Blood packages instead live under `blood/plugins/<package>/` and can have a package name distinct from the plugin ID.
 
-## Key Principles
+## Reference
 
-1. **API-first**: The frontend consumes SIP through public API contracts. Same endpoints for the official UI, mobile apps, CLIs, and AI agents.
-2. **Plugin-first**: The official frontend is not special. It is `sip-core-ui` — one enabled plugin among potentially many.
-3. **Declarative before arbitrary code**: Navigation, resources, extension points, and permissions are declared in TOML manifests. No arbitrary remote code execution.
-4. **Security by default**: Plugin manifests are validated. Secrets live in environment variables, never in manifest files. Public API responses never expose API keys, passwords, or internal config.
-5. **Progressive enhancement**: Start with a TOML manifest. Add routes. Add frontend components. Add backend logic. The framework scales with complexity.
-
-## Next Steps
-
-- [Manifest Reference](./manifest-reference.md) — every field in `plugin.toml`
-- [API Reference](./api-reference.md) — plugin discovery REST endpoints
-- [Extension Points](./extension-points.md) — 35 slots where plugins can inject UI
-- [Examples](./examples.md) — walkthroughs for common plugin types
+- [Manifest fields](manifest-reference.md)
+- [Discovery endpoints](api-reference.md)
+- [Extension points](extension-points.md)
+- [UI examples](examples.md)
+- [Blood host tests](../../blood/app/host_tests.blood)
