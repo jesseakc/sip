@@ -1,0 +1,154 @@
+namespace app
+
+priv fn loaded(binding: sdk.Binding) -> kernel.Installation {
+    kernel.Installation {
+        binding: binding.clone(), discovered: .Some(binding.expected.clone()), healthy: true
+    }
+}
+
+priv fn both() -> kernel.Host {
+    kernel.Host {
+        installed: [loaded(orders.binding()), loaded(assets.binding())],
+        enabled: ["sip-assets", "sip-work-orders"]
+    }
+}
+
+priv fn hidden(host: kernel.Host, p: kernel.Policy, s: kernel.Session, name: str) -> bool {
+    let result = kernel.invoke(host, p, s, name, "W1")
+    !kernel.discover(host, p, s).contains(name) && result.outcome == .Unavailable && result.data.is_none()
+}
+
+test "out of order registration resolves dependencies and sorts discovery" {
+    assert kernel.discover(both(), policy("north"), fixture("north")) == ["sip_assets_get", "sip_work_orders_get"]
+}
+
+test "empty host needs no external provider" {
+    let h = kernel.Host { installed: [], enabled: [] }
+    assert hidden(h, policy("north"), fixture("north"), "sip_assets_get")
+}
+
+test "policy cannot turn on an instance-disabled dependency" {
+    let h = both()
+    h.enabled = ["sip-work-orders"]
+    assert hidden(h, policy("north"), fixture("north"), "sip_assets_get")
+    assert hidden(h, policy("north"), fixture("north"), "sip_work_orders_get")
+}
+
+test "tenant can opt out after discovery" {
+    let h = both()
+    let p = policy("north")
+    let s = fixture("north")
+    assert kernel.discover(h, p, s).len() == 2
+    p.enabled = ["sip-assets"]
+    assert hidden(h, p, s, "sip_work_orders_get")
+    assert kernel.discover(h, p, s) == ["sip_assets_get"]
+}
+
+test "same local IDs in two organizations yield distinct scoped results" {
+    let a = kernel.invoke(both(), policy("north"), fixture("north"), "sip_work_orders_get", "W1")
+    let b = kernel.invoke(both(), policy("south"), fixture("south"), "sip_work_orders_get", "W1")
+    assert a.outcome == .Found && b.outcome == .Found
+    assert (a.data ?? "").contains("IN_PROGRESS")
+    assert (b.data ?? "").contains("ON_HOLD")
+}
+
+test "mismatched tenant policy and empty principals are denied" {
+    let s = fixture("north")
+    assert hidden(both(), policy("south"), s, "sip_assets_get")
+    s.actor = ""
+    assert hidden(both(), policy("north"), s, "sip_assets_get")
+    assert hidden(both(), policy(""), fixture(""), "sip_assets_get")
+}
+
+test "session revocation and inactive accounts cut off direct access" {
+    let s = fixture("north")
+    let p = policy("north")
+    assert kernel.discover(both(), p, s).len() == 2
+    s.current_epoch = 2
+    assert hidden(both(), p, s, "sip_work_orders_get")
+    s.epoch = 2
+    s.active = false
+    assert hidden(both(), p, s, "sip_work_orders_get")
+}
+
+test "revoked permission and denied dependency both fail closed" {
+    let s = fixture("north")
+    let p = policy("north")
+    s.permissions = ["asset:read"]
+    assert hidden(both(), p, s, "sip_work_orders_get")
+    assert kernel.discover(both(), p, s) == ["sip_assets_get"]
+    s.permissions = ["work_order:read"]
+    assert hidden(both(), p, s, "sip_work_orders_get")
+    assert hidden(both(), p, s, "sip_assets_get")
+}
+
+test "unknown capability is hidden and missing key is not a successful read" {
+    assert hidden(both(), policy("south"), fixture("south"), "unregistered")
+    let r = kernel.invoke(both(), policy("south"), fixture("south"), "sip_assets_get", "W1")
+    assert r.outcome == .Missing && r.data.is_none()
+}
+
+test "unhealthy optional plugin leaves other features up" {
+    let o = loaded(orders.binding())
+    o.healthy = false
+    let h = kernel.Host { installed: [o, loaded(assets.binding())], enabled: policy("north").enabled }
+    assert kernel.discover(h, policy("north"), fixture("north")) == ["sip_assets_get"]
+    assert hidden(h, policy("north"), fixture("north"), "sip_work_orders_get")
+}
+
+test "missing dependency or manifest cannot activate" {
+    let o = loaded(orders.binding())
+    let h = kernel.Host { installed: [o], enabled: policy("north").enabled }
+    assert hidden(h, policy("north"), fixture("north"), "sip_work_orders_get")
+    let a = loaded(assets.binding())
+    a.discovered = .None
+    h.installed.push(move a)
+    assert hidden(h, policy("north"), fixture("north"), "sip_work_orders_get")
+}
+
+test "cycle does not resolve" {
+    let a = assets.binding()
+    a.expected.dependencies = ["sip-work-orders"]
+    let h = kernel.Host { installed: [loaded(a), loaded(orders.binding())], enabled: policy("north").enabled }
+    assert kernel.discover(h, policy("north"), fixture("north")).is_empty()
+}
+
+test "contract drift or unsupported SIP version disables binding" {
+    let a = assets.binding()
+    let bad = a.expected.clone()
+    bad.permissions = []
+    let slot = kernel.Installation { binding: a.clone(), discovered: .Some(bad), healthy: true }
+    let h = kernel.Host { installed: [slot], enabled: policy("north").enabled }
+    assert hidden(h, policy("north"), fixture("north"), "sip_assets_get")
+    a.expected.sip_version = "9.0.0"
+    h.installed = [loaded(a)]
+    assert hidden(h, policy("north"), fixture("north"), "sip_assets_get")
+}
+
+test "duplicate IDs and capabilities are ambiguous" {
+    let h = both()
+    let o = orders.binding()
+    o.expected.id = "sip-assets"
+    h.installed = [loaded(assets.binding()), loaded(o)]
+    assert kernel.discover(h, policy("north"), fixture("north")).is_empty()
+    let other = orders.binding()
+    other.expected.capabilities = ["sip_assets_get"]
+    h.installed = [loaded(assets.binding()), loaded(other)]
+    assert kernel.discover(h, policy("north"), fixture("north")).is_empty()
+}
+
+test "a separately bound handler works without changing the kernel" {
+    let b = assets.binding()
+    b.expected.id = "test-module"
+    b.expected.capabilities = ["test_read"]
+    b.expected.permissions = ["test:read"]
+    b.lookup = { (org: str, key: str) -> Option<str> => .Some("$org/$key") }
+    let h = kernel.Host { installed: [loaded(b)], enabled: ["test-module"] }
+    let p = policy("north")
+    p.enabled = ["test-module"]
+    let s = fixture("north")
+    assert hidden(h, p, s, "test_read")
+    s.permissions = ["test:read"]
+    let r = kernel.invoke(h, p, s, "test_read", "T1")
+    assert (r.data ?? "") == "north/T1"
+}

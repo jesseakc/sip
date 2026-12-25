@@ -1,0 +1,9 @@
+Package {
+    name: "manifest"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "sdk", caps: [] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+}

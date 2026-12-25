@@ -1,0 +1,109 @@
+namespace kernel
+
+// Host-owned inputs. Never deserialize these from a tool call or HTTP body.
+pub struct Session {
+    pub organization: str
+    pub actor: str
+    pub active: bool
+    pub epoch: u64
+    pub current_epoch: u64
+    pub permissions: Vec<str>
+}
+
+pub struct Policy {
+    pub organization: str
+    pub enabled: Vec<str>
+}
+
+pub struct Installation {
+    pub binding: sdk.Binding
+    pub discovered: Option<sdk.Descriptor>
+    pub healthy: bool
+}
+
+pub struct Host {
+    pub installed: Vec<Installation>
+    pub enabled: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub enum Outcome { Found, Missing, Unavailable }
+
+pub struct Reply {
+    pub outcome: Outcome
+    pub data: Option<str>
+}
+
+// An ambiguous ID or capability quarantines both entries. Never use load order
+// as a tie breaker. Bind permissions to the compiled contract, not the file.
+priv fn valid(host: Host, i: u64) -> bool {
+    let item = host.installed[i]
+    let .Some(d) = item.discovered else { return false }
+    if !item.healthy || d != item.binding.expected || d.sip_version != "0.1.0" ||
+        d.plugin_type != "functional" || d.capabilities.len() != 1 ||
+        d.permissions.is_empty() || !host.enabled.contains(d.id) { return false }
+    for j in 0..host.installed.len() {
+        if i == j { continue }
+        let other = host.installed[j].binding.expected
+        if other.id == d.id || other.capabilities.contains(d.capabilities[0]) { return false }
+    }
+    true
+}
+
+priv fn includes(grants: Vec<str>, required: Vec<str>) -> bool {
+    for key in required {
+        if !grants.contains(key) { return false }
+    }
+    true
+}
+
+// Least fixed point. Missing, disabled and cyclic dependencies never enter
+// the ready set. Recompute at invocation so cached discovery cannot grant access.
+priv fn ready(host: Host, policy: Policy, session: Session) -> Vec<str> {
+    let ids: Vec<str> = []
+    if !session.active || session.epoch != session.current_epoch ||
+        session.actor.trim().is_empty() || session.organization.trim().is_empty() ||
+        session.organization != policy.organization { return ids }
+
+    let candidates: Vec<u64> = []
+    for i in 0..host.installed.len() {
+        let d = host.installed[i].binding.expected
+        if valid(host, i) && policy.enabled.contains(d.id) && includes(session.permissions, d.permissions) {
+            candidates.push(i)
+        }
+    }
+    for _ in 0..candidates.len() {
+        let before = ids.len()
+        for i in candidates {
+            let d = host.installed[i].binding.expected
+            if !ids.contains(d.id) && includes(ids, d.dependencies) { ids.push(d.id.clone()) }
+        }
+        if before == ids.len() { break }
+    }
+    ids
+}
+
+pub fn discover(host: Host, policy: Policy, session: Session) -> Vec<str> {
+    let ids = ready(host, policy, session)
+    let names: Vec<str> = []
+    for item in host.installed {
+        let d = item.binding.expected
+        if ids.contains(d.id) { names.push(d.capabilities[0].clone()) }
+    }
+    names.sort()
+    names
+}
+
+pub fn invoke(host: Host, policy: Policy, session: Session, capability: str, key: str) -> Reply {
+    let ids = ready(host, policy, session)
+    for item in host.installed {
+        let d = item.binding.expected
+        if ids.contains(d.id) && d.capabilities.contains(capability) {
+            let lookup = item.binding.lookup
+            let data = lookup(session.organization, key)
+            let outcome: Outcome = if data.is_some() { .Found } else { .Missing }
+            return Reply { outcome, data: data.clone() }
+        }
+    }
+    Reply { outcome: .Unavailable, data: .None }
+}

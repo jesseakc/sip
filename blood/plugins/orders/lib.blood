@@ -1,0 +1,30 @@
+namespace orders
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-work-orders", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["work_order:read"], capabilities: ["sip_work_orders_get"],
+            dependencies: ["sip-assets"]
+        },
+        lookup: find
+    }
+}
+
+@derive(std.Json)
+priv struct Order { id: str, asset_id: str, status: str }
+
+@derive(std.Json)
+priv struct Detail { data: Order }
+
+priv fn find(organization: str, key: str) -> Option<str> {
+    if key != "W1" { return .None }
+    let state: Status = match organization {
+        "north" => .InProgress,
+        "south" => .OnHold,
+        _ => { return .None }
+    }
+    let data = Order { id: key.clone(), asset_id: "A1", status: wire(state) }
+    .Some(std.json.encode(Detail { data }))
+}

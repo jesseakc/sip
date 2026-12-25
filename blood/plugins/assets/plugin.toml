@@ -1,0 +1,9 @@
+id = "sip-assets"
+name = "SIP Assets"
+version = "0.1.0"
+sip_version = "0.1.0"
+plugin_type = "functional"
+enabled_by_default = false
+permissions = ["asset:read"]
+capabilities = ["sip_assets_get"]
+dependencies = []

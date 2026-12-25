@@ -1,0 +1,26 @@
+namespace assets
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-assets", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["asset:read"], capabilities: ["sip_assets_get"], dependencies: []
+        },
+        lookup: find
+    }
+}
+
+@derive(std.Json)
+priv struct Asset { id: str, name: str }
+
+// Deliberately reuse an ID across synthetic organizations.
+priv fn find(organization: str, key: str) -> Option<str> {
+    if key != "A1" { return .None }
+    let name = match organization {
+        "north" => "North pump",
+        "south" => "South fan",
+        _ => { return .None }
+    }
+    .Some(std.json.encode(Asset { id: key.clone(), name }))
+}

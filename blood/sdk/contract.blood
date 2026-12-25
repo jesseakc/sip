@@ -1,0 +1,21 @@
+namespace sdk
+
+// Discovery metadata is never a grant. Keep raw TOML, URLs and credentials out.
+@derive(Eq, std.Json)
+pub struct Descriptor {
+    pub id: str
+    pub version: str
+    pub sip_version: str
+    pub plugin_type: str
+    pub permissions: Vec<str>
+    pub capabilities: Vec<str>
+    pub dependencies: Vec<str>
+    pub enabled_by_default: bool
+}
+
+// One read operation per trusted, statically linked plugin in this first slice.
+// The host supplies the organization. A lookup cannot choose its own principal.
+pub struct Binding {
+    pub expected: Descriptor
+    pub lookup: fn(str, str) -> Option<str>
+}

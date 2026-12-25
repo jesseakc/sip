@@ -1,0 +1,32 @@
+namespace kernel
+
+// Small OBS-001 subset. The host supplies opaque numeric references.
+// Unknown requests, lookup keys, payloads and raw session data stay out.
+@derive(std.Json)
+pub struct Event {
+    pub schema_version: u64
+    pub traceparent: Option<str>
+    pub observed_at: str
+    pub duration_ns: u64
+    pub tenant_ref: u64
+    pub actor_ref: u64
+    pub operation: str
+    pub code: str
+}
+
+pub fn event(trace: Option<std.log.SpanContext>, observed: std.time.Timestamp, elapsed: u64, tenant: u64, actor: u64, outcome: Outcome) -> Event {
+    let code = match outcome {
+        .Found => "ok",
+        .Missing => "not_found",
+        .Unavailable => "unavailable"
+    }
+    let parent: Option<str> = match trace {
+        .Some(ctx) => .Some(ctx.to_traceparent()),
+        .None => .None
+    }
+    Event {
+        schema_version: 1, traceparent: parent, tenant_ref: tenant,
+        observed_at: std.time.format_rfc3339(observed), duration_ns: elapsed,
+        actor_ref: actor, operation: "plugin.lookup", code
+    }
+}

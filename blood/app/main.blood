@@ -1,0 +1,87 @@
+namespace app
+
+// The composition root is the only package that knows concrete implementations.
+priv fn install(binding: sdk.Binding, path: str) -> kernel.Installation needs { std.sys.Fs } {
+    let source = std.sys.Fs.read_text(path) ?? ""
+    kernel.Installation { binding: binding.clone(), discovered: manifest.parse(source), healthy: true }
+}
+
+priv fn demo() -> kernel.Host needs { std.sys.Fs } {
+    kernel.Host {
+        installed: [
+            install(orders.binding(), "plugins/orders/plugin.toml"),
+            install(assets.binding(), "plugins/assets/plugin.toml")
+        ],
+        enabled: ["sip-assets", "sip-work-orders"]
+    }
+}
+
+priv fn fixture(org: str) -> kernel.Session {
+    kernel.Session {
+        organization: org.clone(), actor: "demo", active: true, epoch: 1, current_epoch: 1,
+        permissions: ["asset:read", "work_order:read"]
+    }
+}
+
+priv fn policy(org: str) -> kernel.Policy {
+    kernel.Policy { organization: org.clone(), enabled: ["sip-assets", "sip-work-orders"] }
+}
+
+priv fn print_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn trace_context() -> Option<std.log.SpanContext> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(24) ?? []
+    if bytes.len() != 24 { return .None }
+    let hi = std.bytes.load_u64_be(bytes, 0)
+    let lo = std.bytes.load_u64_be(bytes, 8)
+    let .Some(trace_id) = std.log.TraceId.from_u64s(hi, lo) else { return .None }
+    let .Some(span_id) = std.log.SpanId.from_u64(std.bytes.load_u64_be(bytes, 16)) else { return .None }
+    .Some(std.log.SpanContext { trace_id, span_id, flags: 1 })
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "inspect" {
+        let raw = std.sys.Fs.read_text(args[1]) ?? ""
+        let .Some(d) = manifest.parse(raw) else {
+            std.sys.Stdio.eprintln("unreadable or invalid manifest")
+            return 2
+        }
+        print_line(std.json.encode(d))?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "transitions" {
+        let states: Vec<orders.Status> = [
+            .Draft, .Open, .Assigned, .Accepted, .InProgress, .OnHold, .Completed, .Reviewed, .Closed, .Cancelled
+        ]
+        for a in states {
+            for b in states {
+                print_line("${orders.wire(a)} ${orders.wire(b)} ${orders.can_transition(a, b)}")?
+            }
+        }
+        return 0
+    }
+    if (args.len() == 2 && args[0] == "list") || (args.len() == 4 && args[0] == "get") {
+        if args[1] != "north" && args[1] != "south" { return 2 }
+        let host = demo()
+        let tenant = policy(args[1])
+        let session = fixture(args[1])
+        if args[0] == "list" {
+            print_line(std.json.encode(kernel.discover(host, tenant, session)))?
+            return 0
+        }
+        let trace = trace_context()
+        let timer = std.time.Timer.start()
+        let reply = kernel.invoke(host, tenant, session, args[2], args[3])
+        let tenant_ref: u64 = if args[1] == "north" { 1 } else { 2 }
+        let evt = kernel.event(trace, std.sys.Clock.wall(), timer.elapsed_ns(), tenant_ref, 1, reply.outcome)
+        std.sys.Stdio.eprintln(std.json.encode(evt))
+        let .Some(data) = reply.data else { return 1 }
+        print_line(data)?
+        return 0
+    }
+    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | list north|south | get north|south CAPABILITY KEY")
+    2
+}

@@ -1,0 +1,27 @@
+namespace manifest
+
+priv fn sample() -> str {
+    "id='p'\nversion='1'\nsip_version='0.1.0'\nplugin_type='ui'\nenabled_by_default=true\n"
+}
+
+test "optional lists can be absent and private settings are not projected" {
+    let .Some(d) = parse("${sample()}[ui]\ndev_url='private-example'") else {
+        assert false
+        return
+    }
+    assert d.dependencies.is_empty() && d.capabilities.is_empty()
+    assert !std.json.encode(d).contains("private-example")
+}
+
+test "reject malformed TOML and invalid permission or dependency arrays" {
+    assert parse("[").is_none()
+    assert parse("${sample()}permissions='asset:read'").is_none()
+    assert parse("${sample()}dependencies=['a','a']").is_none()
+    assert parse("${sample()}permissions=['a',42]").is_none()
+    assert parse("${sample()}capabilities=['  ']").is_none()
+}
+
+test "reject incomplete or unknown manifest types" {
+    assert parse("id='a'").is_none()
+    assert parse(sample().replace("'ui'", "'shell'")).is_none()
+}

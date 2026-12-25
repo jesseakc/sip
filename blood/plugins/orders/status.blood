@@ -1,0 +1,36 @@
+namespace orders
+
+@derive(Copy, Eq)
+pub enum Status { Draft, Open, Assigned, Accepted, InProgress, OnHold, Completed, Reviewed, Closed, Cancelled }
+
+pub fn wire(state: Status) -> str {
+    match state {
+        .Draft => "DRAFT",
+        .Open => "OPEN",
+        .Assigned => "ASSIGNED",
+        .Accepted => "ACCEPTED",
+        .InProgress => "IN_PROGRESS",
+        .OnHold => "ON_HOLD",
+        .Completed => "COMPLETED",
+        .Reviewed => "REVIEWED",
+        .Closed => "CLOSED",
+        .Cancelled => "CANCELLED"
+    }
+}
+
+// Domain eligibility only. No write is exposed. Review and cancellation also
+// require distinct server-side grants before any mutation is introduced.
+pub fn can_transition(current: Status, next: Status) -> bool {
+    match current {
+        .Draft => next is .Open | .Cancelled,
+        .Open => next is .Assigned | .Cancelled,
+        .Assigned => next is .Accepted | .Cancelled,
+        .Accepted => next is .InProgress | .Cancelled,
+        .InProgress => next is .OnHold | .Completed | .Cancelled,
+        .OnHold => next is .InProgress | .Cancelled,
+        .Completed => next == .Reviewed,
+        .Reviewed => next == .Closed,
+        .Closed => next is .Open | .InProgress | .Cancelled,
+        .Cancelled => false
+    }
+}

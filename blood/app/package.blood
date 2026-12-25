@@ -1,0 +1,12 @@
+Package {
+    name: "app"
+    entry: "app.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "sdk", caps: [] }
+        Dep { name: "kernel", caps: [] }
+        Dep { name: "manifest", caps: [] }
+        Dep { name: "assets", caps: [] }
+        Dep { name: "orders", caps: [] }
+    ]
+}
