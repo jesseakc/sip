@@ -8,11 +8,15 @@ knowledge. Start with the guide for what you want to do.
 The [Blood CLI](../blood/README.md) runs a read-only demonstration with synthetic data. Use the following guides on the `blood/plugin-foundation` branch.
 
 - [Build and run on Linux](../blood/README.md#build-on-linux)
-- [How the host and plugins work](architecture.md#blood-runtime)
+- [How the host and plugins work today](architecture.md#blood-runtime)
+- [SIPcore architecture decision](../blood/SIPCORE.md)
+- [Plugin execution models and conformance](../blood/PLUGIN-CONTRACT.md)
+- [Detailed implementation milestones](../blood/ROADMAP.md)
+- [Placement rule and PR Worker checklist](../blood/AGENTS.md)
 - [Add a read plugin](../blood/README.md#add-a-trusted-read-plugin)
 - [Development log and measurements](../blood/DEVLOG.md)
 - [Progress and next checks](PROGRESS.md#blood-prototype)
-- [Migration plan and PR register](../blood/MIGRATION.md)
+- [Migration review and PR register](../blood/MIGRATION.md)
 
 ## Get started with the web application
 

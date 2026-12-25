@@ -2,6 +2,8 @@
 
 ## Blood runtime
 
+**Target design.** The [SIPcore decision](../blood/SIPCORE.md) defines a Blood-only host and native SDK. The [contract plan](../blood/PLUGIN-CONTRACT.md) covers native, isolated and remote execution. The diagram below shows the current CLI.
+
 The [Blood prototype](../blood/README.md) runs as a standalone CLI. The web application described below remains the reference for the data model and response shapes. The CLI never connects to its database or API.
 
 ```mermaid
@@ -21,7 +23,7 @@ The [app](../blood/app/main.blood) chooses linked handlers and supplies fixture 
 
 For example, `sip-work-orders` depends on `sip-assets` by ID. Withholding `asset:read` removes both lookups. Withholding only `work_order:read` leaves the asset lookup available. A caller cannot reuse an earlier discovery result to bypass an updated policy. [Host tests](../blood/app/host_tests.blood) exercise these cases.
 
-A successful lookup returns a minimal JSON projection. The CLI writes a separate diagnostic event for each lookup, including rejected ones. Persistent state, network authentication, cross-process traces and storage providers remain [planned work](../blood/MIGRATION.md#work-sequence).
+A successful lookup returns a minimal JSON projection. The CLI writes a separate diagnostic event for each lookup, including rejected ones. Persistent state, network authentication, cross-process traces and storage providers remain [planned work](../blood/ROADMAP.md).
 
 ## Web application architecture
 

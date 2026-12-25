@@ -4,6 +4,8 @@
 
 ## Blood development
 
+Follow the [contributor and PR Worker checklist](../blood/AGENTS.md). Every proposed addition to SIPcore must explain why a plugin cannot reasonably implement it. See the [placement examples](../blood/SIPCORE.md#rule-for-changing-the-core) and [milestone tests](../blood/ROADMAP.md).
+
 Use the [Blood quick start](../blood/README.md#build-on-linux) to check out `blood/plugin-foundation`. Keep the entire repository. The compatibility tests read the Rust status definitions and three web plugin manifests without compiling Rust or launching the service.
 
 From the repository root, run the full local check with `./blood/verify.sh`. Run demo commands from inside `blood/` so the CLI can find its manifests.

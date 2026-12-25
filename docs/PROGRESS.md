@@ -2,6 +2,8 @@
 
 ## Blood prototype
 
+**Decision recorded.** The [SIPcore architecture](../blood/SIPCORE.md) calls for a host and native SDK entirely in Blood. The [roadmap](../blood/ROADMAP.md) defines acceptance tests for an empty host, replaceable providers and language-independent extensions. The table tracks the running implementation.
+
 As of 25 December 2026, the [first public build](https://github.com/jesseakc/sip/commit/769a5b17a0b8e89949499b11ce8ae303051a7786) runs locally on Linux with synthetic records.
 
 | Area | Verified in the prototype | Remaining work |
@@ -12,9 +14,9 @@ As of 25 December 2026, the [first public build](https://github.com/jesseakc/sip
 | Observability | A local lookup event with timing, trace context and fixed outcome codes | Cross-process propagation, plugin conformance, bounded collection and separate security audit |
 | Verification | 18 native tests and seven independent checks on Linux | Automated Blood checks on a fresh CI runner |
 
-**Next milestone.** Trace a permitted lookup and a denied lookup across a process boundary without logging keys or record contents. Follow [#74](https://github.com/jesseakc/sip/pull/74), [#72](https://github.com/jesseakc/sip/pull/72) and [#73](https://github.com/jesseakc/sip/pull/73) in the [existing queue](https://github.com/jesseakc/sip/issues/82).
+**Next milestone.** Start with the [local event contract](../blood/ROADMAP.md#first-implementation-pr). Then trace a permitted lookup and a denied lookup across a process boundary without logging keys or record contents. Follow [#74](https://github.com/jesseakc/sip/pull/74), [#72](https://github.com/jesseakc/sip/pull/72) and [#73](https://github.com/jesseakc/sip/pull/73) in the [existing queue](https://github.com/jesseakc/sip/issues/82).
 
-[Run the CLI](../blood/README.md) · [Read the development log](../blood/DEVLOG.md) · [Review the rollout sequence](../blood/MIGRATION.md#work-sequence)
+[Run the CLI](../blood/README.md) · [Read the development log](../blood/DEVLOG.md) · [Review the rollout sequence](../blood/ROADMAP.md)
 
 ## Web application requirements snapshot
 

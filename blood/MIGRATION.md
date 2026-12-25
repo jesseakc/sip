@@ -34,6 +34,8 @@ Of the 95 drafts, the last tagged worker reports in the retrieved discussions in
 
 ## The plugin boundary
 
+The [accepted SIPcore decision](SIPCORE.md) and [plugin contract plan](PLUGIN-CONTRACT.md) expand this review. The host and native SDK will be written entirely in Blood. Business features remain removable, and external integrations can use other languages.
+
 | Layer | Responsibility | Extension rule |
 | --- | --- | --- |
 | Host | Trusted session and tenant context, capability policy, dependency resolution, lifecycle, dispatch and audit obligations | No domain tables, UI pages, model clients, billing rules or inventory calculations. |
@@ -80,19 +82,9 @@ The cache grew by about 4.7 MiB over the five changed builds. This sample is too
 
 ## Work sequence
 
-The existing [queue in issue #82](https://github.com/jesseakc/sip/issues/82) puts observability before cloud staging. It remains unchanged. The following is a proposed Blood delivery sequence, not a replacement queue. Preserve active leases, review gates, independent Repogan review and human merge approval. Run new work on an isolated branch until parity is established.
+Use the [delivery plan](ROADMAP.md) for the current milestones, acceptance tests and rollback conditions. The [original review](https://github.com/jesseakc/sip/blob/769a5b17a0b8e89949499b11ce8ae303051a7786/blood/MIGRATION.md#work-sequence) records the initial proposal. [Issue #82](https://github.com/jesseakc/sip/issues/82) continues to govern PR Worker dispatch.
 
-| Order | Deliverable | Acceptance test |
-| --- | --- | --- |
-| 1 | Finish the #74 event contract with #72 propagation and #73 plugin conformance. Use #27, #64 and #100 as host constraints. | Trace one authorized and one rejected lookup across a process boundary. Reject stale sessions and denied tenant reads. Capture no keys or raw payloads. |
-| 2 | Complete the #82 P0 sequence with #75, #76, #77, #78, #79, #80 and #81 in order. Reconcile duplicate OBS documents in six of those drafts. | Bounded offline collection, separate audit, scoped bundles and diagnostics work without a model, external collector or viewer. Optional integrations pass their own tests. |
-| 3 | Add the #57 Blood CI job and complete #27 lifecycle and #64 durable enablement. Use #104 instead of #28. | A restart preserves policy. A disabled capability disappears immediately from every surface. Verify dependency versions, failed rollout and rollback. CI runs on a fresh checkout. |
-| 4 | Prove #30, #31 and #32 with a PostgreSQL provider and one isolated installation. Use the existing SQL history. | Apply and restore a disposable database. With pool size one, alternate two organizations across success, failure and cancellation. Require transaction-local organization context, explicit scoping and RLS under a non-bypass role. Test active membership, logout, role change and cross-tenant denials. |
-| 5 | Add a read-only HTTP adapter and connect the current shell. Verify discovery and asset, location and work-order detail before adding writes. | Compare status, field names, nesting, error bodies and pagination with current endpoints. Test ordinary, absent, denied and revoked reads. No secret material in metadata. |
-| 6 | Keep #29, #40 and #41 as release gates. Use #88 and #89 to reconcile staging, then implement each domain write path behind its own switch. | Rehearse rollback with a dedicated database. One authoritative writer per operation. Require idempotency, concurrency checks and durable audit or outbox commits. Exercise 7 locations, 585 assets, 766 parts and 10,785 synthetic orders. |
-| 7 | Expand optional domains and adapters using the register below. Try OpenCode first for local MCP after #5 and #97 through #101. | Install and remove each plugin independently, test upgrades, and publish support claims only after reproducible evidence. |
-
-**Rollback.** Keep the existing application authoritative through read-only comparisons. Route a pilot back to it on any unexpected authorization result, contract mismatch, loss of evidence or restore failure. Do not enable a Blood writer until its data is readable by the fallback version and a rollback drill has passed. The [Blood project](https://github.com/anomalyco/blood/tree/v0.0.23) identifies its pre-alpha status and unaudited crypto and TLS. Keep real credentials, customer data and production ingress outside this prototype.
+The first work is the [event contract](ROADMAP.md#first-implementation-pr). Keep the Rust application available through read comparisons. A writer can move only after a successful [recovery drill](ROADMAP.md#4-compare-reads-and-rehearse-recovery) and [single-writer checks](ROADMAP.md#5-introduce-writes-one-operation-at-a-time).
 
 ## PR register
 

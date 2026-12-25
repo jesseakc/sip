@@ -1,6 +1,8 @@
 # SIP in Blood
 
-[Development log](DEVLOG.md) · [Architecture](../docs/architecture.md#blood-runtime) · [Migration plan](MIGRATION.md#work-sequence) · [PR register](MIGRATION.md#pr-register)
+[Development log](DEVLOG.md) · [Current runtime](../docs/architecture.md#blood-runtime) · [Roadmap](ROADMAP.md) · [PR register](MIGRATION.md#pr-register)
+
+The [SIPcore decision](SIPCORE.md) puts the host and native SDK entirely in Blood. See the [plugin contract plan](PLUGIN-CONTRACT.md) for execution models and [contributor guidance](AGENTS.md) for the rule on adding features to the core.
 
 This native CLI demonstrates a plugin host with two read-only operations. The same record IDs exist in two synthetic organizations. Changing the organization changes the result.
 

@@ -1,6 +1,12 @@
 # SIP Blood development log
 
-[Run the prototype](README.md) · [Roadmap](MIGRATION.md#work-sequence) · [Current status](../docs/PROGRESS.md#blood-prototype)
+[Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
+
+## 25 December 2026 · SIPcore design decision
+
+We chose Blood for the entire host and native SDK. The test for putting a feature in the core is whether a plugin could reasonably implement it. For example, an order's state transition belongs in the orders plugin. Checking that a revoked caller cannot invoke any handler belongs in the host.
+
+The [decision record](SIPCORE.md) defines the boundary. The [execution plan](PLUGIN-CONTRACT.md) keeps the door open to other languages. The separate empty build, WebAssembly runtime and remote service adapter remain planned. This entry records a design decision and makes no change to the executable.
 
 ## 25 December 2026 · First public build
 

@@ -11,6 +11,8 @@ The Blood CLI and the web application both read TOML. They use different code to
 
 ## Blood plugin lifecycle
 
+These steps describe the native CLI. The [plugin contract plan](../../blood/PLUGIN-CONTRACT.md) covers isolation, remote services, lifecycle transitions and conformance tests. A plugin's role (UI, functional or hybrid) and its execution model are independent choices.
+
 1. The [app](../../blood/app/main.blood) registers a trusted SDK binding with a file path. Adding code requires rebuilding the binary.
 2. The reader checks the [shared manifest fields](manifest-reference.md#blood-manifest-subset). Missing or incompatible metadata leaves the binding unavailable.
 3. The [host](../../blood/kernel/lib.blood) requires a current fixture session, matching organization, installation and tenant selections, a healthy binding and all required permissions. Duplicate IDs or capability names disqualify the conflicting bindings.
