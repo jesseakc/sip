@@ -2,6 +2,55 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 26 December 2026 · Local event contract
+
+The host now validates every encoded lookup event against an explicit
+eight-field allowlist and classifies refusals with stable outcome codes:
+`ok`, `not_found`, `denied`, `stale_session`, `dependency_disabled` and
+`unavailable`. Public behavior is unchanged: a refusal exits `1`, writes no
+data to standard output and never reaches the plugin handler; only the stderr
+diagnostic separates the policy reason. When trace creation fails, the event is
+still emitted with `traceparent: null`.
+
+The [event contract](EVENTS.md) records the fields, outcome semantics, redaction
+rules and negative cases. Sanitized expectations live in
+[expected_events.json](tests/expected_events.json). The change is confined to
+the kernel, CLI tests and documentation; the Rust reference and web application
+are untouched. No stored data or migration changes are involved because these
+events are transient stderr diagnostics.
+
+### What we tested
+
+Tested revision: `4bee1fcdc0f7aba5a455cb8b578cfcab1a6a6cd9` on
+`blood/obs-001-event-contract`, using Blood 0.0.23, Clang 21.1.8 and
+Python 3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| [Host tests](app/host_tests.blood) | 22 native tests passed, including outcome classification, trace failure, allowlist rejection and marker redaction |
+| [Contract tests](tests/contracts.py) | Seven checks passed, including allowlist validation, sanitized expected events and stderr/stdout disclosure probes |
+| `blood build app.main -o out/sip` | succeeded |
+
+Negative coverage includes unknown, duplicate, missing and malformed event
+fields; denied, missing, stale-session, disabled-dependency and unknown-
+capability outcomes; and synthetic markers in keys, capabilities, permissions,
+environment credentials and handler responses. Blocked calls returned no data
+and no handler output.
+
+### Still open
+
+Cross-process trace propagation ([#72](https://github.com/jesseakc/sip/pull/72)),
+plugin SDK conformance ([#73](https://github.com/jesseakc/sip/pull/73)), bounded
+collection ([#75](https://github.com/jesseakc/sip/pull/75)), durable security
+audit ([#76](https://github.com/jesseakc/sip/pull/76)) and Blood CI on a clean
+runner ([#57](https://github.com/jesseakc/sip/pull/57)) remain planned. No
+production collector, audit sink or cross-process trace is claimed.
+
 ## 25 December 2026 · SIPcore design decision
 
 We chose Blood for the entire host and native SDK. The test for putting a feature in the core is whether a plugin could reasonably implement it. For example, an order's state transition belongs in the orders plugin. Checking that a revoked caller cannot invoke any handler belongs in the host.
