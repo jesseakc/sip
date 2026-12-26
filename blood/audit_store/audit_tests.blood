@@ -1,0 +1,161 @@
+namespace audit_store
+
+priv fn draft(tenant_ref: u64, outcome: str) -> kernel.AuditDraft {
+    kernel.AuditDraft {
+        schema_version: 1,
+        tenant_ref,
+        actor_ref: 1,
+        action: "work_order.transition",
+        resource_ref: "work_order_1",
+        outcome: outcome.clone(),
+        observed_at: "2026-12-25T00:00:00Z",
+        traceparent: .None
+    }
+}
+
+priv fn policy(org: str) -> kernel.Policy {
+    kernel.Policy { organization: org.clone(), enabled: [] }
+}
+
+priv fn session(org: str, permissions: Vec<str>) -> kernel.Session {
+    kernel.Session {
+        organization: org.clone(), actor: "demo", active: true,
+        epoch: 1, current_epoch: 1, permissions: permissions.clone()
+    }
+}
+
+test "durable local audit adapter chains records per tenant" {
+    provide { std.sys.MemFs } {
+        let base = "/audit"
+        assert append_record(base, draft(1, "allowed"))
+        assert append_record(base, draft(1, "committed"))
+        assert append_record(base, draft(2, "committed"))
+        let some1 = read_tenant(base, 1)
+        assert some1.is_some()
+        let records1 = some1 ?? return
+        assert records1.len() == 2
+        assert records1[0].sequence == 1
+        assert records1[0].event_id == "audit:1:1"
+        assert records1[0].prev_hash == "0000000000000000000000000000000000000000000000000000000000000000"
+        assert records1[1].sequence == 2
+        assert records1[1].event_id == "audit:1:2"
+        assert records1[1].prev_hash == records1[0].record_hash
+        assert records1[1].record_hash != records1[0].record_hash
+        assert kernel.audit_record_valid(records1[0])
+        assert kernel.audit_record_valid(records1[1])
+        assert verify_tenant(base, 1) && verify_tenant(base, 2)
+        let records2 = read_tenant(base, 2) ?? return
+        assert records2.len() == 1 && records2[0].event_id == "audit:2:1"
+
+        let allowed_session = session("north", ["audit:read"])
+        let allowed = read_authorized(base, policy("north"), allowed_session, 1)
+        assert allowed.is_some()
+        let missing_perm = session("north", ["asset:read"])
+        assert read_authorized(base, policy("north"), missing_perm, 1).is_none()
+        let stale = allowed_session
+        stale.current_epoch = 2
+        assert read_authorized(base, policy("north"), stale, 1).is_none()
+        let foreign = session("south", ["audit:read"])
+        assert read_authorized(base, policy("north"), foreign, 1).is_none()
+        assert read_authorized(base, policy("north"), allowed_session, 0).is_none()
+    }
+}
+
+test "authorized export is tenant scoped and denied without permission" {
+    provide { std.sys.MemFs } {
+        let base = "/audit"
+        assert append_record(base, draft(1, "committed"))
+        assert append_record(base, draft(2, "committed"))
+        let allowed_session = session("north", ["audit:read"])
+        assert export_authorized(base, "/export-1.jsonl", policy("north"), allowed_session, 1)
+        let text = std.sys.Fs.read_text("/export-1.jsonl") ?? ""
+        assert text.contains("audit:1:1")
+        assert !text.contains("audit:2:1")
+        let denied_session = session("north", ["asset:read"])
+        assert !export_authorized(base, "/export-denied.jsonl", policy("north"), denied_session, 1)
+        let exists = std.sys.Fs.exists("/export-denied.jsonl") ?? true
+        assert !exists
+    }
+}
+
+test "tampering and truncation are detected and preserve incident file" {
+    provide { std.sys.MemFs } {
+        let base = "/audit"
+        assert append_record(base, draft(1, "allowed"))
+        assert append_record(base, draft(1, "committed"))
+        let path = "/audit/audit-tenant-1.jsonl"
+        let original = std.sys.Fs.read_text(path) ?? ""
+        assert original.contains("\"outcome\":\"committed\"")
+        let tampered = original.replace("\"outcome\":\"committed\"", "\"outcome\":\"allowed\"")
+        assert tampered != original
+        std.sys.Fs.write(path, std.bytes.of_str(tampered)) ?? assert false
+        assert !verify_tenant(base, 1)
+        assert read_tenant(base, 1).is_none()
+        assert read_authorized(base, policy("north"), session("north", ["audit:read"]), 1).is_none()
+        // A failed append must not overwrite or truncate existing evidence.
+        assert !append_record(base, draft(1, "failed"))
+        let after = std.sys.Fs.read_text(path) ?? ""
+        assert after == tampered
+
+        let truncated = original.replace("\"outcome\":\"committed\"", "\"outcome\":\"allowed")
+        std.sys.write_text(path, truncated)?
+        assert !verify_tenant(base, 1)
+    }
+}
+
+test "protected mutation fails closed when audit sink is unavailable" {
+    provide { std.sys.MemFs } {
+        let base = "/audit"
+        let mutated = false
+        let unavailable = kernel.commit_with_audit(
+            draft(1, "allowed"),
+            { _d => false },
+            { => mutated = true; true }
+        )
+        assert unavailable == .AuditUnavailable
+        assert !mutated
+        assert read_tenant(base, 1).is_some()
+
+        let fake_append_called = false
+        let invalid = kernel.AuditDraft {
+            schema_version: 1, tenant_ref: 1, actor_ref: 1,
+            action: "secret-marker", resource_ref: "work_order_1",
+            outcome: "allowed", observed_at: "2026-12-25T00:00:00Z",
+            traceparent: .None
+        }
+        let rejected = kernel.commit_with_audit(
+            invalid,
+            { _d => fake_append_called = true; true },
+            { => mutated = true; true }
+        )
+        assert rejected == .AuditUnavailable
+        assert !fake_append_called && !mutated
+
+        let committed = kernel.commit_with_audit(
+            draft(1, "allowed"),
+            { d => append_record(base, d) },
+            { => mutated = true; true }
+        )
+        assert committed == .Committed
+        assert mutated
+        let records = read_tenant(base, 1) ?? return
+        assert records.len() == 1
+        assert records[0].event_id == "audit:1:1"
+    }
+}
+
+test "unavailable durable directory refuses mutation without losing evidence" {
+    provide { std.sys.MemFs } {
+        // A regular file where the directory should be makes the adapter fail.
+        std.sys.write_text("/blocked", "not-a-directory")?
+        let mutated = false
+        let result = kernel.commit_with_audit(
+            draft(1, "allowed"),
+            { d => append_record("/blocked", d) },
+            { => mutated = true; true }
+        )
+        assert result == .AuditUnavailable
+        assert !mutated
+        assert verify_tenant("/blocked", 1) || read_tenant("/blocked", 1).is_none()
+    }
+}

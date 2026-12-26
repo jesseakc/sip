@@ -2,7 +2,7 @@
 
 [Decision](SIPCORE.md) · [Plugin contract](PLUGIN-CONTRACT.md) · [Current results](DEVLOG.md) · [106-PR register](MIGRATION.md#pr-register) · [Contributor checklist](AGENTS.md)
 
-**The local event contract, cross-process trace propagation/synthetic clock offset, plugin telemetry conformance and bounded collection are implemented in [Blood](EVENTS.md)** ([tracing](TRACING.md), [SDK](SDK.md), [collector](COLLECTOR.md)). Separate durable security audit ([#76](https://github.com/jesseakc/sip/pull/76)) is next. The local proof includes allowed and rejected lookups with traceable outcomes, strictly validated event fields, parent/child trace links, runtime telemetry enforcement, bounded tenant-aware collection with consent and no sensitive inputs in diagnostic events or buffers.
+**The local event contract, cross-process trace propagation/synthetic clock offset, plugin telemetry conformance, bounded collection and durable security audit are implemented in [Blood](EVENTS.md)** ([tracing](TRACING.md), [SDK](SDK.md), [collector](COLLECTOR.md), [audit](AUDIT.md)). The P0 OBS-001 through OBS-005 slice is complete; later OBS support bundles, diagnostics, alerts and viewer work remain planned. The local proof includes allowed and rejected lookups with traceable outcomes, strictly validated event fields, parent/child trace links, runtime telemetry enforcement, bounded tenant-aware collection with consent, fail-closed protected mutation audit and no sensitive inputs in diagnostic events, buffers or audit records.
 
 ## Starting point
 

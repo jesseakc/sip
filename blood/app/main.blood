@@ -22,6 +22,16 @@ priv struct ConformanceResult {
 }
 
 @derive(std.Json)
+priv struct AuditDemoResult {
+    schema_version: u64
+    status: str
+    committed: bool
+    mutated: bool
+    records: u64
+    verified: bool
+}
+
+@derive(std.Json)
 priv struct CollectorStressResult {
     schema_version: u64
     volume: u64
@@ -173,6 +183,39 @@ priv fn emit_event(encoded: str) needs { std.sys.Stdio } {
     }
 }
 
+// End-to-end protected mutation against the durable local reference audit
+// adapter. The mutation flag can only become true after a durable append.
+priv fn audit_demo(dir: str) -> AuditDemoResult needs { std.sys.Clock, std.sys.Fs } {
+    let observed = std.time.format_rfc3339(std.sys.Clock.wall())
+    let draft = kernel.AuditDraft {
+        schema_version: 1, tenant_ref: 1, actor_ref: 1,
+        action: "work_order.transition", resource_ref: "work_order_1",
+        outcome: "committed", observed_at: observed, traceparent: .None
+    }
+    let mutated = false
+    let commit = kernel.commit_with_audit(
+        draft,
+        { d => audit_store.append_record(dir, d) },
+        { => mutated = true; true }
+    )
+    let status = match commit {
+        .Committed => "committed",
+        .MutationFailed => "mutation_failed",
+        .AuditUnavailable => "audit_unavailable"
+    }
+    let records = audit_store.read_tenant(dir, 1)
+    let count = match records {
+        .Some(items) => items.len(),
+        .None => 0
+    }
+    let verified = audit_store.verify_tenant(dir, 1) && count > 0
+    AuditDemoResult {
+        schema_version: 1, status,
+        committed: commit == .Committed, mutated,
+        records: count, verified
+    }
+}
+
 // Deterministic synthetic stress for OBS-004 buffer bounds and occupancy.
 // Uses a local synthetic connected exporter only; no external transmission.
 priv fn collector_stress() -> Vec<CollectorStressResult> needs { std.sys.Clock } {
@@ -264,6 +307,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(std.json.encode(collector_stress()))?
         return 0
     }
+    if args.len() == 2 && args[0] == "audit-demo" {
+        print_line(std.json.encode(audit_demo(args[1])))?
+        return 0
+    }
     if args.len() == 1 && args[0] == "conform" {
         let results: Vec<ConformanceResult> = []
         let assets_binding = assets.binding()
@@ -306,6 +353,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(data)?
         return 0
     }
-    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | list north|south | get north|south CAPABILITY KEY")
+    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | audit-demo DIR | list north|south | get north|south CAPABILITY KEY")
     2
 }

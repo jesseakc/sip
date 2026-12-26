@@ -756,6 +756,124 @@ test "SDK telemetry helpers validate stable codes, traces and audit separation" 
     assert !sdk.emit_audit(audit_accept, "Bad Marker")
 }
 
+priv fn audit_draft(tenant_ref: u64, action: str, outcome: str) -> kernel.AuditDraft {
+    kernel.AuditDraft {
+        schema_version: 1, tenant_ref, actor_ref: 1,
+        action: action.clone(), resource_ref: "work_order_1",
+        outcome: outcome.clone(), observed_at: "2026-12-25T00:00:00Z",
+        traceparent: .None
+    }
+}
+
+test "audit schema is versioned strict and tamper evident" {
+    let draft = audit_draft(1, "work_order.transition", "committed")
+    let zero_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+    let .Some(record) = kernel.build_audit_record(draft, 1, zero_hash) else {
+        assert false
+        return
+    }
+    assert record.schema_version == 1
+    assert record.event_id == "audit:1:1"
+    assert kernel.audit_event_id(1, 1) == "audit:1:1"
+    assert kernel.audit_event_id(2, 1) != record.event_id
+    assert kernel.audit_event_id(1, 2) != record.event_id
+    assert record.sequence == 1 && record.prev_hash == zero_hash
+    assert record.record_hash.len() == 64
+    assert kernel.audit_record_valid(record)
+    let encoded = std.json.encode(record)
+    assert kernel.validate_audit_record(encoded)
+    assert !kernel.validate_audit_record(encoded.replace("\"outcome\":\"committed\"", "\"outcome\":\"allowed\""))
+    assert !kernel.validate_audit_record(encoded.replace("\"schema_version\":1", "\"schema_version\":2"))
+    assert !kernel.validate_audit_record(encoded.replace("\"schema_version\":1", "\"schema_version\":\"1\""))
+    assert !kernel.validate_audit_record(encoded.replace(",\"record_hash\":\"${record.record_hash}\"", ""))
+    assert !kernel.validate_audit_record(encoded.replace("\"outcome\":\"committed\"", "\"outcome\":\"committed\",\"secret\":\"x\""))
+    assert !kernel.validate_audit_record(encoded.replace("\"outcome\":\"committed\"", "\"outcome\":\"committed\",\"outcome\":\"committed\""))
+    assert !kernel.validate_audit_record("${encoded} trailing")
+    assert !kernel.validate_audit_record("{")
+
+    let bad = record.clone()
+    bad.record_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert !kernel.audit_record_valid(bad)
+    let bad_prev = record.clone()
+    bad_prev.prev_hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    assert !kernel.audit_record_valid(bad_prev)
+    assert kernel.build_audit_record(audit_draft(1, "work_order.transition", "committed"), 0, zero_hash).is_none()
+    assert kernel.build_audit_record(audit_draft(1, "work_order.transition", "committed"), 1, "short").is_none()
+    assert kernel.build_audit_record(audit_draft(0, "work_order.transition", "committed"), 1, zero_hash).is_none()
+    assert kernel.build_audit_record(audit_draft(1, "secret-marker", "committed"), 1, zero_hash).is_none()
+    assert kernel.build_audit_record(audit_draft(1, "work_order.transition", "unknown"), 1, zero_hash).is_none()
+    let bad_time = audit_draft(1, "work_order.transition", "committed")
+    bad_time.observed_at = "yesterday"
+    assert !kernel.audit_draft_valid(bad_time)
+    let bad_trace = audit_draft(1, "work_order.transition", "committed")
+    bad_trace.traceparent = .Some("not-a-traceparent")
+    assert !kernel.audit_draft_valid(bad_trace)
+    let traced = audit_draft(1, "work_order.transition", "denied")
+    traced.traceparent = .Some("00-00000000000000010000000000000002-0000000000000003-01")
+    assert kernel.audit_draft_valid(traced)
+}
+
+test "audit access control requires active matching tenant and audit permission" {
+    let p = policy("north")
+    let s = fixture("north")
+    s.permissions = ["audit:read"]
+    assert kernel.audit_read_allowed(p, s, 1, 1)
+    assert !kernel.audit_read_allowed(p, s, 2, 1)
+    assert !kernel.audit_read_allowed(p, s, 1, 2)
+    assert !kernel.audit_read_allowed(p, s, 0, 0)
+    let no_perm = fixture("north")
+    no_perm.permissions = ["asset:read"]
+    assert !kernel.audit_read_allowed(p, no_perm, 1, 1)
+    let stale = fixture("north")
+    stale.permissions = ["audit:read"]
+    stale.current_epoch = 2
+    assert !kernel.audit_read_allowed(p, stale, 1, 1)
+    let inactive = fixture("north")
+    inactive.permissions = ["audit:read"]
+    inactive.active = false
+    assert !kernel.audit_read_allowed(p, inactive, 1, 1)
+    let foreign = fixture("north")
+    foreign.permissions = ["audit:read"]
+    assert !kernel.audit_read_allowed(policy("south"), foreign, 1, 1)
+}
+
+test "audit commit gate fails closed and never runs mutation without durable append" {
+    let draft = audit_draft(1, "work_order.transition", "allowed")
+    let mutated = false
+    let unavailable = kernel.commit_with_audit(
+        draft,
+        { _d => false },
+        { => mutated = true; true }
+    )
+    assert unavailable == .AuditUnavailable
+    assert !mutated
+
+    let append_called = false
+    let invalid = audit_draft(1, "secret-marker", "allowed")
+    let rejected = kernel.commit_with_audit(
+        invalid,
+        { _d => append_called = true; true },
+        { => mutated = true; true }
+    )
+    assert rejected == .AuditUnavailable
+    assert !append_called && !mutated
+
+    let committed = kernel.commit_with_audit(
+        draft.clone(),
+        { _d => true },
+        { => mutated = true; true }
+    )
+    assert committed == .Committed
+    assert mutated
+
+    let failed = kernel.commit_with_audit(
+        draft,
+        { _d => true },
+        { => false }
+    )
+    assert failed == .MutationFailed
+}
+
 test "handler output and request markers stay out of encoded events" {
     let b = assets.binding()
     b.expected.id = "marker-module"

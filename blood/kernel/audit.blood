@@ -1,0 +1,230 @@
+namespace kernel
+
+// OBS-005 security audit contract. The kernel owns the versioned record schema,
+// stable event identifiers, fail-closed protected-mutation gate and tenant
+// access check. Storage/export adapters are replaceable packages.
+
+@derive(Eq, std.Json)
+pub struct AuditDraft {
+    pub schema_version: u64
+    pub tenant_ref: u64
+    pub actor_ref: u64
+    pub action: str
+    pub resource_ref: str
+    pub outcome: str
+    pub observed_at: str
+    pub traceparent: Option<str>
+}
+
+@derive(Eq, std.Json)
+pub struct AuditRecord {
+    pub schema_version: u64
+    pub event_id: str
+    pub sequence: u64
+    pub tenant_ref: u64
+    pub actor_ref: u64
+    pub action: str
+    pub resource_ref: str
+    pub outcome: str
+    pub observed_at: str
+    pub traceparent: Option<str>
+    pub prev_hash: str
+    pub record_hash: str
+}
+
+@derive(Copy, Eq)
+pub enum AuditCommit { Committed, MutationFailed, AuditUnavailable }
+
+pub fn audit_event_id(tenant_ref: u64, sequence: u64) -> str {
+    "audit:$tenant_ref:$sequence"
+}
+
+priv fn audit_outcome_valid(outcome: str) -> bool {
+    match outcome {
+        "allowed" => true,
+        "denied" => true,
+        "committed" => true,
+        "failed" => true,
+        "unavailable" => true,
+        _ => false
+    }
+}
+
+priv fn hash_hex_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+pub fn audit_draft_valid(draft: AuditDraft) -> bool {
+    if draft.schema_version != 1 || draft.tenant_ref == 0 || draft.actor_ref == 0 {
+        return false
+    }
+    if !sdk.stable_code_valid(draft.action) ||
+        !sdk.stable_code_valid(draft.resource_ref) ||
+        !audit_outcome_valid(draft.outcome) { return false }
+    if !valid_observed_at(draft.observed_at) { return false }
+    match draft.traceparent {
+        .Some(value) => sdk.validate_traceparent(value),
+        .None => true
+    }
+}
+
+@derive(std.Json)
+priv struct AuditHashInput {
+    schema_version: u64
+    event_id: str
+    sequence: u64
+    tenant_ref: u64
+    actor_ref: u64
+    action: str
+    resource_ref: str
+    outcome: str
+    observed_at: str
+    traceparent: Option<str>
+    prev_hash: str
+}
+
+priv fn audit_hash_input(record: AuditRecord) -> AuditHashInput {
+    AuditHashInput {
+        schema_version: record.schema_version,
+        event_id: record.event_id.clone(),
+        sequence: record.sequence,
+        tenant_ref: record.tenant_ref,
+        actor_ref: record.actor_ref,
+        action: record.action.clone(),
+        resource_ref: record.resource_ref.clone(),
+        outcome: record.outcome.clone(),
+        observed_at: record.observed_at.clone(),
+        traceparent: record.traceparent.clone(),
+        prev_hash: record.prev_hash.clone()
+    }
+}
+
+pub fn audit_record_hash(record: AuditRecord) -> str {
+    let input = audit_hash_input(record)
+    let encoded = std.json.encode(input)
+    let digest = std.crypto.sha256(std.bytes.of_str(encoded))
+    std.enc.hex_32(digest)
+}
+
+pub fn build_audit_record(draft: AuditDraft, sequence: u64, prev_hash: str) -> Option<AuditRecord> {
+    if !audit_draft_valid(draft) || sequence == 0 || !hash_hex_valid(prev_hash) {
+        return .None
+    }
+    let event_id = audit_event_id(draft.tenant_ref, sequence)
+    let record = AuditRecord {
+        schema_version: 1,
+        event_id: event_id.clone(),
+        sequence,
+        tenant_ref: draft.tenant_ref,
+        actor_ref: draft.actor_ref,
+        action: draft.action.clone(),
+        resource_ref: draft.resource_ref.clone(),
+        outcome: draft.outcome.clone(),
+        observed_at: draft.observed_at.clone(),
+        traceparent: draft.traceparent.clone(),
+        prev_hash: prev_hash.clone(),
+        record_hash: ""
+    }
+    let hash = audit_record_hash(record)
+    .Some(AuditRecord {
+        schema_version: 1, event_id, sequence,
+        tenant_ref: draft.tenant_ref, actor_ref: draft.actor_ref,
+        action: draft.action.clone(), resource_ref: draft.resource_ref.clone(),
+        outcome: draft.outcome.clone(), observed_at: draft.observed_at.clone(),
+        traceparent: draft.traceparent.clone(), prev_hash: prev_hash.clone(),
+        record_hash: hash
+    })
+}
+
+pub fn audit_record_valid(record: AuditRecord) -> bool {
+    let draft = AuditDraft {
+        schema_version: record.schema_version,
+        tenant_ref: record.tenant_ref,
+        actor_ref: record.actor_ref,
+        action: record.action.clone(),
+        resource_ref: record.resource_ref.clone(),
+        outcome: record.outcome.clone(),
+        observed_at: record.observed_at.clone(),
+        traceparent: record.traceparent.clone()
+    }
+    if !audit_draft_valid(draft) || record.sequence == 0 { return false }
+    if record.event_id != audit_event_id(record.tenant_ref, record.sequence) {
+        return false
+    }
+    if !hash_hex_valid(record.prev_hash) || !hash_hex_valid(record.record_hash) {
+        return false
+    }
+    record.record_hash == audit_record_hash(record)
+}
+
+priv fn audit_field_allowed(name: str) -> bool {
+    match name {
+        "schema_version" => true,
+        "event_id" => true,
+        "sequence" => true,
+        "tenant_ref" => true,
+        "actor_ref" => true,
+        "action" => true,
+        "resource_ref" => true,
+        "outcome" => true,
+        "observed_at" => true,
+        "traceparent" => true,
+        "prev_hash" => true,
+        "record_hash" => true,
+        _ => false
+    }
+}
+
+pub fn validate_audit_record(encoded: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let names: Vec<str> = []
+    loop {
+        let next = try c.next_field()
+        let .Ok(item) = next else { return false }
+        let .Some(field) = item else { break }
+        let key = try field.key_str()
+        let .Ok(name) = key else { return false }
+        if !audit_field_allowed(name) || names.contains(name) { return false }
+        names.push(name)
+    }
+    if !std.json.Cursor.at_end(c) { return false }
+    if names.len() != 12 { return false }
+    let required: Vec<str> = [
+        "schema_version", "event_id", "sequence", "tenant_ref", "actor_ref",
+        "action", "resource_ref", "outcome", "observed_at", "traceparent",
+        "prev_hash", "record_hash"
+    ]
+    for name in required {
+        if !names.contains(name) { return false }
+    }
+    let decoded = try std.json.decode<AuditRecord>(encoded)
+    let .Ok(record) = decoded else { return false }
+    audit_record_valid(record)
+}
+
+// Host-owned fail-closed gate: a protected mutation closure is never invoked
+// unless the draft is valid and the trusted adapter durably appends its audit
+// record. Invalidation or sink failure returns AuditUnavailable before mutate.
+pub fn commit_with_audit(
+    draft: AuditDraft,
+    append: AuditDraft -> bool from { append },
+    mutate: () -> bool from { mutate }
+) -> AuditCommit {
+    if !audit_draft_valid(draft) { return .AuditUnavailable }
+    if !append(draft) { return .AuditUnavailable }
+    if mutate() { .Committed } else { .MutationFailed }
+}
+
+// Tenant-scoped audit read/export authorization. A stale session, missing
+// audit:read permission, zero reference or cross-tenant target is denied.
+pub fn audit_read_allowed(policy: Policy, session: Session, target_tenant_ref: u64, current_tenant_ref: u64) -> bool {
+    if stale(policy, session) { return false }
+    if target_tenant_ref == 0 || current_tenant_ref == 0 { return false }
+    if target_tenant_ref != current_tenant_ref { return false }
+    session.permissions.contains("audit:read")
+}

@@ -2,6 +2,54 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 26 December 2026 · OBS-005 durable security audit
+
+Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable
+[durable local adapter](audit_store/lib.blood), separate from the disposable
+telemetry collector (the collector rejects `.SecurityAudit` export).
+
+Kernel-owned invariants: versioned 12-field allowlisted record schema
+(`schema_version = 1`), stable of-record `audit:<tenant_ref>:<sequence>` event
+IDs, semantic validation of UTC timestamps/trace context/stable action and
+resource codes/outcomes, deterministic SHA-256 hash chaining including
+`prev_hash`, strict serialized-record validation, fail-closed
+`commit_with_audit` gate (invalid draft or failed/unavailable append means the
+mutation closure never runs), and tenant-scoped `audit_read_allowed` requiring
+an active non-stale session, `audit:read` permission and matching non-zero
+tenant reference. These belong in the kernel because a plugin could skip or
+misreport mandatory audit obligations; storage/file format remains replaceable.
+
+The local adapter writes per-tenant JSON-lines files with verified contiguous
+sequences and genesis hash, re-reads/revalidates the bounded (1 MiB) chain on
+every append/read, uses atomic durable `.Stable` writes, and refuses to append
+to or overwrite tampered/truncated evidence. It provides tenant-scoped
+`read_authorized` and durable `export_authorized`; cross-tenant/missing
+permission/stale sessions are denied. `./out/sip audit-demo DIR` runs a
+synthetic protected mutation end to end.
+
+### What we tested
+
+Tested revision: working tree based on `59cfb4b` on
+`blood/obs-005-security-audit`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+./out/sip audit-demo /tmp/sip-audit-demo
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 53 passed, including strict audit schema/tamper, access/RBAC denial, fail-closed mutation zero-execution, durable chain, tenant-isolated authorized export and incident preservation |
+| [Contract tests](tests/contracts.py) | 19 passed, including durable CLI chain across invocations, tamper rejection preserving file, blocked-directory sink failure and package capability/dependency isolation |
+| `blood build app.main -o out/sip` | succeeded |
+
+Limitations: local single-writer per-tenant file adapter only; no SQL
+migration, external WORM/signature export, multi-writer locking, archival
+retention or automatic emission from future write endpoints. No external
+service is required.
+
 ## 26 December 2026 · OBS-004 bounded telemetry collection
 
 Added the replaceable [collector package](collector/lib.blood), wired only into

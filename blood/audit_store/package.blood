@@ -1,0 +1,9 @@
+Package {
+    name: "audit_store"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "sdk", caps: [] }
+        Dep { name: "kernel", caps: [] }
+    ]
+}

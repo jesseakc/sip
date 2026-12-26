@@ -478,6 +478,52 @@ class Contracts(unittest.TestCase):
                 report["exported"] + report["evicted"] + report["remaining_events"])
             self.assertGreaterEqual(report["dropped_total"], report["evicted"])
 
+    def test_audit_demo_durable_chain_tamper_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "audit"
+            first = json.loads(run("audit-demo", str(base)).stdout)
+            self.assertEqual(first, {
+                "schema_version": 1, "status": "committed",
+                "committed": True, "mutated": True,
+                "records": 1, "verified": True,
+            })
+            log = base / "audit-tenant-1.jsonl"
+            lines = log.read_text().splitlines()
+            self.assertEqual(len(lines), 1)
+            record1 = json.loads(lines[0])
+            self.assertEqual(record1["schema_version"], 1)
+            self.assertEqual(record1["event_id"], "audit:1:1")
+            self.assertEqual(record1["sequence"], 1)
+            self.assertEqual(record1["prev_hash"], "0" * 64)
+            self.assertEqual(len(record1["record_hash"]), 64)
+            self.assertNotIn("secret-marker", log.read_text())
+            self.assertNotIn("North pump", log.read_text())
+
+            second = json.loads(run("audit-demo", str(base)).stdout)
+            self.assertEqual(second["records"], 2)
+            self.assertTrue(second["verified"])
+            record2 = json.loads(log.read_text().splitlines()[1])
+            self.assertEqual(record2["event_id"], "audit:1:2")
+            self.assertEqual(record2["prev_hash"], record1["record_hash"])
+            self.assertNotEqual(record2["record_hash"], record1["record_hash"])
+
+            tampered = log.read_text().replace(
+                '"outcome":"committed"', '"outcome":"allowed"', 1)
+            log.write_text(tampered)
+            rejected = json.loads(run("audit-demo", str(base)).stdout)
+            self.assertEqual(rejected["status"], "audit_unavailable")
+            self.assertFalse(rejected["committed"])
+            self.assertFalse(rejected["mutated"])
+            self.assertFalse(rejected["verified"])
+            self.assertEqual(log.read_text(), tampered)
+
+            blocked = Path(tmp) / "blocked"
+            blocked.write_text("not-a-directory")
+            failed = json.loads(run("audit-demo", str(blocked)).stdout)
+            self.assertEqual(failed["status"], "audit_unavailable")
+            self.assertFalse(failed["committed"])
+            self.assertFalse(failed["mutated"])
+
     def test_plugin_packages_depend_only_on_sdk(self):
         for folder in [ROOT / "kernel", *sorted((ROOT / "plugins").glob("*"))]:
             if not folder.is_dir():
@@ -493,6 +539,11 @@ class Contracts(unittest.TestCase):
             re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', collector_package),
             ["sdk", "kernel"])
         self.assertRegex(collector_package, r'caps:\s*\[\s*\]')
+        audit_package = (ROOT / "audit_store/package.blood").read_text()
+        self.assertEqual(
+            re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', audit_package),
+            ["sdk", "kernel"])
+        self.assertRegex(audit_package, r'caps:\s*\[\.Fs\]')
 
 
 if __name__ == "__main__":

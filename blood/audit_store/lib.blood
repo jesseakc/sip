@@ -1,0 +1,137 @@
+namespace audit_store
+
+// Replaceable durable local reference adapter for the kernel audit contract.
+// Each tenant has a separate append-only JSON-lines hash chain file; every
+// write revalidates the full chain and uses an atomic durable replacement.
+// One writer should serialize per tenant; this prototype adapter is local-only.
+
+priv const MAX_LOG_BYTES: u64 = 1048576
+
+priv fn genesis_hash() -> str {
+    "0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+priv fn tenant_path(base_dir: str, tenant_ref: u64) -> str {
+    "$base_dir/audit-tenant-$tenant_ref.jsonl"
+}
+
+priv fn path_exists(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let result = try std.sys.Fs.exists(path)
+    let .Ok(value) = result else { return .None }
+    .Some(value)
+}
+
+priv fn read_bytes_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read_regular_bounded(path, MAX_LOG_BYTES)
+    let .Ok(bytes) = read else { return .None }
+    let converted = try bytes.to_str()
+    let .Ok(text) = converted else { return .None }
+    .Some(text)
+}
+
+// Parse and verify every record in order. Tampering, discontinuity, trailing
+// invalid lines or a record hash mismatch returns None; the file is untouched.
+priv fn parse_chain(text: str) -> Option<Vec<kernel.AuditRecord>> {
+    let records: Vec<kernel.AuditRecord> = []
+    let expected_prev = genesis_hash()
+    let expected_sequence: u64 = 1
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        if !kernel.validate_audit_record(line) { return .None }
+        let decoded = try std.json.decode<kernel.AuditRecord>(line)
+        let .Ok(record) = decoded else { return .None }
+        if record.sequence != expected_sequence { return .None }
+        if record.prev_hash != expected_prev { return .None }
+        expected_prev = record.record_hash.clone()
+        expected_sequence += 1
+        records.push(record)
+    }
+    .Some(records)
+}
+
+priv fn load_records(base_dir: str, tenant_ref: u64) -> Option<Vec<kernel.AuditRecord>> needs { std.sys.Fs } {
+    if tenant_ref == 0 { return .None }
+    let path = tenant_path(base_dir, tenant_ref)
+    let .Some(present) = path_exists(path) else { return .None }
+    if !present { return .Some([]) }
+    let .Some(text) = read_bytes_text(path) else { return .None }
+    parse_chain(text)
+}
+
+pub fn append_record(base_dir: str, draft: kernel.AuditDraft) -> bool needs { std.sys.Fs } {
+    if !kernel.audit_draft_valid(draft) { return false }
+    let made = try std.sys.Fs.make_dir_all(base_dir)
+    let .Ok(()) = made else { return false }
+    let records = load_records(base_dir, draft.tenant_ref) ?? return false
+    let sequence = records.len() + 1
+    let prev_hash = if records.is_empty() {
+        genesis_hash()
+    } else {
+        records[records.len() - 1].record_hash.clone()
+    }
+    let .Some(record) = kernel.build_audit_record(draft, sequence, prev_hash) else {
+        return false
+    }
+    let path = tenant_path(base_dir, draft.tenant_ref)
+    let .Some(present) = path_exists(path) else { return false }
+    let existing = if present {
+        let .Some(text) = read_bytes_text(path) else { return false }
+        if !text.is_empty() && !text.ends_with("\n") {
+            // Refuse to append to a malformed/truncated tail; preserve evidence.
+            return false
+        }
+        text
+    } else {
+        ""
+    }
+    let line = "${std.json.encode(record)}\n"
+    if existing.len() + line.len() > MAX_LOG_BYTES { return false }
+    let updated = "${existing}${line}"
+    let written = try std.sys.Fs.write_durable(path, std.bytes.of_str(updated), .Stable)
+    let .Ok(()) = written else { return false }
+    true
+}
+
+pub fn read_tenant(base_dir: str, tenant_ref: u64) -> Option<Vec<kernel.AuditRecord>> needs { std.sys.Fs } {
+    load_records(base_dir, tenant_ref)
+}
+
+pub fn verify_tenant(base_dir: str, tenant_ref: u64) -> bool needs { std.sys.Fs } {
+    load_records(base_dir, tenant_ref).is_some()
+}
+
+pub fn read_authorized(
+    base_dir: str,
+    policy: kernel.Policy,
+    session: kernel.Session,
+    current_tenant_ref: u64
+) -> Option<Vec<kernel.AuditRecord>> needs { std.sys.Fs } {
+    if !kernel.audit_read_allowed(policy, session, current_tenant_ref, current_tenant_ref) {
+        return .None
+    }
+    load_records(base_dir, current_tenant_ref)
+}
+
+pub fn export_authorized(
+    base_dir: str,
+    export_path: str,
+    policy: kernel.Policy,
+    session: kernel.Session,
+    current_tenant_ref: u64
+) -> bool needs { std.sys.Fs } {
+    if !kernel.audit_read_allowed(policy, session, current_tenant_ref, current_tenant_ref) {
+        return false
+    }
+    let .Some(records) = load_records(base_dir, current_tenant_ref) else {
+        return false
+    }
+    let lines: Vec<str> = []
+    for record in records {
+        lines.push(std.json.encode(record))
+    }
+    let joined = std.text.join(lines, "\n")
+    let payload = if joined.is_empty() { "" } else { "${joined}\n" }
+    let written = try std.sys.Fs.write_durable(export_path, std.bytes.of_str(payload), .Stable)
+    let .Ok(()) = written else { return false }
+    true
+}
