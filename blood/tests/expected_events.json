@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "allowed_fields": [
+    "schema_version",
+    "traceparent",
+    "observed_at",
+    "duration_ns",
+    "tenant_ref",
+    "actor_ref",
+    "operation",
+    "code"
+  ],
+  "outcome_codes": [
+    "ok",
+    "not_found",
+    "denied",
+    "stale_session",
+    "dependency_disabled",
+    "unavailable"
+  ],
+  "events": {
+    "success": {
+      "schema_version": 1,
+      "tenant_ref": 1,
+      "actor_ref": 1,
+      "operation": "plugin.lookup",
+      "code": "ok"
+    },
+    "missing": {
+      "schema_version": 1,
+      "tenant_ref": 1,
+      "actor_ref": 1,
+      "operation": "plugin.lookup",
+      "code": "not_found"
+    },
+    "denied": {
+      "schema_version": 1,
+      "tenant_ref": 1,
+      "actor_ref": 1,
+      "operation": "plugin.lookup",
+      "code": "denied"
+    },
+    "stale_session": {
+      "schema_version": 1,
+      "tenant_ref": 1,
+      "actor_ref": 1,
+      "operation": "plugin.lookup",
+      "code": "stale_session"
+    },
+    "dependency_disabled": {
+      "schema_version": 1,
+      "tenant_ref": 1,
+      "actor_ref": 1,
+      "operation": "plugin.lookup",
+      "code": "dependency_disabled"
+    },
+    "unavailable": {
+      "schema_version": 1,
+      "tenant_ref": 1,
+      "actor_ref": 1,
+      "operation": "plugin.lookup",
+      "code": "unavailable"
+    }
+  }
+}

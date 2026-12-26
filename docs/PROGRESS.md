@@ -11,10 +11,10 @@ As of 25 December 2026, the [first public build](https://github.com/jesseakc/sip
 | Host and SDK | Static read handlers, dependency checks, permission checks at discovery and invocation | Durable enablement, explicit startup and shutdown, compatibility negotiation and independent providers |
 | Assets and work orders | Two organizations, ten status encodings and all 100 transition pairs compared with the Rust source | Database-backed reads, full API responses and authorized writes |
 | Plugin compatibility | Eight fields read from three existing manifests | UI hosting, routing, jobs and third-party execution boundaries |
-| Observability | A local lookup event with timing, trace context and fixed outcome codes | Cross-process propagation, plugin conformance, bounded collection and separate security audit |
-| Verification | 18 native tests and seven independent checks on Linux | Automated Blood checks on a fresh CI runner |
+| Observability | An allowlisted lookup event with timing, trace context, stable policy outcome codes and redaction checks | Cross-process propagation, plugin conformance, bounded collection and separate security audit |
+| Verification | 22 native tests and seven independent checks on Linux | Automated Blood checks on a fresh CI runner |
 
-**Next milestone.** Start with the [local event contract](../blood/ROADMAP.md#first-implementation-pr). Then trace a permitted lookup and a denied lookup across a process boundary without logging keys or record contents. Follow [#74](https://github.com/jesseakc/sip/pull/74), [#72](https://github.com/jesseakc/sip/pull/72) and [#73](https://github.com/jesseakc/sip/pull/73) in the [existing queue](https://github.com/jesseakc/sip/issues/82).
+**Next milestone.** Propagate trace context across a process boundary for a permitted and a denied lookup without logging keys or record contents. Follow [#72](https://github.com/jesseakc/sip/pull/72) and [#73](https://github.com/jesseakc/sip/pull/73) in the [existing queue](https://github.com/jesseakc/sip/issues/82).
 
 [Run the CLI](../blood/README.md) · [Read the development log](../blood/DEVLOG.md) · [Review the rollout sequence](../blood/ROADMAP.md)
 

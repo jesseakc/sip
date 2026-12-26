@@ -2,11 +2,11 @@
 
 [Decision](SIPCORE.md) · [Plugin contract](PLUGIN-CONTRACT.md) · [Current results](DEVLOG.md) · [106-PR register](MIGRATION.md#pr-register) · [Contributor checklist](AGENTS.md)
 
-**Start with [#74](https://github.com/jesseakc/sip/pull/74) to finish the event contract in Blood.** The first proof will be an allowed lookup and a rejected lookup with traceable outcomes and no sensitive inputs in diagnostic events.
+**The local event contract is implemented in [Blood](EVENTS.md); start with [#72](https://github.com/jesseakc/sip/pull/72) for cross-process propagation and [#73](https://github.com/jesseakc/sip/pull/73) for plugin SDK conformance.** The local proof is an allowed lookup and a rejected lookup with traceable outcomes, validated event fields and no sensitive inputs in diagnostic events.
 
 ## Starting point
 
-[The public prototype](https://github.com/jesseakc/sip/commit/769a5b17a0b8e89949499b11ce8ae303051a7786) contains the read-only CLI, two linked plugins and a small SDK. Its 18 native tests and seven Python checks are the baseline. Run `./blood/verify.sh` from the repository root. The [SQL migration workflow](../.github/workflows/migration-integrity.yml) is a separate check.
+[The public prototype](https://github.com/jesseakc/sip/commit/769a5b17a0b8e89949499b11ce8ae303051a7786) contains the read-only CLI, two linked plugins and a small SDK. Its 18 native tests and seven Python checks were the original baseline. Run `./blood/verify.sh` from the repository root. The [SQL migration workflow](../.github/workflows/migration-integrity.yml) is a separate check.
 
 Everything below is planned work. [Issue #82](https://github.com/jesseakc/sip/issues/82) controls PR Worker dispatch. The numbered milestones group related requirements and acceptance tests. They do not change leases, priorities or merge permissions. Use the [register](MIGRATION.md#pr-register) to recover each proposal's intent. Bring forward tests and behavior from Rust, including metadata and response shapes. Implement the new host in Blood.
 
@@ -16,10 +16,10 @@ Everything below is planned work. [Issue #82](https://github.com/jesseakc/sip/is
 
 Start with [the event type](kernel/telemetry.blood), [dispatch](kernel/lib.blood), [CLI](app/main.blood) and [existing contract tests](tests/contracts.py). Keep the change local to the event contract and its callers.
 
-- [ ] Specify the version, UTC observation time, monotonic duration, trace context, opaque tenant and actor references, operation and stable outcome. Define the behavior when trace creation fails. Validate serialized events against an explicit list of allowed fields.
-- [ ] Cover success, missing record, denied request, stale session and disabled dependency. Preserve the public denial behavior. For a blocked call, assert no handler execution and no returned data.
-- [ ] Inject distinct synthetic markers in the key, caller input, credentials and response. Check decoded event fields and captured diagnostics for disclosure. Preserve the result on stdout and diagnostics on stderr.
-- [ ] Save sanitized expected events, negative tests, the tested commit and exact commands. Record what remains for propagation and SDK conformance.
+- [x] Specify the version, UTC observation time, monotonic duration, trace context, opaque tenant and actor references, operation and stable outcome. Define the behavior when trace creation fails. Validate serialized events against an explicit list of allowed fields.
+- [x] Cover success, missing record, denied request, stale session and disabled dependency. Preserve the public denial behavior. For a blocked call, assert no handler execution and no returned data.
+- [x] Inject distinct synthetic markers in the key, caller input, credentials and response. Check decoded event fields and captured diagnostics for disclosure. Preserve the result on stdout and diagnostics on stderr.
+- [x] Save sanitized expected events, negative tests, the tested commit and exact commands. Record what remains for propagation and SDK conformance.
 
 ### Complete the P0 sequence
 

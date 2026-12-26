@@ -26,28 +26,45 @@ pub struct Host {
     pub enabled: Vec<str>
 }
 
+// Stable event outcomes. Public replies stay identical for every refusal; only
+// the host-owned diagnostic event distinguishes the reason.
 @derive(Copy, Eq)
-pub enum Outcome { Found, Missing, Unavailable }
+pub enum Outcome { Found, Missing, Denied, StaleSession, DependencyDisabled, Unavailable }
 
 pub struct Reply {
     pub outcome: Outcome
     pub data: Option<str>
 }
 
-// An ambiguous ID or capability quarantines both entries. Never use load order
-// as a tie breaker. Bind permissions to the compiled contract, not the file.
-priv fn valid(host: Host, i: u64) -> bool {
-    let item = host.installed[i]
-    let .Some(d) = item.discovered else { return false }
-    if !item.healthy || d != item.binding.expected || d.sip_version != "0.1.0" ||
-        d.plugin_type != "functional" || d.capabilities.len() != 1 ||
-        d.permissions.is_empty() || !host.enabled.contains(d.id) { return false }
+priv fn ambiguous(host: Host, i: u64) -> bool {
+    let d = host.installed[i].binding.expected
+    if d.capabilities.len() != 1 { return false }
     for j in 0..host.installed.len() {
         if i == j { continue }
         let other = host.installed[j].binding.expected
-        if other.id == d.id || other.capabilities.contains(d.capabilities[0]) { return false }
+        if other.id == d.id || other.capabilities.contains(d.capabilities[0]) { return true }
     }
-    true
+    false
+}
+
+priv fn stale(policy: Policy, session: Session) -> bool {
+    !session.active || session.epoch != session.current_epoch ||
+        session.actor.trim().is_empty() || session.organization.trim().is_empty() ||
+        session.organization != policy.organization
+}
+
+priv fn descriptor_ok(host: Host, i: u64) -> bool {
+    let item = host.installed[i]
+    let .Some(d) = item.discovered else { return false }
+    !(!item.healthy || d != item.binding.expected || d.sip_version != "0.1.0" ||
+        d.plugin_type != "functional" || d.capabilities.len() != 1 ||
+        d.permissions.is_empty() || ambiguous(host, i))
+}
+
+// An ambiguous ID or capability quarantines both entries. Never use load order
+// as a tie breaker. Bind permissions to the compiled contract, not the file.
+priv fn valid(host: Host, i: u64) -> bool {
+    descriptor_ok(host, i) && host.enabled.contains(host.installed[i].binding.expected.id)
 }
 
 priv fn includes(grants: Vec<str>, required: Vec<str>) -> bool {
@@ -61,9 +78,7 @@ priv fn includes(grants: Vec<str>, required: Vec<str>) -> bool {
 // the ready set. Recompute at invocation so cached discovery cannot grant access.
 priv fn ready(host: Host, policy: Policy, session: Session) -> Vec<str> {
     let ids: Vec<str> = []
-    if !session.active || session.epoch != session.current_epoch ||
-        session.actor.trim().is_empty() || session.organization.trim().is_empty() ||
-        session.organization != policy.organization { return ids }
+    if stale(policy, session) { return ids }
 
     let candidates: Vec<u64> = []
     for i in 0..host.installed.len() {
@@ -94,6 +109,30 @@ pub fn discover(host: Host, policy: Policy, session: Session) -> Vec<str> {
     names
 }
 
+// Classify a refusal without changing the public reply. Only host-owned
+// metadata enters the outcome; the request key and payload never do.
+priv fn refusal(host: Host, policy: Policy, session: Session, capability: str) -> Outcome {
+    if stale(policy, session) { return .StaleSession }
+    let matches: Vec<u64> = []
+    for i in 0..host.installed.len() {
+        if host.installed[i].binding.expected.capabilities.contains(capability) { matches.push(i) }
+    }
+    if matches.len() != 1 { return .Unavailable }
+    let i = matches[0]
+    let item = host.installed[i]
+    let expected = item.binding.expected
+    if ambiguous(host, i) { return .Unavailable }
+    let .Some(d) = item.discovered else { return .DependencyDisabled }
+    if !item.healthy || d != expected || d.sip_version != "0.1.0" ||
+        d.plugin_type != "functional" || d.capabilities.len() != 1 ||
+        d.permissions.is_empty() { return .DependencyDisabled }
+    if !host.enabled.contains(expected.id) { return .DependencyDisabled }
+    if !policy.enabled.contains(expected.id) { return .Denied }
+    if !includes(session.permissions, expected.permissions) { return .Denied }
+    // The plugin itself is selected and permitted; a dependency or cycle blocks it.
+    .DependencyDisabled
+}
+
 pub fn invoke(host: Host, policy: Policy, session: Session, capability: str, key: str) -> Reply {
     let ids = ready(host, policy, session)
     for item in host.installed {
@@ -105,5 +144,5 @@ pub fn invoke(host: Host, policy: Policy, session: Session, capability: str, key
             return Reply { outcome, data: data.clone() }
         }
     }
-    Reply { outcome: .Unavailable, data: .None }
+    Reply { outcome: refusal(host, policy, session, capability), data: .None }
 }

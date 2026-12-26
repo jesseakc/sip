@@ -1,7 +1,7 @@
 namespace kernel
 
-// Small OBS-001 subset. The host supplies opaque numeric references.
-// Unknown requests, lookup keys, payloads and raw session data stay out.
+// OBS-001 local event contract. The host supplies opaque numeric references.
+// Unknown requests, lookup keys, payloads, permissions and raw session data stay out.
 @derive(std.Json)
 pub struct Event {
     pub schema_version: u64
@@ -14,12 +14,21 @@ pub struct Event {
     pub code: str
 }
 
-pub fn event(trace: Option<std.log.SpanContext>, observed: std.time.Timestamp, elapsed: u64, tenant: u64, actor: u64, outcome: Outcome) -> Event {
-    let code = match outcome {
+// Stable outcome codes. Public denials remain indistinguishable to callers.
+pub fn outcome_code(outcome: Outcome) -> str {
+    match outcome {
         .Found => "ok",
         .Missing => "not_found",
+        .Denied => "denied",
+        .StaleSession => "stale_session",
+        .DependencyDisabled => "dependency_disabled",
         .Unavailable => "unavailable"
     }
+}
+
+pub fn event(trace: Option<std.log.SpanContext>, observed: std.time.Timestamp, elapsed: u64, tenant: u64, actor: u64, outcome: Outcome) -> Event {
+    // When trace creation fails or no valid context exists, the field is null.
+    // The event is still emitted with every other field intact.
     let parent: Option<str> = match trace {
         .Some(ctx) => .Some(ctx.to_traceparent()),
         .None => .None
@@ -27,6 +36,50 @@ pub fn event(trace: Option<std.log.SpanContext>, observed: std.time.Timestamp, e
     Event {
         schema_version: 1, traceparent: parent, tenant_ref: tenant,
         observed_at: std.time.format_rfc3339(observed), duration_ns: elapsed,
-        actor_ref: actor, operation: "plugin.lookup", code
+        actor_ref: actor, operation: "plugin.lookup", code: outcome_code(outcome)
     }
+}
+
+priv fn allowed(name: str) -> bool {
+    match name {
+        "schema_version" => true,
+        "traceparent" => true,
+        "observed_at" => true,
+        "duration_ns" => true,
+        "tenant_ref" => true,
+        "actor_ref" => true,
+        "operation" => true,
+        "code" => true,
+        _ => false
+    }
+}
+
+priv fn field_names(c0: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let c = c0
+    let names: Vec<str> = []
+    loop {
+        let .Some(field) = c.next_field()? else { break }
+        names.push(field.key_str()?)
+    }
+    names
+}
+
+// Validate serialized events against the explicit allowlist. Every required
+// field must appear once and no unknown or duplicate field may be present.
+pub fn validate(encoded: str) -> bool {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let parsed = try field_names(cursor)
+    let .Ok(names) = parsed else { return false }
+    if names.len() != 8 { return false }
+    let required: Vec<str> = [
+        "schema_version", "traceparent", "observed_at", "duration_ns",
+        "tenant_ref", "actor_ref", "operation", "code"
+    ]
+    for name in names {
+        if !allowed(name) || !required.contains(name) { return false }
+    }
+    for name in required {
+        if !names.contains(name) { return false }
+    }
+    true
 }

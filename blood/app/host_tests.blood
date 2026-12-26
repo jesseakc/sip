@@ -15,7 +15,7 @@ priv fn both() -> kernel.Host {
 
 priv fn hidden(host: kernel.Host, p: kernel.Policy, s: kernel.Session, name: str) -> bool {
     let result = kernel.invoke(host, p, s, name, "W1")
-    !kernel.discover(host, p, s).contains(name) && result.outcome == .Unavailable && result.data.is_none()
+    !kernel.discover(host, p, s).contains(name) && result.outcome != .Found && result.data.is_none()
 }
 
 test "out of order registration resolves dependencies and sorts discovery" {
@@ -151,4 +151,74 @@ test "a separately bound handler works without changing the kernel" {
     s.permissions = ["test:read"]
     let r = kernel.invoke(h, p, s, "test_read", "T1")
     assert (r.data ?? "") == "north/T1"
+}
+
+test "outcome codes distinguish denial, stale session and disabled dependency" {
+    let h = both()
+    let p = policy("north")
+    let s = fixture("north")
+    s.permissions = ["asset:read"]
+    let denied = kernel.invoke(h, p, s, "sip_work_orders_get", "W1")
+    assert denied.outcome == .Denied && denied.data.is_none()
+    let stale = fixture("north")
+    stale.current_epoch = 2
+    let expired = kernel.invoke(h, p, stale, "sip_assets_get", "A1")
+    assert expired.outcome == .StaleSession && expired.data.is_none()
+    let disabled = both()
+    disabled.enabled = ["sip-work-orders"]
+    let blocked = kernel.invoke(disabled, p, fixture("north"), "sip_work_orders_get", "W1")
+    assert blocked.outcome == .DependencyDisabled && blocked.data.is_none()
+    let unknown = kernel.invoke(h, p, fixture("north"), "private-example", "A1")
+    assert unknown.outcome == .Unavailable && unknown.data.is_none()
+    assert kernel.outcome_code(.Found) == "ok"
+    assert kernel.outcome_code(.Missing) == "not_found"
+    assert kernel.outcome_code(.Denied) == "denied"
+    assert kernel.outcome_code(.StaleSession) == "stale_session"
+    assert kernel.outcome_code(.DependencyDisabled) == "dependency_disabled"
+    assert kernel.outcome_code(.Unavailable) == "unavailable"
+}
+
+test "missing trace context keeps the event with a null traceparent" {
+    let observed = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    let evt = kernel.event(.None, observed, 42, 11, 7, .Denied)
+    let encoded = std.json.encode(evt)
+    assert evt.schema_version == 1
+    assert evt.traceparent.is_none()
+    assert encoded.contains("\"traceparent\":null")
+    assert evt.observed_at == "2026-12-25T00:00:00Z"
+    assert evt.duration_ns == 42 && evt.tenant_ref == 11 && evt.actor_ref == 7
+    assert evt.operation == "plugin.lookup" && evt.code == "denied"
+    assert kernel.validate(encoded)
+}
+
+test "event validation rejects unknown, duplicate, missing and malformed fields" {
+    let observed = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    let encoded = std.json.encode(kernel.event(.None, observed, 0, 1, 1, .Found))
+    assert kernel.validate(encoded)
+    assert !kernel.validate(encoded.replace("\"code\":\"ok\"", "\"code\":\"ok\",\"secret\":\"x\""))
+    assert !kernel.validate(encoded.replace("\"code\":\"ok\"", "\"code\":\"ok\",\"code\":\"ok\""))
+    assert !kernel.validate(encoded.replace(",\"code\":\"ok\"", ""))
+    assert !kernel.validate("{")
+}
+
+test "handler output and request markers stay out of encoded events" {
+    let b = assets.binding()
+    b.expected.id = "marker-module"
+    b.expected.capabilities = ["marker_read"]
+    b.expected.permissions = ["credential-marker:read"]
+    b.lookup = { (org: str, key: str) -> Option<str> => .Some("response-marker-$org-$key") }
+    let h = kernel.Host { installed: [loaded(b)], enabled: ["marker-module"] }
+    let p = policy("north")
+    p.enabled = ["marker-module"]
+    let s = fixture("north")
+    s.permissions = ["credential-marker:read"]
+    let r = kernel.invoke(h, p, s, "marker_read", "key-marker")
+    assert r.outcome == .Found
+    assert (r.data ?? "").contains("response-marker-north-key-marker")
+    let observed = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    let encoded = std.json.encode(kernel.event(.None, observed, 1, 99, 5, r.outcome))
+    assert kernel.validate(encoded)
+    for marker in ["key-marker", "credential-marker", "response-marker", "marker_read"] {
+        assert !encoded.contains(marker)
+    }
 }
