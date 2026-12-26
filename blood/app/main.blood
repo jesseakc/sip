@@ -1,5 +1,16 @@
 namespace app
 
+@derive(std.Json)
+priv struct ClockReport {
+    schema_version: u64
+    observed_at: str
+    status: str
+    offset_ns: i64
+    offset_abs_ns: u64
+    degraded_ns: u64
+    skewed_ns: u64
+}
+
 // The composition root is the only package that knows concrete implementations.
 priv fn install(binding: sdk.Binding, path: str) -> kernel.Installation needs { std.sys.Fs } {
     let source = std.sys.Fs.read_text(path) ?? ""
@@ -65,15 +76,60 @@ priv fn print_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } 
     std.sys.Stdio.write_out("$line\n")?
 }
 
+priv fn incoming_parent() -> Option<std.log.SpanContext> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("TRACEPARENT") ?? ""
+    kernel.parse_traceparent(raw)
+}
+
+// A valid incoming W3C traceparent becomes the parent; malformed context is
+// ignored and starts a new local trace. Trace failure yields a null field.
 priv fn trace_context() -> Option<std.log.SpanContext> needs { std.sys.Random, std.sys.Env } {
     if (std.sys.Env.var("SIP_DEMO_TRACE") ?? "") == "failed" { return .None }
     let bytes = std.sys.Random.bytes(24) ?? []
-    if bytes.len() != 24 { return .None }
-    let hi = std.bytes.load_u64_be(bytes, 0)
-    let lo = std.bytes.load_u64_be(bytes, 8)
-    let .Some(trace_id) = std.log.TraceId.from_u64s(hi, lo) else { return .None }
-    let .Some(span_id) = std.log.SpanId.from_u64(std.bytes.load_u64_be(bytes, 16)) else { return .None }
-    .Some(std.log.SpanContext { trace_id, span_id, flags: 1 })
+    kernel.child_context(incoming_parent(), bytes)
+}
+
+priv fn env_ms(name: str, fallback: u64) -> Option<u64> needs { std.sys.Env } {
+    let raw = (std.sys.Env.var(name) ?? "").trim()
+    if raw.is_empty() { return .Some(fallback * 1000000) }
+    let ms = std.num.parse_u64(raw) ?? 0
+    if ms == 0 || ms > 18446744073709 { return .None }
+    .Some(ms * 1000000)
+}
+
+priv fn env_thresholds() -> Option<kernel.ClockThresholds> needs { std.sys.Env } {
+    let .Some(degraded) = env_ms("SIP_CLOCK_DEGRADED_MS", 100) else { return .None }
+    let .Some(skewed) = env_ms("SIP_CLOCK_SKEWED_MS", 1000) else { return .None }
+    let thresholds = kernel.ClockThresholds { degraded_ns: degraded, skewed_ns: skewed }
+    if !kernel.clock_thresholds_valid(thresholds) { return .None }
+    .Some(thresholds)
+}
+
+// Optional reference clock health. Without a reference the status is unknown;
+// local UTC event time does not require it.
+priv fn clock_report() -> Option<ClockReport> needs { std.sys.Env, std.sys.Clock } {
+    let .Some(thresholds) = env_thresholds() else { return .None }
+    let local = std.sys.Clock.wall()
+    let observed_at = std.time.format_rfc3339(local)
+    let reference_text = (std.sys.Env.var("SIP_REFERENCE_TIME") ?? "").trim()
+    if reference_text.is_empty() {
+        return .Some(ClockReport {
+            schema_version: 1, observed_at,
+            status: kernel.clock_health_text(.Unknown),
+            offset_ns: 0, offset_abs_ns: 0,
+            degraded_ns: thresholds.degraded_ns, skewed_ns: thresholds.skewed_ns
+        })
+    }
+    let parsed = try std.time.parse_rfc3339(reference_text)
+    let .Ok(reference) = parsed else { return .None }
+    let offset_abs = kernel.offset_abs_ns(local.ns, reference.ns)
+    let offset = kernel.offset_ns(local.ns, reference.ns)
+    let health = kernel.classify_clock_offset(offset_abs, thresholds)
+    .Some(ClockReport {
+        schema_version: 1, observed_at, status: kernel.clock_health_text(health),
+        offset_ns: offset, offset_abs_ns: offset_abs,
+        degraded_ns: thresholds.degraded_ns, skewed_ns: thresholds.skewed_ns
+    })
 }
 
 // Detailed policy outcomes are opt-in trusted diagnostics. The default public
@@ -111,6 +167,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         }
         return 0
     }
+    if args.len() == 1 && args[0] == "clock" {
+        let .Some(report) = clock_report() else {
+            std.sys.Stdio.eprintln("invalid clock reference or thresholds")
+            return 2
+        }
+        print_line(std.json.encode(report))?
+        return 0
+    }
     if (args.len() == 2 && args[0] == "list") || (args.len() == 4 && args[0] == "get") {
         if args[1] != "north" && args[1] != "south" { return 2 }
         let host = demo()
@@ -136,6 +200,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(data)?
         return 0
     }
-    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | list north|south | get north|south CAPABILITY KEY")
+    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | list north|south | get north|south CAPABILITY KEY")
     2
 }

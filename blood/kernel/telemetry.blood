@@ -75,6 +75,24 @@ pub fn parse_traceparent(value: str) -> Option<std.log.SpanContext> {
     .Some(std.log.SpanContext { trace_id, span_id, flags })
 }
 
+// Build a local span from 24 random bytes. With a valid parent, preserve its
+// trace ID and sampled flag while creating a new non-zero child span ID.
+pub fn child_context(parent: Option<std.log.SpanContext>, bytes: [u8]) -> Option<std.log.SpanContext> {
+    if bytes.len() < 24 { return .None }
+    let .Some(span_id) = std.log.SpanId.from_u64(std.bytes.load_u64_be(bytes, 16)) else { return .None }
+    match parent {
+        .Some(ctx) => .Some(std.log.SpanContext {
+            trace_id: ctx.trace_id, span_id, flags: ctx.flags & 1
+        }),
+        .None => {
+            let hi = std.bytes.load_u64_be(bytes, 0)
+            let lo = std.bytes.load_u64_be(bytes, 8)
+            let .Some(trace_id) = std.log.TraceId.from_u64s(hi, lo) else { return .None }
+            .Some(std.log.SpanContext { trace_id, span_id, flags: 1 })
+        }
+    }
+}
+
 pub fn event(trace: Option<std.log.SpanContext>, observed: std.time.Timestamp, elapsed: u64, tenant: u64, actor: u64, outcome: Outcome) -> Event {
     // Normalize version-00 flags and treat an unusable trace as null. The event
     // is still emitted with every other field intact.

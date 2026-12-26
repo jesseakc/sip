@@ -321,6 +321,47 @@ test "event serialization is deterministic and versioned" {
     assert kernel.validate(first)
 }
 
+test "clock health classifies healthy degraded and skewed offsets" {
+    let t = kernel.default_clock_thresholds()
+    assert t.degraded_ns == 100000000 && t.skewed_ns == 1000000000
+    assert kernel.clock_thresholds_valid(t)
+    assert kernel.classify_clock_offset(0, t) == .Healthy
+    assert kernel.classify_clock_offset(99999999, t) == .Healthy
+    assert kernel.classify_clock_offset(100000000, t) == .Degraded
+    assert kernel.classify_clock_offset(999999999, t) == .Degraded
+    assert kernel.classify_clock_offset(1000000000, t) == .Skewed
+    let bad = kernel.ClockThresholds { degraded_ns: 1000, skewed_ns: 1000 }
+    assert !kernel.clock_thresholds_valid(bad)
+    assert kernel.classify_clock_offset(0, bad) == .Unknown
+    assert kernel.clock_health_text(.Unknown) == "unknown"
+    assert kernel.clock_health_text(.Healthy) == "healthy"
+    assert kernel.clock_health_text(.Degraded) == "degraded"
+    assert kernel.clock_health_text(.Skewed) == "skewed"
+}
+
+test "clock offset handles sign and extremes without overflow" {
+    assert kernel.offset_abs_ns(500, 100) == 400
+    assert kernel.offset_ns(500, 100) == 400
+    assert kernel.offset_abs_ns(100, 500) == 400
+    assert kernel.offset_ns(100, 500) == -400
+    assert kernel.offset_abs_ns(std.i64.MIN, std.i64.MAX) == std.u64.MAX
+    assert kernel.offset_ns(std.i64.MAX, std.i64.MIN) == std.i64.MAX
+    assert kernel.offset_ns(std.i64.MIN, std.i64.MAX) == std.i64.MIN
+}
+
+test "trace propagation preserves trace id and creates a child span" {
+    let parent_text = "00-00000000000000010000000000000002-0000000000000003-00"
+    let .Some(parent) = kernel.parse_traceparent(parent_text) else { assert false; return }
+    let bytes: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 9]
+    let .Some(child) = kernel.child_context(.Some(parent), bytes) else { assert false; return }
+    assert child.to_traceparent() == "00-00000000000000010000000000000002-0000000000000009-00"
+    let .Some(root) = kernel.child_context(.None, bytes) else { assert false; return }
+    assert root.to_traceparent() == "00-00000000000000000000000000000009-0000000000000009-01"
+    assert kernel.child_context(.None, [0, 1, 2]).is_none()
+    let zero_span: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert kernel.child_context(.None, zero_span).is_none()
+}
+
 test "handler output and request markers stay out of encoded events" {
     let b = assets.binding()
     b.expected.id = "marker-module"

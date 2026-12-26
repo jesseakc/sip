@@ -247,6 +247,164 @@ class Contracts(unittest.TestCase):
         self.assertIsNone(event["traceparent"])
         check_event(event, EVENTS["events"]["stale_session"])
 
+    def test_cross_process_trace_propagation_for_permit_and_deny(self):
+        trace_id = "0123456789abcdef0123456789abcdef"
+        parent_span = "1111111111111111"
+        trusted = {"TRACEPARENT": f"00-{trace_id}-{parent_span}-01",
+                   "SIP_DIAGNOSTICS": "trusted"}
+        cases = [
+            ("permit", ("get", "north", "sip_assets_get", "A1"), 0, {},
+             EVENTS["events"]["success"]),
+            ("deny", ("get", "north", "sip_work_orders_get", "W1"), 1,
+             {"SIP_DEMO_SESSION": "denied"}, EVENTS["events"]["denied"]),
+        ]
+        child_spans = []
+        for name, args, rc, extra, expected in cases:
+            with self.subTest(name=name):
+                p = run(*args, rc=rc, env={**trusted, **extra})
+                event = parse_stderr(p)
+                check_event(event, expected)
+                version, trace, span, flags = event["traceparent"].split("-")
+                self.assertEqual(version, "00")
+                self.assertEqual(trace, trace_id)
+                self.assertNotEqual(span, parent_span)
+                self.assertEqual(flags, "01")
+                child_spans.append(span)
+                if rc:
+                    self.assertEqual(p.stdout, "")
+                    self.assertNotIn("sip_work_orders_get", p.stderr)
+        self.assertNotEqual(child_spans[0], child_spans[1])
+
+        unsampled = run("get", "north", "sip_assets_get", "A1", env={
+            "TRACEPARENT": f"00-{trace_id}-{parent_span}-00",
+            "SIP_DIAGNOSTICS": "trusted"})
+        event = parse_stderr(unsampled)
+        check_event(event, EVENTS["events"]["success"])
+        self.assertTrue(event["traceparent"].endswith("-00"))
+
+    def test_malformed_trace_context_is_ignored_and_never_echoed(self):
+        trace_id = "0123456789abcdef0123456789abcdef"
+        parent_span = "1111111111111111"
+        marker = "malformed-parent-marker-do-not-log"
+        bad_contexts = [
+            marker,
+            f"ff-{trace_id}-{parent_span}-01",
+            f"00-{'0' * 32}-{parent_span}-01",
+            f"00-{trace_id}-{'0' * 16}-01",
+            f"00-{trace_id}-{parent_span}-02",
+            f"00-{trace_id.upper()}-{parent_span}-01",
+            f"00-{trace_id}-{parent_span}-01-{marker}",
+        ]
+        for bad in bad_contexts:
+            with self.subTest(context=bad):
+                p = run("get", "north", "sip_assets_get", "A1", env={
+                    "TRACEPARENT": bad, "SIP_DIAGNOSTICS": "trusted"})
+                event = parse_stderr(p)
+                check_event(event, EVENTS["events"]["success"])
+                self.assertIsNotNone(event["traceparent"])
+                self.assertNotEqual(event["traceparent"], bad)
+                self.assertNotIn(marker, p.stderr)
+                self.assertNotIn(bad, p.stderr)
+
+        denied = run("get", "north", "sip_assets_get", "A1", rc=1, env={
+            "TRACEPARENT": marker, "SIP_DIAGNOSTICS": "trusted",
+            "SIP_DEMO_SESSION": "denied"})
+        check_event(parse_stderr(denied), EVENTS["events"]["denied"])
+        self.assertEqual(denied.stdout, "")
+        self.assertNotIn(marker, denied.stderr)
+
+    def test_clock_health_reports_unknown_healthy_degraded_and_skewed(self):
+        unknown = json.loads(run("clock").stdout)
+        self.assertEqual(unknown["schema_version"], 1)
+        self.assertEqual(unknown["status"], "unknown")
+        self.assertEqual(unknown["offset_ns"], 0)
+        self.assertEqual(unknown["offset_abs_ns"], 0)
+        self.assertEqual(unknown["degraded_ns"], 100_000_000)
+        self.assertEqual(unknown["skewed_ns"], 1_000_000_000)
+        check_timestamp(unknown["observed_at"])
+
+        def reference(offset_seconds):
+            now = (datetime.datetime.now(datetime.timezone.utc) +
+                   datetime.timedelta(seconds=offset_seconds))
+            return now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        healthy = json.loads(run("clock", env={
+            "SIP_REFERENCE_TIME": reference(0)}).stdout)
+        self.assertEqual(healthy["status"], "healthy")
+        self.assertLess(healthy["offset_abs_ns"], 100_000_000)
+
+        future = json.loads(run("clock", env={
+            "SIP_REFERENCE_TIME": reference(0.6)}).stdout)
+        self.assertEqual(future["status"], "degraded")
+        self.assertLess(future["offset_ns"], 0)
+        self.assertGreaterEqual(future["offset_abs_ns"], 400_000_000)
+        self.assertLess(future["offset_abs_ns"], 1_000_000_000)
+
+        past = json.loads(run("clock", env={
+            "SIP_REFERENCE_TIME": reference(-0.6)}).stdout)
+        self.assertEqual(past["status"], "degraded")
+        self.assertGreater(past["offset_ns"], 0)
+
+        skewed = json.loads(run("clock", env={
+            "SIP_REFERENCE_TIME": reference(5)}).stdout)
+        self.assertEqual(skewed["status"], "skewed")
+        self.assertGreaterEqual(skewed["offset_abs_ns"], 1_000_000_000)
+
+        custom = json.loads(run("clock", env={
+            "SIP_REFERENCE_TIME": reference(0.15),
+            "SIP_CLOCK_DEGRADED_MS": "10",
+            "SIP_CLOCK_SKEWED_MS": "5000"}).stdout)
+        self.assertEqual(custom["status"], "degraded")
+        self.assertEqual(custom["degraded_ns"], 10_000_000)
+        self.assertEqual(custom["skewed_ns"], 5_000_000_000)
+
+    def test_invalid_clock_configuration_fails_closed_without_echo(self):
+        marker = "clock-marker-do-not-log"
+        cases = [
+            {"SIP_REFERENCE_TIME": marker},
+            {"SIP_CLOCK_DEGRADED_MS": "5000", "SIP_CLOCK_SKEWED_MS": "1000"},
+            {"SIP_CLOCK_DEGRADED_MS": marker},
+            {"SIP_CLOCK_DEGRADED_MS": "0"},
+            {"SIP_CLOCK_SKEWED_MS": "18446744073710"},
+        ]
+        for env in cases:
+            with self.subTest(env=env):
+                p = run("clock", rc=2, env=env)
+                self.assertEqual(p.stdout, "")
+                self.assertNotIn(marker, p.stderr)
+                self.assertEqual(p.stderr.strip(),
+                                 "invalid clock reference or thresholds")
+
+    def test_out_of_order_parent_contexts_do_not_reuse_trace_state(self):
+        trace_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        trace_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        parent_a = {"trace": trace_a, "span": "a1a1a1a1a1a1a1a1",
+                    "observed_at": "2026-12-26T12:00:02Z"}
+        parent_b = {"trace": trace_b, "span": "b2b2b2b2b2b2b2b2",
+                    "observed_at": "2026-12-26T12:00:00Z"}
+        received = []
+        # Deliberately deliver the later parent record first.
+        for parent in (parent_b, parent_a):
+            p = run("get", "north", "sip_assets_get", "A1", env={
+                "TRACEPARENT": f"00-{parent['trace']}-{parent['span']}-01",
+                "SIP_DIAGNOSTICS": "trusted"})
+            event = parse_stderr(p)
+            check_event(event, EVENTS["events"]["success"])
+            check_timestamp(event["observed_at"])
+            version, trace, span, flags = event["traceparent"].split("-")
+            self.assertEqual(version, "00")
+            self.assertEqual(trace, parent["trace"])
+            self.assertNotEqual(span, parent["span"])
+            self.assertEqual(flags, "01")
+            received.append((parent["observed_at"], event["observed_at"], trace))
+        self.assertEqual([r[2] for r in received], [trace_b, trace_a])
+
+        local = parse_stderr(run("get", "north", "sip_assets_get", "A1", env={
+            "SIP_DIAGNOSTICS": "trusted"}))
+        check_event(local, EVENTS["events"]["success"])
+        local_trace = local["traceparent"].split("-")[1]
+        self.assertNotIn(local_trace, (trace_a, trace_b))
+
     def test_plugin_packages_depend_only_on_sdk(self):
         for folder in [ROOT / "kernel", *sorted((ROOT / "plugins").glob("*"))]:
             if not folder.is_dir():

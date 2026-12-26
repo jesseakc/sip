@@ -2,6 +2,44 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 26 December 2026 · OBS-002 clocks and trace propagation
+
+The Blood host now parses an incoming W3C `TRACEPARENT` context, preserves its
+trace ID and sampled flag, and emits a new non-zero child span ID in the event.
+Malformed, reserved-version, zero-ID, non-canonical or extended context is
+ignored and starts a local trace without echoing the raw value. Trace creation
+failure still yields `traceparent: null` without changing the result or access
+decision. Repeated invocations do not reuse trace state.
+
+Clock health is an optional, offline diagnostic in [kernel/clock.blood](kernel/clock.blood)
+surfaced by `./out/sip clock`: `unknown` without a reference clock, or
+`healthy`/`degraded`/`skewed` from an RFC 3339 `SIP_REFERENCE_TIME` with
+configurable thresholds. Invalid thresholds or reference values exit `2`
+without echoing input. `observed_at` remains canonical UTC and `duration_ns`
+comes from the monotonic timer, so wall-clock skew cannot reverse durations.
+
+### What we tested
+
+Tested revision: working tree based on `2a265fc` on
+`blood/obs-001-event-contract`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| [Host tests](app/host_tests.blood) | 28 native tests passed, including clock classification, signed offset extremes, trace parsing, child span creation and invalid trace flags |
+| [Contract tests](tests/contracts.py) | 15 checks passed, including parent-to-host trace links for permit and deny, malformed context, out-of-order parent records, clock skew/health and invalid configuration |
+| `blood build app.main -o out/sip` | succeeded |
+
+Cross-service propagation, collector delivery and sequence IDs for ordered
+event streams remain open under [#75](https://github.com/jesseakc/sip/pull/75)
+and later OBS work. The version-1 event envelope is unchanged; the parent span
+identity stays in the parent record and links by trace ID.
+
 ## 26 December 2026 · OBS-001 independent review corrections
 
 A fresh independent review of `4bee1fc` and `e64a945` found the authorization

@@ -52,14 +52,18 @@ Each lookup also emits a [diagnostic event](kernel/telemetry.blood) on standard 
 | `get` exits 1 with `unavailable` | The host withheld the operation or found no record; use `SIP_DIAGNOSTICS=trusted` locally to distinguish the policy reason. Check the capability name, policies, permissions, dependencies and manifest. |
 | Exit 2 | Check command arguments, the `north` or `south` fixture name, or the file passed to `inspect`. |
 
-Two local tools help check compatibility.
+Local tools and diagnostics help check compatibility and operations.
 
 ```sh
 ./out/sip inspect ../plugins/sip-migration-studio/plugin.toml
 ./out/sip transitions
+./out/sip clock
+SIP_REFERENCE_TIME=2026-12-26T18:00:00Z ./out/sip clock
+TRACEPARENT=00-0123456789abcdef0123456789abcdef-1111111111111111-01 \
+  SIP_DIAGNOSTICS=trusted ./out/sip get north sip_assets_get A1
 ```
 
-Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/plugins/manifest-reference.md#blood-manifest-subset) without activating the plugin or validating the entire web manifest. The transition command prints all 100 ordered pairs for the ten work-order states, 18 of which are allowed.
+Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/plugins/manifest-reference.md#blood-manifest-subset) without activating the plugin or validating the entire web manifest. The transition command prints all 100 ordered pairs for the ten work-order states, 18 of which are allowed. The [tracing guide](TRACING.md) describes parent/child context propagation and the optional clock health report.
 
 ## How a plugin fits
 

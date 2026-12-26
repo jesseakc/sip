@@ -1,0 +1,73 @@
+namespace kernel
+
+// Clock health contract for OBS-002. A deployment may supply an optional
+// reference clock; the host classifies the observed offset without requiring
+// any hosted service.
+
+@derive(Copy, Eq)
+pub enum ClockHealth { Unknown, Healthy, Degraded, Skewed }
+
+pub fn clock_health_text(health: ClockHealth) -> str {
+    match health {
+        .Unknown => "unknown",
+        .Healthy => "healthy",
+        .Degraded => "degraded",
+        .Skewed => "skewed"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ClockThresholds {
+    pub degraded_ns: u64,
+    pub skewed_ns: u64,
+}
+
+pub fn default_clock_thresholds() -> ClockThresholds {
+    ClockThresholds { degraded_ns: 100000000, skewed_ns: 1000000000 }
+}
+
+pub fn clock_thresholds_valid(t: ClockThresholds) -> bool {
+    t.degraded_ns > 0 && t.skewed_ns > t.degraded_ns
+}
+
+priv fn magnitude(n: i64) -> u64 {
+    if n < 0 {
+        (0 - (n + 1)).to_u64() + 1
+    } else {
+        n.to_u64()
+    }
+}
+
+// Absolute difference between two signed nanosecond timestamps without
+// overflowing at the extremes of i64.
+pub fn offset_abs_ns(local_ns: i64, reference_ns: i64) -> u64 {
+    let local_negative = local_ns < 0
+    let reference_negative = reference_ns < 0
+    if local_negative == reference_negative {
+        let a = magnitude(local_ns)
+        let b = magnitude(reference_ns)
+        if a >= b { a - b } else { b - a }
+    } else {
+        magnitude(local_ns) + magnitude(reference_ns)
+    }
+}
+
+// Signed local-minus-reference offset, clamped to i64 at extremes. Host event
+// timestamps stay UTC; this value is only for the optional clock health report.
+pub fn offset_ns(local_ns: i64, reference_ns: i64) -> i64 {
+    let delta = offset_abs_ns(local_ns, reference_ns)
+    if local_ns >= reference_ns {
+        if delta > std.i64.MAX.to_u64() { std.i64.MAX } else { delta.to_i64() }
+    } else if delta > std.i64.MAX.to_u64() {
+        std.i64.MIN
+    } else {
+        0 - delta.to_i64()
+    }
+}
+
+pub fn classify_clock_offset(offset_abs: u64, thresholds: ClockThresholds) -> ClockHealth {
+    if !clock_thresholds_valid(thresholds) { return .Unknown }
+    if offset_abs >= thresholds.skewed_ns { .Skewed }
+    else if offset_abs >= thresholds.degraded_ns { .Degraded }
+    else { .Healthy }
+}
