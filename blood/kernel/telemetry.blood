@@ -14,7 +14,8 @@ pub struct Event {
     pub code: str
 }
 
-// Stable outcome codes. Public denials remain indistinguishable to callers.
+// Stable outcome codes. Detailed outcomes are for trusted diagnostics only;
+// public transports must use public_outcome before exposing a refusal.
 pub fn outcome_code(outcome: Outcome) -> str {
     match outcome {
         .Found => "ok",
@@ -26,11 +27,65 @@ pub fn outcome_code(outcome: Outcome) -> str {
     }
 }
 
+// Public refusals are deliberately indistinguishable. Only a trusted
+// diagnostic sink may distinguish the detailed kernel outcome.
+pub fn public_outcome(outcome: Outcome) -> Outcome {
+    match outcome {
+        .Found => .Found,
+        _ => .Unavailable
+    }
+}
+
+priv fn hex_digit(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+priv fn hex_lower(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !hex_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+// W3C Trace Context version 00, canonical lowercase hex, non-zero IDs and
+// only the defined sampled flag bit.
+pub fn validate_traceparent(value: str) -> bool {
+    if value.len() != 55 { return false }
+    if value.byte(2) != 45 || value.byte(35) != 45 || value.byte(52) != 45 {
+        return false
+    }
+    let parts = value.split("-")
+    if parts.len() != 4 { return false }
+    if parts[0] != "00" { return false }
+    if parts[1].len() != 32 || !hex_lower(parts[1]) { return false }
+    if parts[2].len() != 16 || !hex_lower(parts[2]) { return false }
+    if parts[3] != "00" && parts[3] != "01" { return false }
+    if std.log.TraceId.from_hex(parts[1]).is_none() { return false }
+    if std.log.SpanId.from_hex(parts[2]).is_none() { return false }
+    true
+}
+
+pub fn parse_traceparent(value: str) -> Option<std.log.SpanContext> {
+    if !validate_traceparent(value) { return .None }
+    let parts = value.split("-")
+    let .Some(trace_id) = std.log.TraceId.from_hex(parts[1]) else { return .None }
+    let .Some(span_id) = std.log.SpanId.from_hex(parts[2]) else { return .None }
+    let flags: u8 = if parts[3] == "01" { 1 } else { 0 }
+    .Some(std.log.SpanContext { trace_id, span_id, flags })
+}
+
 pub fn event(trace: Option<std.log.SpanContext>, observed: std.time.Timestamp, elapsed: u64, tenant: u64, actor: u64, outcome: Outcome) -> Event {
-    // When trace creation fails or no valid context exists, the field is null.
-    // The event is still emitted with every other field intact.
+    // Normalize version-00 flags and treat an unusable trace as null. The event
+    // is still emitted with every other field intact.
     let parent: Option<str> = match trace {
-        .Some(ctx) => .Some(ctx.to_traceparent()),
+        .Some(ctx) => {
+            let normalized = std.log.SpanContext {
+                trace_id: ctx.trace_id, span_id: ctx.span_id, flags: ctx.flags & 1
+            }
+            let text = normalized.to_traceparent()
+            if validate_traceparent(text) { .Some(text) } else { .None }
+        }
         .None => .None
     }
     Event {
@@ -54,30 +109,107 @@ priv fn allowed(name: str) -> bool {
     }
 }
 
-priv fn field_names(c0: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
-    let c = c0
-    let names: Vec<str> = []
-    loop {
-        let .Some(field) = c.next_field()? else { break }
-        names.push(field.key_str()?)
+priv fn valid_code(code: str) -> bool {
+    match code {
+        "ok" => true,
+        "not_found" => true,
+        "denied" => true,
+        "stale_session" => true,
+        "dependency_disabled" => true,
+        "unavailable" => true,
+        _ => false
     }
-    names
 }
 
-// Validate serialized events against the explicit allowlist. Every required
-// field must appear once and no unknown or duplicate field may be present.
+priv fn valid_observed_at(s: str) -> bool {
+    if !s.ends_with("Z") { return false }
+    let parsed = try std.time.parse_rfc3339(s)
+    let .Ok(t) = parsed else { return false }
+    std.time.format_rfc3339(t) == s
+}
+
+priv fn valid_string(value: std.json.Cursor, expected: str) -> bool {
+    let decoded = try value.as_str()
+    let .Ok(text) = decoded else { return false }
+    text == expected
+}
+
+priv fn valid_field(name: str, value: std.json.Cursor) -> bool {
+    match name {
+        "schema_version" => {
+            let decoded = try value.as_u64()
+            let .Ok(v) = decoded else { return false }
+            v == 1
+        }
+        "traceparent" => {
+            let peeked = try value.kind()
+            let .Ok(kind) = peeked else { return false }
+            match kind {
+                .Null => {
+                    let decoded = try value.as_null()
+                    let .Ok(()) = decoded else { return false }
+                    true
+                }
+                .Str => {
+                    let decoded = try value.as_str()
+                    let .Ok(text) = decoded else { return false }
+                    validate_traceparent(text)
+                }
+                _ => false
+            }
+        }
+        "observed_at" => {
+            let decoded = try value.as_str()
+            let .Ok(text) = decoded else { return false }
+            valid_observed_at(text)
+        }
+        "duration_ns" => {
+            let decoded = try value.as_u64()
+            let .Ok(_) = decoded else { return false }
+            true
+        }
+        "tenant_ref" => {
+            let decoded = try value.as_u64()
+            let .Ok(v) = decoded else { return false }
+            v > 0
+        }
+        "actor_ref" => {
+            let decoded = try value.as_u64()
+            let .Ok(v) = decoded else { return false }
+            v > 0
+        }
+        "operation" => valid_string(value, "plugin.lookup"),
+        "code" => {
+            let decoded = try value.as_str()
+            let .Ok(text) = decoded else { return false }
+            valid_code(text)
+        }
+        _ => false
+    }
+}
+
+// Validate serialized events against the explicit allowlist and semantic
+// contract. Every required field must appear once with a valid type and value;
+// no unknown, duplicate, missing or trailing data may be present.
 pub fn validate(encoded: str) -> bool {
-    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
-    let parsed = try field_names(cursor)
-    let .Ok(names) = parsed else { return false }
+    let c = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let names: Vec<str> = []
+    loop {
+        let next = try c.next_field()
+        let .Ok(item) = next else { return false }
+        let .Some(field) = item else { break }
+        let key = try field.key_str()
+        let .Ok(name) = key else { return false }
+        if !allowed(name) || names.contains(name) { return false }
+        if !valid_field(name, field.value) { return false }
+        names.push(name)
+    }
+    if !std.json.Cursor.at_end(c) { return false }
     if names.len() != 8 { return false }
     let required: Vec<str> = [
         "schema_version", "traceparent", "observed_at", "duration_ns",
         "tenant_ref", "actor_ref", "operation", "code"
     ]
-    for name in names {
-        if !allowed(name) || !required.contains(name) { return false }
-    }
     for name in required {
         if !names.contains(name) { return false }
     }

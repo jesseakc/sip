@@ -13,9 +13,28 @@ priv fn both() -> kernel.Host {
     }
 }
 
-priv fn hidden(host: kernel.Host, p: kernel.Policy, s: kernel.Session, name: str) -> bool {
-    let result = kernel.invoke(host, p, s, name, "W1")
-    !kernel.discover(host, p, s).contains(name) && result.outcome != .Found && result.data.is_none()
+priv fn blocked(host: kernel.Host, p: kernel.Policy, s: kernel.Session, name: str, key: str, expected: kernel.Outcome) -> bool {
+    let result = kernel.invoke(host, p, s, name, key)
+    !kernel.discover(host, p, s).contains(name) &&
+        result.outcome == expected && result.data.is_none()
+}
+
+// Instrumented sentinel: every key returns a recognizable success. A blocked
+// call that reaches this handler cannot satisfy the exact outcome/data checks.
+priv fn sentinel_lookup(_organization: str, _key: str) -> Option<str> {
+    .Some("handler-executed-marker")
+}
+
+priv fn sentinel(dependencies: Vec<str>) -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "instrumented", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["probe:read"], capabilities: ["probe_get"],
+            dependencies: dependencies.clone()
+        },
+        lookup: sentinel_lookup
+    }
 }
 
 test "out of order registration resolves dependencies and sorts discovery" {
@@ -24,14 +43,14 @@ test "out of order registration resolves dependencies and sorts discovery" {
 
 test "empty host needs no external provider" {
     let h = kernel.Host { installed: [], enabled: [] }
-    assert hidden(h, policy("north"), fixture("north"), "sip_assets_get")
+    assert blocked(h, policy("north"), fixture("north"), "sip_assets_get", "A1", .Unavailable)
 }
 
 test "policy cannot turn on an instance-disabled dependency" {
     let h = both()
     h.enabled = ["sip-work-orders"]
-    assert hidden(h, policy("north"), fixture("north"), "sip_assets_get")
-    assert hidden(h, policy("north"), fixture("north"), "sip_work_orders_get")
+    assert blocked(h, policy("north"), fixture("north"), "sip_assets_get", "A1", .DependencyDisabled)
+    assert blocked(h, policy("north"), fixture("north"), "sip_work_orders_get", "W1", .DependencyDisabled)
 }
 
 test "tenant can opt out after discovery" {
@@ -40,7 +59,7 @@ test "tenant can opt out after discovery" {
     let s = fixture("north")
     assert kernel.discover(h, p, s).len() == 2
     p.enabled = ["sip-assets"]
-    assert hidden(h, p, s, "sip_work_orders_get")
+    assert blocked(h, p, s, "sip_work_orders_get", "W1", .Denied)
     assert kernel.discover(h, p, s) == ["sip_assets_get"]
 }
 
@@ -54,10 +73,10 @@ test "same local IDs in two organizations yield distinct scoped results" {
 
 test "mismatched tenant policy and empty principals are denied" {
     let s = fixture("north")
-    assert hidden(both(), policy("south"), s, "sip_assets_get")
+    assert blocked(both(), policy("south"), s, "sip_assets_get", "A1", .StaleSession)
     s.actor = ""
-    assert hidden(both(), policy("north"), s, "sip_assets_get")
-    assert hidden(both(), policy(""), fixture(""), "sip_assets_get")
+    assert blocked(both(), policy("north"), s, "sip_assets_get", "A1", .StaleSession)
+    assert blocked(both(), policy(""), fixture(""), "sip_assets_get", "A1", .StaleSession)
 }
 
 test "session revocation and inactive accounts cut off direct access" {
@@ -65,25 +84,25 @@ test "session revocation and inactive accounts cut off direct access" {
     let p = policy("north")
     assert kernel.discover(both(), p, s).len() == 2
     s.current_epoch = 2
-    assert hidden(both(), p, s, "sip_work_orders_get")
+    assert blocked(both(), p, s, "sip_work_orders_get", "W1", .StaleSession)
     s.epoch = 2
     s.active = false
-    assert hidden(both(), p, s, "sip_work_orders_get")
+    assert blocked(both(), p, s, "sip_work_orders_get", "W1", .StaleSession)
 }
 
 test "revoked permission and denied dependency both fail closed" {
     let s = fixture("north")
     let p = policy("north")
     s.permissions = ["asset:read"]
-    assert hidden(both(), p, s, "sip_work_orders_get")
+    assert blocked(both(), p, s, "sip_work_orders_get", "W1", .Denied)
     assert kernel.discover(both(), p, s) == ["sip_assets_get"]
     s.permissions = ["work_order:read"]
-    assert hidden(both(), p, s, "sip_work_orders_get")
-    assert hidden(both(), p, s, "sip_assets_get")
+    assert blocked(both(), p, s, "sip_work_orders_get", "W1", .DependencyDisabled)
+    assert blocked(both(), p, s, "sip_assets_get", "A1", .Denied)
 }
 
 test "unknown capability is hidden and missing key is not a successful read" {
-    assert hidden(both(), policy("south"), fixture("south"), "unregistered")
+    assert blocked(both(), policy("south"), fixture("south"), "unregistered", "A1", .Unavailable)
     let r = kernel.invoke(both(), policy("south"), fixture("south"), "sip_assets_get", "W1")
     assert r.outcome == .Missing && r.data.is_none()
 }
@@ -93,17 +112,17 @@ test "unhealthy optional plugin leaves other features up" {
     o.healthy = false
     let h = kernel.Host { installed: [o, loaded(assets.binding())], enabled: policy("north").enabled }
     assert kernel.discover(h, policy("north"), fixture("north")) == ["sip_assets_get"]
-    assert hidden(h, policy("north"), fixture("north"), "sip_work_orders_get")
+    assert blocked(h, policy("north"), fixture("north"), "sip_work_orders_get", "W1", .DependencyDisabled)
 }
 
 test "missing dependency or manifest cannot activate" {
     let o = loaded(orders.binding())
     let h = kernel.Host { installed: [o], enabled: policy("north").enabled }
-    assert hidden(h, policy("north"), fixture("north"), "sip_work_orders_get")
+    assert blocked(h, policy("north"), fixture("north"), "sip_work_orders_get", "W1", .DependencyDisabled)
     let a = loaded(assets.binding())
     a.discovered = .None
     h.installed.push(move a)
-    assert hidden(h, policy("north"), fixture("north"), "sip_work_orders_get")
+    assert blocked(h, policy("north"), fixture("north"), "sip_work_orders_get", "W1", .DependencyDisabled)
 }
 
 test "cycle does not resolve" {
@@ -119,10 +138,10 @@ test "contract drift or unsupported SIP version disables binding" {
     bad.permissions = []
     let slot = kernel.Installation { binding: a.clone(), discovered: .Some(bad), healthy: true }
     let h = kernel.Host { installed: [slot], enabled: policy("north").enabled }
-    assert hidden(h, policy("north"), fixture("north"), "sip_assets_get")
+    assert blocked(h, policy("north"), fixture("north"), "sip_assets_get", "A1", .DependencyDisabled)
     a.expected.sip_version = "9.0.0"
     h.installed = [loaded(a)]
-    assert hidden(h, policy("north"), fixture("north"), "sip_assets_get")
+    assert blocked(h, policy("north"), fixture("north"), "sip_assets_get", "A1", .DependencyDisabled)
 }
 
 test "duplicate IDs and capabilities are ambiguous" {
@@ -147,10 +166,59 @@ test "a separately bound handler works without changing the kernel" {
     let p = policy("north")
     p.enabled = ["test-module"]
     let s = fixture("north")
-    assert hidden(h, p, s, "test_read")
+    assert blocked(h, p, s, "test_read", "T1", .Denied)
     s.permissions = ["test:read"]
     let r = kernel.invoke(h, p, s, "test_read", "T1")
+    assert r.outcome == .Found
     assert (r.data ?? "") == "north/T1"
+}
+
+test "instrumented handler proves blocked calls execute zero handler code" {
+    let b = sentinel([])
+    let h = kernel.Host { installed: [loaded(b)], enabled: ["instrumented"] }
+    let p = policy("north")
+    p.enabled = ["instrumented"]
+    let allowed = fixture("north")
+    allowed.permissions = ["probe:read"]
+    let ok = kernel.invoke(h, p, allowed, "probe_get", "probe-key")
+    assert ok.outcome == .Found && (ok.data ?? "") == "handler-executed-marker"
+
+    let denied = fixture("north")
+    denied.permissions = []
+    assert kernel.discover(h, p, denied).is_empty()
+    assert blocked(h, p, denied, "probe_get", "probe-key", .Denied)
+
+    let stale = fixture("north")
+    stale.permissions = ["probe:read"]
+    stale.current_epoch = 2
+    assert blocked(h, p, stale, "probe_get", "probe-key", .StaleSession)
+
+    let inactive = fixture("north")
+    inactive.permissions = ["probe:read"]
+    inactive.active = false
+    assert blocked(h, p, inactive, "probe_get", "probe-key", .StaleSession)
+
+    let foreign = fixture("north")
+    foreign.permissions = ["probe:read"]
+    foreign.organization = "south"
+    assert blocked(h, p, foreign, "probe_get", "probe-key", .StaleSession)
+
+    p.enabled = []
+    let opted_out = fixture("north")
+    opted_out.permissions = ["probe:read"]
+    assert blocked(h, p, opted_out, "probe_get", "probe-key", .Denied)
+
+    let disabled_host = kernel.Host { installed: [loaded(sentinel(["missing-dependency"]))], enabled: ["instrumented"] }
+    let enabled_policy = kernel.Policy { organization: "north", enabled: ["instrumented"] }
+    assert blocked(disabled_host, enabled_policy, allowed, "probe_get", "probe-key", .DependencyDisabled)
+
+    let after_discovery = fixture("north")
+    after_discovery.permissions = ["probe:read"]
+    assert kernel.discover(h, p, fixture("north")).is_empty()
+    let hive = kernel.Host { installed: [loaded(sentinel([]))], enabled: ["instrumented"] }
+    assert kernel.discover(hive, enabled_policy, after_discovery) == ["probe_get"]
+    after_discovery.permissions = []
+    assert blocked(hive, enabled_policy, after_discovery, "probe_get", "probe-key", .Denied)
 }
 
 test "outcome codes distinguish denial, stale session and disabled dependency" {
@@ -160,22 +228,32 @@ test "outcome codes distinguish denial, stale session and disabled dependency" {
     s.permissions = ["asset:read"]
     let denied = kernel.invoke(h, p, s, "sip_work_orders_get", "W1")
     assert denied.outcome == .Denied && denied.data.is_none()
+    let direct = kernel.invoke(h, p, fixture("north"), "private-example", "A1")
+    assert direct.outcome == .Unavailable && direct.data.is_none()
     let stale = fixture("north")
     stale.current_epoch = 2
     let expired = kernel.invoke(h, p, stale, "sip_assets_get", "A1")
     assert expired.outcome == .StaleSession && expired.data.is_none()
     let disabled = both()
     disabled.enabled = ["sip-work-orders"]
-    let blocked = kernel.invoke(disabled, p, fixture("north"), "sip_work_orders_get", "W1")
-    assert blocked.outcome == .DependencyDisabled && blocked.data.is_none()
-    let unknown = kernel.invoke(h, p, fixture("north"), "private-example", "A1")
-    assert unknown.outcome == .Unavailable && unknown.data.is_none()
+    let blocked_reply = kernel.invoke(disabled, p, fixture("north"), "sip_work_orders_get", "W1")
+    assert blocked_reply.outcome == .DependencyDisabled && blocked_reply.data.is_none()
+    let no_permission = fixture("north")
+    no_permission.permissions = []
+    let denied_direct = kernel.invoke(h, p, no_permission, "sip_assets_get", "A1")
+    assert denied_direct.outcome == .Denied && denied_direct.data.is_none()
     assert kernel.outcome_code(.Found) == "ok"
     assert kernel.outcome_code(.Missing) == "not_found"
     assert kernel.outcome_code(.Denied) == "denied"
     assert kernel.outcome_code(.StaleSession) == "stale_session"
     assert kernel.outcome_code(.DependencyDisabled) == "dependency_disabled"
     assert kernel.outcome_code(.Unavailable) == "unavailable"
+    assert kernel.public_outcome(.Found) == .Found
+    assert kernel.public_outcome(.Missing) == .Unavailable
+    assert kernel.public_outcome(.Denied) == .Unavailable
+    assert kernel.public_outcome(.StaleSession) == .Unavailable
+    assert kernel.public_outcome(.DependencyDisabled) == .Unavailable
+    assert kernel.public_outcome(.Unavailable) == .Unavailable
 }
 
 test "missing trace context keeps the event with a null traceparent" {
@@ -191,6 +269,21 @@ test "missing trace context keeps the event with a null traceparent" {
     assert kernel.validate(encoded)
 }
 
+test "trace flags normalize and invalid trace context becomes null" {
+    let observed = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    let .Some(trace_id) = std.log.TraceId.from_u64s(1, 2) else { assert false; return }
+    let .Some(span_id) = std.log.SpanId.from_u64(3) else { assert false; return }
+    let ctx = std.log.SpanContext { trace_id, span_id, flags: 255 }
+    let evt = kernel.event(.Some(ctx), observed, 0, 1, 1, .Found)
+    let parent = evt.traceparent ?? ""
+    assert parent == "00-00000000000000010000000000000002-0000000000000003-01"
+    assert kernel.validate(std.json.encode(evt))
+    assert kernel.parse_traceparent(parent).is_some()
+    assert kernel.parse_traceparent("00-00000000000000000000000000000000-0000000000000001-01").is_none()
+    assert kernel.parse_traceparent("ff-00000000000000010000000000000002-0000000000000003-01").is_none()
+    assert kernel.parse_traceparent("00-00000000000000010000000000000002-0000000000000003-ff").is_none()
+}
+
 test "event validation rejects unknown, duplicate, missing and malformed fields" {
     let observed = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
     let encoded = std.json.encode(kernel.event(.None, observed, 0, 1, 1, .Found))
@@ -199,6 +292,33 @@ test "event validation rejects unknown, duplicate, missing and malformed fields"
     assert !kernel.validate(encoded.replace("\"code\":\"ok\"", "\"code\":\"ok\",\"code\":\"ok\""))
     assert !kernel.validate(encoded.replace(",\"code\":\"ok\"", ""))
     assert !kernel.validate("{")
+    assert !kernel.validate("[]")
+    assert !kernel.validate("${encoded} trailing")
+    assert !kernel.validate(encoded.replace("\"schema_version\":1", "\"schema_version\":2"))
+    assert !kernel.validate(encoded.replace("\"schema_version\":1", "\"schema_version\":\"1\""))
+    assert !kernel.validate(encoded.replace("\"duration_ns\":0", "\"duration_ns\":-1"))
+    assert !kernel.validate(encoded.replace("\"duration_ns\":0", "\"duration_ns\":\"0\""))
+    assert !kernel.validate(encoded.replace("\"tenant_ref\":1", "\"tenant_ref\":0"))
+    assert !kernel.validate(encoded.replace("\"actor_ref\":1", "\"actor_ref\":0"))
+    assert !kernel.validate(encoded.replace("\"operation\":\"plugin.lookup\"", "\"operation\":\"other\""))
+    assert !kernel.validate(encoded.replace("\"code\":\"ok\"", "\"code\":\"made-up\""))
+    assert !kernel.validate(encoded.replace("\"observed_at\":\"2026-12-25T00:00:00Z\"", "\"observed_at\":\"yesterday\""))
+    assert !kernel.validate(encoded.replace("\"observed_at\":\"2026-12-25T00:00:00Z\"", "\"observed_at\":\"2026-12-25T00:00:00+00:00\""))
+    assert !kernel.validate(encoded.replace("\"observed_at\":\"2026-12-25T00:00:00Z\"", "\"observed_at\":\"2026-13-40T00:00:00Z\""))
+    assert !kernel.validate(encoded.replace("\"traceparent\":null", "\"traceparent\":123"))
+    assert !kernel.validate(encoded.replace("\"traceparent\":null", "\"traceparent\":\"not-a-trace\""))
+    assert !kernel.validate(encoded.replace("\"traceparent\":null", "\"traceparent\":\"00-00000000000000000000000000000000-0000000000000001-01\""))
+    assert !kernel.validate(encoded.replace("\"traceparent\":null", "\"traceparent\":\"00-00000000000000010000000000000002-0000000000000003-02\""))
+}
+
+test "event serialization is deterministic and versioned" {
+    let observed = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    let evt = kernel.event(.None, observed, 7, 1, 2, .Missing)
+    let first = std.json.encode(evt)
+    let second = std.json.encode(evt)
+    assert first == second
+    assert first == "{\"schema_version\":1,\"traceparent\":null,\"observed_at\":\"2026-12-25T00:00:00Z\",\"duration_ns\":7,\"tenant_ref\":1,\"actor_ref\":2,\"operation\":\"plugin.lookup\",\"code\":\"not_found\"}"
+    assert kernel.validate(first)
 }
 
 test "handler output and request markers stay out of encoded events" {

@@ -42,14 +42,14 @@ Each command prints one JSON result to standard output. The four expected lines 
 {"data":{"id":"W1","asset_id":"A1","status":"ON_HOLD"}}
 ```
 
-Each lookup also emits a [diagnostic event](kernel/telemetry.blood) on standard error. Trace IDs, timestamps and durations vary. Asset details are flat. Work orders retain the `data` wrapper from the existing API. Both responses include only a subset of the web application's fields.
+Each lookup also emits a [diagnostic event](kernel/telemetry.blood) on standard error. Trace IDs, timestamps and durations vary. By default a refusal emits the coarse public code `unavailable`; set `SIP_DIAGNOSTICS=trusted` in the local operator/test harness to emit the detailed policy reason. Asset details are flat. Work orders retain the `data` wrapper from the existing API. Both responses include only a subset of the web application's fields. The synthetic test-only `SIP_DEMO_SESSION` and `SIP_DEMO_TRACE` controls can only narrow access or simulate trace failure; see [the event contract](EVENTS.md).
 
 | Symptom | What to check |
 | --- | --- |
 | `list` returns `[]` | Check the working directory and asset manifest first. Both lookups depend on the asset binding. |
 | Only `sip_assets_get` appears | Check the work-order manifest against [its compiled descriptor](plugins/orders/lib.blood). |
-| `get` exits 1 with `not_found` | The operation ran but the requested record was absent. Try `A1` for assets or `W1` for orders. |
-| `get` exits 1 with `unavailable` | The host withheld the operation. Check the capability name, policies, permissions, dependencies and manifest. |
+| `get` exits 1 with trusted `not_found` | The operation ran but the requested record was absent. Try `A1` for assets or `W1` for orders. |
+| `get` exits 1 with `unavailable` | The host withheld the operation or found no record; use `SIP_DIAGNOSTICS=trusted` locally to distinguish the policy reason. Check the capability name, policies, permissions, dependencies and manifest. |
 | Exit 2 | Check command arguments, the `north` or `south` fixture name, or the file passed to `inspect`. |
 
 Two local tools help check compatibility.

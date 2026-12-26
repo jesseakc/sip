@@ -60,6 +60,13 @@
       "actor_ref": 1,
       "operation": "plugin.lookup",
       "code": "unavailable"
+    },
+    "public_refusal": {
+      "schema_version": 1,
+      "tenant_ref": 1,
+      "actor_ref": 1,
+      "operation": "plugin.lookup",
+      "code": "unavailable"
     }
   }
 }

@@ -23,6 +23,40 @@ priv fn fixture(org: str) -> kernel.Session {
     }
 }
 
+// Synthetic test-only session selection. It can only narrow access, never add
+// a permission or change the host policy. Unknown modes fail closed.
+priv fn session_for(org: str) -> kernel.Session needs { std.sys.Env } {
+    let s = fixture(org)
+    let mode = std.sys.Env.var("SIP_DEMO_SESSION") ?? ""
+    match mode {
+        "" => s,
+        "denied" => {
+            s.permissions = []
+            s
+        }
+        "partial" => {
+            s.permissions = ["asset:read"]
+            s
+        }
+        "stale" => {
+            s.current_epoch = s.epoch + 1
+            s
+        }
+        "inactive" => {
+            s.active = false
+            s
+        }
+        "foreign" => {
+            s.organization = if org == "north" { "south" } else { "north" }
+            s
+        }
+        _ => {
+            s.active = false
+            s
+        }
+    }
+}
+
 priv fn policy(org: str) -> kernel.Policy {
     kernel.Policy { organization: org.clone(), enabled: ["sip-assets", "sip-work-orders"] }
 }
@@ -31,7 +65,8 @@ priv fn print_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } 
     std.sys.Stdio.write_out("$line\n")?
 }
 
-priv fn trace_context() -> Option<std.log.SpanContext> needs { std.sys.Random } {
+priv fn trace_context() -> Option<std.log.SpanContext> needs { std.sys.Random, std.sys.Env } {
+    if (std.sys.Env.var("SIP_DEMO_TRACE") ?? "") == "failed" { return .None }
     let bytes = std.sys.Random.bytes(24) ?? []
     if bytes.len() != 24 { return .None }
     let hi = std.bytes.load_u64_be(bytes, 0)
@@ -39,6 +74,19 @@ priv fn trace_context() -> Option<std.log.SpanContext> needs { std.sys.Random } 
     let .Some(trace_id) = std.log.TraceId.from_u64s(hi, lo) else { return .None }
     let .Some(span_id) = std.log.SpanId.from_u64(std.bytes.load_u64_be(bytes, 16)) else { return .None }
     .Some(std.log.SpanContext { trace_id, span_id, flags: 1 })
+}
+
+// Detailed policy outcomes are opt-in trusted diagnostics. The default public
+// sink only exposes a coarse refusal so an untrusted caller cannot distinguish
+// denied, stale, disabled or unknown capabilities.
+priv fn diagnostics_trusted() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("SIP_DIAGNOSTICS") ?? "") == "trusted"
+}
+
+priv fn emit_event(encoded: str) needs { std.sys.Stdio } {
+    if kernel.validate(encoded) {
+        std.sys.Stdio.eprintln(encoded)
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
@@ -67,7 +115,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         if args[1] != "north" && args[1] != "south" { return 2 }
         let host = demo()
         let tenant = policy(args[1])
-        let session = fixture(args[1])
+        let session = session_for(args[1])
         if args[0] == "list" {
             print_line(std.json.encode(kernel.discover(host, tenant, session)))?
             return 0
@@ -76,8 +124,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         let timer = std.time.Timer.start()
         let reply = kernel.invoke(host, tenant, session, args[2], args[3])
         let tenant_ref: u64 = if args[1] == "north" { 1 } else { 2 }
-        let evt = kernel.event(trace, std.sys.Clock.wall(), timer.elapsed_ns(), tenant_ref, 1, reply.outcome)
-        std.sys.Stdio.eprintln(std.json.encode(evt))
+        let actor_ref: u64 = 1
+        let event_outcome = if diagnostics_trusted() {
+            reply.outcome
+        } else {
+            kernel.public_outcome(reply.outcome)
+        }
+        let evt = kernel.event(trace, std.sys.Clock.wall(), timer.elapsed_ns(), tenant_ref, actor_ref, event_outcome)
+        emit_event(std.json.encode(evt))
         let .Some(data) = reply.data else { return 1 }
         print_line(data)?
         return 0

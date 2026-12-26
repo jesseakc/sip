@@ -2,6 +2,49 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 26 December 2026 · OBS-001 independent review corrections
+
+A fresh independent review of `4bee1fc` and `e64a945` found the authorization
+paths fail closed but rejected the event validation and evidence claims.
+`kernel.validate` checked only field names, was never called by the executable,
+and accepted wrong types, invalid timestamps, non-W3C trace contexts, reserved
+trace flags and trailing data. The CLI also wrote detailed refusal outcomes
+directly to caller-readable stderr, and the tests did not prove blocked calls
+executed zero handler code or exercise denied/stale outcomes through the CLI.
+
+The corrections make validation check the exact allowlist, types, semantic
+values, canonical UTC timestamps, W3C traceparent version/flags/identifiers and
+absence of trailing data. The executable validates every encoded event before
+emission and drops invalid diagnostics without affecting the lookup result.
+The default public event now uses one indistinguishable `unavailable` refusal
+code; detailed codes require the explicit trusted diagnostic setting
+`SIP_DIAGNOSTICS=trusted`. Instrumented sentinel handlers return a recognizable
+success for every key, so exact outcome/data assertions prove denied, stale,
+inactive, cross-tenant, disabled-dependency and unknown calls never reach them.
+Synthetic test-only session selection is limited to narrowing access, and trace
+failure is testable end to end.
+
+### What we tested
+
+Tested revision: working tree based on `e64a945` on
+`blood/obs-001-event-contract`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| [Host tests](app/host_tests.blood) | 25 native tests passed, including strict event validation, trace normalization, sentinel non-execution and race-free discovery checks |
+| [Contract tests](tests/contracts.py) | Ten checks passed, including public refusal indistinguishability, trusted redaction, denied/stale/foreign/inactive outcomes and trace failure independence |
+| `blood build app.main -o out/sip` | succeeded |
+
+The review confirmed no handler-execution bypass in the kernel authorization
+path. Remaining external limits are unchanged: this is still a local synthetic
+CLI with no real authentication, transport, collector or durable audit.
+
 ## 26 December 2026 · Local event contract
 
 The host now validates every encoded lookup event against an explicit
