@@ -2,6 +2,47 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 26 December 2026 · OBS-003 plugin telemetry SDK and conformance
+
+The native SDK now defines stable error codes, health, log/metric/trace signals
+and a separate audit sink/record in [sdk/telemetry.blood](sdk/telemetry.blood).
+Codes are stable lowercase allowlisted identifiers, traces require valid W3C
+context and audit delivery cannot be confused with log or trace signals.
+The shared W3C trace parser/validator moved into [sdk/trace.blood](sdk/trace.blood)
+so host events and plugin traces use one implementation. Plugins still depend
+only on `sdk`; there is no kernel, storage, database or collector dependency.
+
+`Binding` gained an optional telemetry interface. Existing bindings remain
+source-compatible with `.None` for incremental migration, while
+`sdk.check_conformance` rejects unmigrated `interface_version = 0` or `.None`.
+Both shipped plugins now provide explicit health and telemetry hooks through
+the SDK helpers. The reusable harness checks descriptor, capability,
+permissions, dependencies, synthetic lookup JSON/absence, interface version,
+health, stable error texts, logs, metrics, traces and audit using accept/reject
+sinks and invalid inputs. `./out/sip conform` runs the same harness over the
+two shipped plugins.
+
+### What we tested
+
+Tested revision: working tree based on `7874c39` on
+`blood/obs-001-event-contract`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| [Host tests](app/host_tests.blood) | 31 native tests passed, including both shipped bindings and an independent binding passing conformance, incompatible bindings rejected, stable code/health validation and hook sink checks |
+| [Contract tests](tests/contracts.py) | 16 checks passed, including CLI conformance output for both shipped plugins |
+| `blood build app.main -o out/sip` | succeeded |
+
+No stored data or SQL migration changes are involved. Automatic host readiness
+enforcement for plugin health, remote plugin transport, collector storage and
+durable audit remain open under the wider lifecycle and OBS work.
+
 ## 26 December 2026 · OBS-002 clocks and trace propagation
 
 The Blood host now parses an incoming W3C `TRACEPARENT` context, preserves its

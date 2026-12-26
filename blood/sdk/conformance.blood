@@ -1,0 +1,128 @@
+namespace sdk
+
+@derive(std.Json)
+pub struct Report {
+    pub passed: Vec<str>
+    pub failed: Vec<str>
+}
+
+pub fn report_ok(report: Report) -> bool {
+    report.failed.is_empty()
+}
+
+priv fn conformance_accept_signal(_signal: Signal) -> bool { true }
+priv fn conformance_reject_signal(_signal: Signal) -> bool { false }
+priv fn conformance_accept_audit(_record: AuditRecord) -> bool { true }
+priv fn conformance_reject_audit(_record: AuditRecord) -> bool { false }
+
+priv fn valid_list(items: Vec<str>, allow_empty: bool) -> bool {
+    if items.is_empty() { return allow_empty }
+    let seen: Vec<str> = []
+    for item in items {
+        if item.trim().is_empty() || seen.contains(item) { return false }
+        seen.push(item.clone())
+    }
+    true
+}
+
+priv fn valid_json_text(text: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    let parsed = try c.next_doc()
+    let .Ok(first) = parsed else { return false }
+    let .Some(_) = first else { return false }
+    std.json.Cursor.at_end(c)
+}
+
+priv fn mark(ok: bool, name: str, mut passed: Vec<str>, mut failed: Vec<str>) {
+    if ok { passed.push(name.clone()) } else { failed.push(name.clone()) }
+}
+
+// Reusable conformance harness for trusted plugin bindings. It validates the
+// declared contract, invokes synthetic lookups, checks health and exercises
+// every telemetry hook with accept/reject sinks and invalid inputs.
+pub fn check_conformance(binding: Binding) -> Report {
+    let passed: Vec<str> = []
+    let failed: Vec<str> = []
+    let expected = binding.expected
+
+    let descriptor_ok = !expected.id.trim().is_empty() &&
+        !expected.version.trim().is_empty() &&
+        expected.sip_version == "0.1.0" &&
+        expected.plugin_type == "functional"
+    mark(descriptor_ok, "descriptor", mut passed, mut failed)
+
+    let capability_ok = expected.capabilities.len() == 1 &&
+        valid_list(expected.capabilities, false)
+    mark(capability_ok, "capability", mut passed, mut failed)
+
+    let permissions_ok = valid_list(expected.permissions, false)
+    mark(permissions_ok, "permissions", mut passed, mut failed)
+
+    let dependencies_ok = valid_list(expected.dependencies, true) &&
+        !expected.dependencies.contains(expected.id)
+    mark(dependencies_ok, "dependencies", mut passed, mut failed)
+
+    let lookup = binding.lookup
+    let lookup_reply = lookup("conformance-org", "conformance-missing-key")
+    let lookup_ok = match lookup_reply {
+        .None => true,
+        .Some(text) => valid_json_text(text)
+    }
+    mark(lookup_ok, "lookup", mut passed, mut failed)
+
+    let telemetry = match binding.telemetry {
+        .Some(value) => value,
+        .None => unmigrated_telemetry()
+    }
+    let version_ok = telemetry.interface_version == 1
+    mark(version_ok, "telemetry_interface", mut passed, mut failed)
+
+    let health_fn = telemetry.health
+    let health = health_fn()
+    mark(version_ok && health_valid(health), "health", mut passed, mut failed)
+
+    let error_fn = telemetry.errors
+    let errors_ok = version_ok &&
+        error_fn(.NotFound) == "not_found" &&
+        error_fn(.InvalidInput) == "invalid_input" &&
+        error_fn(.Unavailable) == "unavailable" &&
+        error_fn(.Internal) == "internal"
+    mark(errors_ok, "errors", mut passed, mut failed)
+
+    let accept = Sink { send: conformance_accept_signal }
+    let reject = Sink { send: conformance_reject_signal }
+    let log_fn = telemetry.log
+    let logs_ok = version_ok &&
+        log_fn(accept, "conformance_log") &&
+        !log_fn(reject, "conformance_log") &&
+        !log_fn(accept, "Bad Marker")
+    mark(logs_ok, "logs", mut passed, mut failed)
+
+    let metric_fn = telemetry.metric
+    let metrics_ok = version_ok &&
+        metric_fn(accept, "conformance_metric", 7) &&
+        !metric_fn(reject, "conformance_metric", 7) &&
+        !metric_fn(accept, "Bad Marker", 7)
+    mark(metrics_ok, "metrics", mut passed, mut failed)
+
+    let trace_fn = telemetry.trace
+    let traceparent = "00-00000000000000010000000000000002-0000000000000003-01"
+    let traces_ok = version_ok &&
+        trace_fn(accept, .Some(traceparent.clone()), "conformance_trace") &&
+        !trace_fn(reject, .Some(traceparent.clone()), "conformance_trace") &&
+        !trace_fn(accept, .Some("not-a-traceparent"), "conformance_trace") &&
+        !trace_fn(accept, .None, "conformance_trace") &&
+        !trace_fn(accept, .Some(traceparent.clone()), "Bad Marker")
+    mark(traces_ok, "traces", mut passed, mut failed)
+
+    let audit_accept = AuditSink { record: conformance_accept_audit }
+    let audit_reject = AuditSink { record: conformance_reject_audit }
+    let audit_fn = telemetry.audit
+    let audit_ok = version_ok &&
+        audit_fn(audit_accept, "conformance_audit") &&
+        !audit_fn(audit_reject, "conformance_audit") &&
+        !audit_fn(audit_accept, "Bad Marker")
+    mark(audit_ok, "audit", mut passed, mut failed)
+
+    Report { passed, failed }
+}

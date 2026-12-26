@@ -2,7 +2,7 @@
 
 [Decision](SIPCORE.md) · [Plugin contract](PLUGIN-CONTRACT.md) · [Current results](DEVLOG.md) · [106-PR register](MIGRATION.md#pr-register) · [Contributor checklist](AGENTS.md)
 
-**The local event contract is implemented in [Blood](EVENTS.md); start with [#72](https://github.com/jesseakc/sip/pull/72) for cross-process propagation and [#73](https://github.com/jesseakc/sip/pull/73) for plugin SDK conformance.** The local proof is an allowed lookup and a rejected lookup with traceable outcomes, validated event fields and no sensitive inputs in diagnostic events.
+**The local event contract, cross-process trace propagation/clock health and plugin telemetry conformance are implemented in [Blood](EVENTS.md)** ([tracing](TRACING.md), [SDK](SDK.md)). Bounded collection ([#75](https://github.com/jesseakc/sip/pull/75)) and separate security audit ([#76](https://github.com/jesseakc/sip/pull/76)) are next. The local proof includes allowed and rejected lookups with traceable outcomes, strictly validated event fields, parent/child trace links, clock health and no sensitive inputs in diagnostic events.
 
 ## Starting point
 

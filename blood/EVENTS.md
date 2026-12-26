@@ -8,9 +8,10 @@ describe host decisions only; they never carry request keys, capabilities,
 permissions, organization or actor names, credentials or response payloads.
 
 This is the local OBS-001 contract slice. Cross-process trace propagation and
-clock health under OBS-002 are documented in [TRACING.md](TRACING.md).
-Bounded collection and durable security audit remain planned work under
-[#75](https://github.com/jesseakc/sip/pull/75) and
+clock health under OBS-002 are documented in [TRACING.md](TRACING.md);
+plugin telemetry and conformance under OBS-003 are documented in
+[SDK.md](SDK.md). Bounded collection and durable security audit remain planned
+work under [#75](https://github.com/jesseakc/sip/pull/75) and
 [#76](https://github.com/jesseakc/sip/pull/76).
 
 ## Envelope

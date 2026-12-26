@@ -11,6 +11,14 @@ priv struct ClockReport {
     skewed_ns: u64
 }
 
+@derive(std.Json)
+priv struct ConformanceResult {
+    id: str
+    ok: bool
+    passed: Vec<str>
+    failed: Vec<str>
+}
+
 // The composition root is the only package that knows concrete implementations.
 priv fn install(binding: sdk.Binding, path: str) -> kernel.Installation needs { std.sys.Fs } {
     let source = std.sys.Fs.read_text(path) ?? ""
@@ -78,7 +86,7 @@ priv fn print_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } 
 
 priv fn incoming_parent() -> Option<std.log.SpanContext> needs { std.sys.Env } {
     let raw = std.sys.Env.var("TRACEPARENT") ?? ""
-    kernel.parse_traceparent(raw)
+    sdk.parse_traceparent(raw)
 }
 
 // A valid incoming W3C traceparent becomes the parent; malformed context is
@@ -86,7 +94,7 @@ priv fn incoming_parent() -> Option<std.log.SpanContext> needs { std.sys.Env } {
 priv fn trace_context() -> Option<std.log.SpanContext> needs { std.sys.Random, std.sys.Env } {
     if (std.sys.Env.var("SIP_DEMO_TRACE") ?? "") == "failed" { return .None }
     let bytes = std.sys.Random.bytes(24) ?? []
-    kernel.child_context(incoming_parent(), bytes)
+    sdk.child_context(incoming_parent(), bytes)
 }
 
 priv fn env_ms(name: str, fallback: u64) -> Option<u64> needs { std.sys.Env } {
@@ -175,6 +183,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(std.json.encode(report))?
         return 0
     }
+    if args.len() == 1 && args[0] == "conform" {
+        let results: Vec<ConformanceResult> = []
+        let assets_binding = assets.binding()
+        let assets_id = assets_binding.expected.id.clone()
+        let assets_report = sdk.check_conformance(assets_binding)
+        let assets_ok = assets_report.failed.is_empty()
+        results.push(ConformanceResult {
+            id: assets_id, ok: assets_ok,
+            passed: assets_report.passed, failed: assets_report.failed
+        })
+        let orders_binding = orders.binding()
+        let orders_id = orders_binding.expected.id.clone()
+        let orders_report = sdk.check_conformance(orders_binding)
+        let orders_ok = orders_report.failed.is_empty()
+        results.push(ConformanceResult {
+            id: orders_id, ok: orders_ok,
+            passed: orders_report.passed, failed: orders_report.failed
+        })
+        print_line(std.json.encode(results))?
+        if assets_ok && orders_ok { return 0 }
+        return 1
+    }
     if (args.len() == 2 && args[0] == "list") || (args.len() == 4 && args[0] == "get") {
         if args[1] != "north" && args[1] != "south" { return 2 }
         let host = demo()
@@ -200,6 +230,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(data)?
         return 0
     }
-    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | list north|south | get north|south CAPABILITY KEY")
+    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | list north|south | get north|south CAPABILITY KEY")
     2
 }

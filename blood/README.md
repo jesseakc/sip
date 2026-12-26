@@ -58,19 +58,20 @@ Local tools and diagnostics help check compatibility and operations.
 ./out/sip inspect ../plugins/sip-migration-studio/plugin.toml
 ./out/sip transitions
 ./out/sip clock
+./out/sip conform
 SIP_REFERENCE_TIME=2026-12-26T18:00:00Z ./out/sip clock
 TRACEPARENT=00-0123456789abcdef0123456789abcdef-1111111111111111-01 \
   SIP_DIAGNOSTICS=trusted ./out/sip get north sip_assets_get A1
 ```
 
-Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/plugins/manifest-reference.md#blood-manifest-subset) without activating the plugin or validating the entire web manifest. The transition command prints all 100 ordered pairs for the ten work-order states, 18 of which are allowed. The [tracing guide](TRACING.md) describes parent/child context propagation and the optional clock health report.
+Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/plugins/manifest-reference.md#blood-manifest-subset) without activating the plugin or validating the entire web manifest. The transition command prints all 100 ordered pairs for the ten work-order states, 18 of which are allowed. The [tracing guide](TRACING.md) describes parent/child context propagation and the optional clock health report; the [SDK guide](SDK.md) describes plugin telemetry hooks and conformance checks.
 
 ## How a plugin fits
 
 | Package | Owns | Direct dependencies |
 | --- | --- | --- |
-| [sdk](sdk/contract.blood) | Descriptor and lookup signature | Standard library only |
-| [kernel](kernel/lib.blood) | Session and policy checks, dependency resolution, discovery, dispatch and event format | sdk |
+| [sdk](sdk/contract.blood) | Descriptor, lookup signature, plugin telemetry/health/error contracts, trace parser and conformance harness | Standard library only |
+| [kernel](kernel/lib.blood) | Session and policy checks, dependency resolution, discovery, dispatch, event format and clock health classification | sdk |
 | [manifest](manifest/parse.blood) | Reading the shared fields in TOML | sdk, pinned toml |
 | [plugins/assets](plugins/assets/lib.blood) | Synthetic asset lookup | sdk |
 | [plugins/orders](plugins/orders/lib.blood) | Synthetic order lookup, status encoding and transitions | sdk |
@@ -84,9 +85,9 @@ Handlers are trusted code linked into one binary. Changing code requires a rebui
 
 1. Create `blood/plugins/<package>/package.blood` using [assets](plugins/assets/package.blood) as the example. Use a unique package name, `caps: []` and only `sdk` as a direct dependency. The workspace includes `plugins/*`.
 2. Add a [manifest](plugins/assets/plugin.toml) with a unique ID, one capability and at least one permission. Set `plugin_type = "functional"`, `sip_version = "0.1.0"` and `enabled_by_default = false`.
-3. Export a binding with the same descriptor and a lookup that receives the host-selected organization and record key. Encode typed results as JSON. Return `.None` when the record does not exist in that organization.
+3. Export a binding with the same descriptor and a lookup that receives the host-selected organization and record key. Encode typed results as JSON. Return `.None` when the record does not exist in that organization. Supply `telemetry: .Some(...)` with version 1 health, log, metric, trace and separate audit hooks as described in [SDK.md](SDK.md).
 4. Add the package to [app/package.blood](app/package.blood). Register the binding and file path in `demo()`, update the installation and tenant selections, and grant the fixture actor the needed permission in [app/main.blood](app/main.blood). Keep domain rules out of the kernel.
-5. Extend the [host tests](app/host_tests.blood) and [CLI checks](tests/contracts.py). Test both a permitted call and a denied direct call after discovery. Update any affected expected catalogs and run `./verify.sh`.
+5. Extend the [host tests](app/host_tests.blood) and [CLI checks](tests/contracts.py). Run `sdk.check_conformance` on the binding, test both a permitted call and a denied direct call after discovery, update any affected expected catalogs and run `./verify.sh`.
 
 ## Verify and report compiler issues
 

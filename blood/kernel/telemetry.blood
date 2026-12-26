@@ -36,63 +36,6 @@ pub fn public_outcome(outcome: Outcome) -> Outcome {
     }
 }
 
-priv fn hex_digit(b: u8) -> bool {
-    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
-}
-
-priv fn hex_lower(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0..s.len() {
-        if !hex_digit(s.byte(i)) { return false }
-    }
-    true
-}
-
-// W3C Trace Context version 00, canonical lowercase hex, non-zero IDs and
-// only the defined sampled flag bit.
-pub fn validate_traceparent(value: str) -> bool {
-    if value.len() != 55 { return false }
-    if value.byte(2) != 45 || value.byte(35) != 45 || value.byte(52) != 45 {
-        return false
-    }
-    let parts = value.split("-")
-    if parts.len() != 4 { return false }
-    if parts[0] != "00" { return false }
-    if parts[1].len() != 32 || !hex_lower(parts[1]) { return false }
-    if parts[2].len() != 16 || !hex_lower(parts[2]) { return false }
-    if parts[3] != "00" && parts[3] != "01" { return false }
-    if std.log.TraceId.from_hex(parts[1]).is_none() { return false }
-    if std.log.SpanId.from_hex(parts[2]).is_none() { return false }
-    true
-}
-
-pub fn parse_traceparent(value: str) -> Option<std.log.SpanContext> {
-    if !validate_traceparent(value) { return .None }
-    let parts = value.split("-")
-    let .Some(trace_id) = std.log.TraceId.from_hex(parts[1]) else { return .None }
-    let .Some(span_id) = std.log.SpanId.from_hex(parts[2]) else { return .None }
-    let flags: u8 = if parts[3] == "01" { 1 } else { 0 }
-    .Some(std.log.SpanContext { trace_id, span_id, flags })
-}
-
-// Build a local span from 24 random bytes. With a valid parent, preserve its
-// trace ID and sampled flag while creating a new non-zero child span ID.
-pub fn child_context(parent: Option<std.log.SpanContext>, bytes: [u8]) -> Option<std.log.SpanContext> {
-    if bytes.len() < 24 { return .None }
-    let .Some(span_id) = std.log.SpanId.from_u64(std.bytes.load_u64_be(bytes, 16)) else { return .None }
-    match parent {
-        .Some(ctx) => .Some(std.log.SpanContext {
-            trace_id: ctx.trace_id, span_id, flags: ctx.flags & 1
-        }),
-        .None => {
-            let hi = std.bytes.load_u64_be(bytes, 0)
-            let lo = std.bytes.load_u64_be(bytes, 8)
-            let .Some(trace_id) = std.log.TraceId.from_u64s(hi, lo) else { return .None }
-            .Some(std.log.SpanContext { trace_id, span_id, flags: 1 })
-        }
-    }
-}
-
 pub fn event(trace: Option<std.log.SpanContext>, observed: std.time.Timestamp, elapsed: u64, tenant: u64, actor: u64, outcome: Outcome) -> Event {
     // Normalize version-00 flags and treat an unusable trace as null. The event
     // is still emitted with every other field intact.
@@ -102,7 +45,7 @@ pub fn event(trace: Option<std.log.SpanContext>, observed: std.time.Timestamp, e
                 trace_id: ctx.trace_id, span_id: ctx.span_id, flags: ctx.flags & 1
             }
             let text = normalized.to_traceparent()
-            if validate_traceparent(text) { .Some(text) } else { .None }
+            if sdk.validate_traceparent(text) { .Some(text) } else { .None }
         }
         .None => .None
     }
@@ -171,7 +114,7 @@ priv fn valid_field(name: str, value: std.json.Cursor) -> bool {
                 .Str => {
                     let decoded = try value.as_str()
                     let .Ok(text) = decoded else { return false }
-                    validate_traceparent(text)
+                    sdk.validate_traceparent(text)
                 }
                 _ => false
             }

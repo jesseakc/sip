@@ -1,0 +1,161 @@
+namespace sdk
+
+// Stable plugin error taxonomy. Plugins map absence or typed domain failures to
+// these codes rather than emitting free-form text, paths or payloads.
+@derive(Copy, Eq)
+pub enum ErrorCode { NotFound, InvalidInput, Unavailable, Internal }
+
+pub fn error_text(code: ErrorCode) -> str {
+    match code {
+        .NotFound => "not_found",
+        .InvalidInput => "invalid_input",
+        .Unavailable => "unavailable",
+        .Internal => "internal"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum HealthStatus { Healthy, Degraded, Unavailable }
+
+pub fn health_status_text(status: HealthStatus) -> str {
+    match status {
+        .Healthy => "healthy",
+        .Degraded => "degraded",
+        .Unavailable => "unavailable"
+    }
+}
+
+@derive(Eq)
+pub struct Health {
+    pub status: HealthStatus
+    pub code: str
+}
+
+pub fn healthy() -> Health {
+    Health { status: .Healthy, code: "ok" }
+}
+
+pub fn health_valid(h: Health) -> bool {
+    match h.status {
+        .Healthy => h.code == "ok",
+        .Degraded => h.code == "degraded",
+        .Unavailable => h.code == "unavailable"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SignalKind { Log, Metric, Trace }
+
+@derive(Eq)
+pub struct Signal {
+    pub kind: SignalKind
+    pub code: str
+    pub value: u64
+    pub traceparent: Option<str>
+}
+
+@derive(Copy)
+pub struct Sink {
+    pub send: fn(Signal) -> bool
+}
+
+// Audit records have their own sink and type so log/metric/trace delivery cannot
+// be confused with the security audit channel.
+@derive(Eq)
+pub struct AuditRecord {
+    pub code: str
+}
+
+@derive(Copy)
+pub struct AuditSink {
+    pub record: fn(AuditRecord) -> bool
+}
+
+// Stable lowercase code grammar. No free-form payloads, marker text or secrets
+// belong in a signal or audit code.
+pub fn stable_code_valid(code: str) -> bool {
+    if code.is_empty() || code.len() > 64 { return false }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        let letter = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        let separator = b == 95 || b == 46 || b == 58
+        if !(letter || digit || separator) { return false }
+        if i == 0 && !letter { return false }
+    }
+    true
+}
+
+pub fn signal_valid(signal: Signal) -> bool {
+    if !stable_code_valid(signal.code) { return false }
+    match signal.kind {
+        .Trace => match signal.traceparent {
+            .Some(value) => validate_traceparent(value),
+            .None => false
+        },
+        _ => match signal.traceparent {
+            .Some(value) => validate_traceparent(value),
+            .None => true
+        }
+    }
+}
+
+pub fn deliver(sink: Sink, signal: Signal) -> bool {
+    if !signal_valid(signal) { return false }
+    let send = sink.send
+    send(signal)
+}
+
+pub fn emit_log(sink: Sink, code: str) -> bool {
+    deliver(sink, Signal { kind: .Log, code: code.clone(), value: 0, traceparent: .None })
+}
+
+pub fn emit_metric(sink: Sink, code: str, value: u64) -> bool {
+    deliver(sink, Signal { kind: .Metric, code: code.clone(), value, traceparent: .None })
+}
+
+pub fn emit_trace(sink: Sink, traceparent: Option<str>, code: str) -> bool {
+    deliver(sink, Signal {
+        kind: .Trace, code: code.clone(), value: 0, traceparent: traceparent.clone()
+    })
+}
+
+pub fn emit_audit(sink: AuditSink, code: str) -> bool {
+    if !stable_code_valid(code) { return false }
+    let record = sink.record
+    record(AuditRecord { code: code.clone() })
+}
+
+priv fn default_unavailable_health() -> Health {
+    Health { status: .Unavailable, code: "unavailable" }
+}
+
+priv fn default_error_text(_code: ErrorCode) -> str { "" }
+priv fn default_reject_log(_sink: Sink, _code: str) -> bool { false }
+priv fn default_reject_metric(_sink: Sink, _code: str, _value: u64) -> bool { false }
+priv fn default_reject_trace(_sink: Sink, _traceparent: Option<str>, _code: str) -> bool { false }
+priv fn default_reject_audit(_sink: AuditSink, _code: str) -> bool { false }
+
+// interface_version = 0 marks an unmigrated binding. Plugins opt in by setting
+// version 1 and supplying all hooks; the conformance harness rejects version 0.
+pub struct Telemetry {
+    pub interface_version: u64
+    pub health: fn() -> Health
+    pub errors: fn(ErrorCode) -> str
+    pub log: fn(Sink, str) -> bool
+    pub metric: fn(Sink, str, u64) -> bool
+    pub trace: fn(Sink, Option<str>, str) -> bool
+    pub audit: fn(AuditSink, str) -> bool
+}
+
+pub fn unmigrated_telemetry() -> Telemetry {
+    Telemetry {
+        interface_version: 0,
+        health: default_unavailable_health,
+        errors: default_error_text,
+        log: default_reject_log,
+        metric: default_reject_metric,
+        trace: default_reject_trace,
+        audit: default_reject_audit
+    }
+}

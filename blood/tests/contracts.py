@@ -405,6 +405,21 @@ class Contracts(unittest.TestCase):
         local_trace = local["traceparent"].split("-")[1]
         self.assertNotIn(local_trace, (trace_a, trace_b))
 
+    def test_sdk_conformance_accepts_shipped_plugins(self):
+        proc = run("conform")
+        reports = json.loads(proc.stdout)
+        self.assertEqual([r["id"] for r in reports],
+                         ["sip-assets", "sip-work-orders"])
+        expected_checks = {
+            "descriptor", "capability", "permissions", "dependencies", "lookup",
+            "telemetry_interface", "health", "errors", "logs", "metrics",
+            "traces", "audit",
+        }
+        for report in reports:
+            self.assertTrue(report["ok"], report)
+            self.assertEqual(report["failed"], [])
+            self.assertEqual(set(report["passed"]), expected_checks)
+
     def test_plugin_packages_depend_only_on_sdk(self):
         for folder in [ROOT / "kernel", *sorted((ROOT / "plugins").glob("*"))]:
             if not folder.is_dir():
