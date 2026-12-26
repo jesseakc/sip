@@ -3,32 +3,36 @@
 [Event contract](EVENTS.md) · [Development log](DEVLOG.md) · [Roadmap](ROADMAP.md)
 
 OBS-002 keeps the local event envelope stable while adding cross-process W3C
-trace context propagation, optional clock offset health and explicit handling
-of malformed context and clock skew. Everything remains offline and
-vendor-neutral: no collector, reference time service or hosted backend is
-required.
+trace context propagation and an optional synthetic clock-offset report.
+Everything remains offline and vendor-neutral: no collector, reference time
+service or hosted backend is required.
 
 ## Cross-process trace context
 
-A parent process passes a W3C `traceparent` value through the standard
-`TRACEPARENT` environment variable. The host accepts only version `00`,
-canonical lowercase 32-hex trace IDs and 16-hex span IDs that are non-zero, and
-`00`/`01` flags. The host then:
+A parent process passes a W3C `traceparent` value through `TRACEPARENT`. The
+host parses it according to W3C Trace Context rules:
 
-- keeps the parent trace ID;
-- creates a fresh non-zero child span ID for this invocation;
-- preserves the sampled flag;
-- emits that child context as the event `traceparent`.
+- version is two lowercase hex digits; `ff` is forbidden;
+- version `00` is exactly 55 bytes;
+- higher versions (`01`..`fe`) are parsed from the 55-character prefix and
+  trailing extension fields are ignored, rather than breaking trace continuity;
+- trace ID (32 hex) and parent ID (16 hex) are lowercase, non-zero and exactly
+  positioned;
+- trace flags are two lowercase hex digits; only the sampled bit is retained
+  and unknown/reserved bits are stripped on output;
+- malformed, truncated, uppercase or zero-ID context is ignored and starts a
+  fresh local trace without echoing the raw value.
 
-A refused lookup still emits the linked child context on the trusted
-diagnostic sink, while the public response stays indistinguishable and the
-plugin handler is never called. Repeated invocations never reuse a previous
-trace or span.
+The host then keeps the parent trace ID, creates a fresh non-zero child span ID
+for this invocation, preserves only the sampled flag and emits the child
+context as canonical version-00 `traceparent` on the event (downgrading higher
+versions as W3C specifies). New root traces default to unsampled (`00`).
+Repeated invocations never reuse a previous trace or span.
 
-Malformed, reserved-version, zero-ID, non-canonical or extended context is
-ignored and starts a fresh local trace. The raw invalid value is never copied
-into an event, diagnostic or error message. Trace creation failure produces
-`traceparent: null` and never changes the lookup result or access decision.
+A refused lookup still emits the linked child context on the diagnostic event,
+while the public response stays indistinguishable and the plugin handler is
+never called. Trace context feeds only telemetry fields; it never feeds
+session, policy, permissions or identity and can never grant access.
 
 Parent records may arrive out of order or carry skewed timestamps; the host
 event always records its own canonical UTC `observed_at` and links only by
@@ -40,49 +44,53 @@ Example from Python using an already-computed synthetic parent context:
 ```python
 parent = {"trace_id": "0123456789abcdef0123456789abcdef",
           "span_id": "1111111111111111"}
-env = {"TRACEPARENT": f"00-{parent['trace_id']}-{parent['span_id']}-01",
-       "SIP_DIAGNOSTICS": "trusted"}
+env = {"TRACEPARENT": f"00-{parent['trace_id']}-{parent['span_id']}-01"}
 ```
 
 The child event keeps `parent["trace_id"]`, has a different span ID and stays
 valid under the [event contract](EVENTS.md).
 
-## UTC timestamps, monotonic duration and clock health
+## UTC timestamps, monotonic duration and synthetic clock offset
 
 `observed_at` is produced from the wall clock as canonical RFC 3339 UTC with a
 `Z` suffix. `duration_ns` comes from the monotonic `std.time.Timer`, so wall
 clock jumps or skew cannot make a read duration negative or move it backwards.
 
-Clock health is an optional diagnostic contract in
-[kernel/clock.blood](kernel/clock.blood) and is surfaced by:
+The local CLI offers a **synthetic reference comparison**, not measured clock
+synchronization:
 
 ```sh
 ./out/sip clock
+SIP_SYNTHETIC_REFERENCE_TIME=2026-12-26T18:00:00Z ./out/sip clock
 ```
 
-Without a reference clock the status is `unknown`. Provide a synthetic or
-local reference instant with `SIP_REFERENCE_TIME` (RFC 3339) to classify the
-offset:
+Without a synthetic reference the status and both offset fields are explicitly
+`null`/unknown (`source: "none"`, `measured: false`). With
+`SIP_SYNTHETIC_REFERENCE_TIME` the CLI compares the local wall clock to that
+caller-supplied value solely for deterministic classification tests; the report
+labels `source: "synthetic-reference"` and `measured: false`. Any caller can
+choose the synthetic value, so it must not be presented or used as trusted
+clock health, synchronization proof or authorization.
 
 | Status | Rule (defaults) |
 | --- | --- |
-| `healthy` | absolute offset below 100 ms |
-| `degraded` | absolute offset at least 100 ms and below 1 s |
-| `skewed` | absolute offset at least 1 s |
-| `unknown` | no valid reference clock or invalid thresholds |
+| `healthy` | absolute synthetic offset below 100 ms |
+| `degraded` | absolute synthetic offset at least 100 ms and below 1 s |
+| `skewed` | absolute synthetic offset at least 1 s |
+| `unknown` | no synthetic reference or invalid thresholds |
 
 Thresholds can be changed with `SIP_CLOCK_DEGRADED_MS` and
 `SIP_CLOCK_SKEWED_MS`; they must be positive and degraded must be strictly
 below skewed. Invalid values exit `2` with a generic message that never echoes
-the supplied value. The report is deterministic JSON:
+the supplied value. The legacy `SIP_REFERENCE_TIME` name is ignored.
 
-```json
-{"schema_version":1,"observed_at":"2026-12-26T18:00:00Z","status":"healthy","offset_ns":1200000,"offset_abs_ns":1200000,"degraded_ns":100000000,"skewed_ns":1000000000}
-```
-
-The report contains no raw host names, credentials or environment values.
-Clock health is optional: an absent or failed reference does not block reads,
-and a skewed clock does not authorize or deny an operation.
+For a real deployment, a trusted reference-clock adapter supplies a reference
+wall reading bracketed by monotonic local readings to
+`kernel.measure_clock_offset`. That records `ClockSample` with `offset_ns`,
+`offset_abs_ns` and an `uncertainty_ns` bound (`(after - before) / 2`) before
+`kernel.classify_clock_sample` classifies it. The trusted adapter is not wired
+in this prototype and no measured synchronization claim is made; clock health
+remains optional and never blocks or authorizes an operation.
 
 ## Acceptance evidence
 
@@ -90,13 +98,17 @@ From `blood/`, `./verify.sh` runs native and Python checks covering:
 
 - parent process to host propagation for both a permitted lookup and a denied
   lookup, with the denial never reaching a plugin handler;
-- distinct child span IDs for repeated calls under one parent and preserved
-  `00`/`01` flags;
+- distinct child span IDs for repeated calls under one parent, fresh root
+  traces defaulting to unsampled, and preserved sampled flags;
+- W3C future versions (`01`/`fe`), trailing extension fields, reserved flags
+  normalized to the sampled bit, downgrade to version `00`, and rejection of
+  `ff`, all-zero IDs, uppercase, malformed version-00 extras and short headers;
 - malformed context rejection without echo or access change;
 - out-of-order parent records and no state reuse between invocations;
 - trace failure independence from read results and access decisions;
-- healthy, degraded, skewed and unknown clock reports, custom thresholds,
-  invalid configuration and non-negative monotonic durations;
+- synthetic offset reports with explicit source/measured/nullable fields,
+  healthy/degraded/skewed classification, invalid configuration fail-closed,
+  non-negative monotonic durations and trusted-adapter sample uncertainty math;
 - extreme signed clock offsets without arithmetic overflow.
 
 Still open beyond this slice: a deployed collector, durable event storage,

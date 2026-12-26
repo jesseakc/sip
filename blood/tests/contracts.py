@@ -19,8 +19,8 @@ OBSERVED_AT = re.compile(
     r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z")
 CONTROLLED_ENV = (
     "SIP_DIAGNOSTICS", "SIP_DEMO_SESSION", "SIP_DEMO_TRACE",
-    "TRACEPARENT", "SIP_REFERENCE_TIME", "SIP_CLOCK_DEGRADED_MS",
-    "SIP_CLOCK_SKEWED_MS",
+    "TRACEPARENT", "SIP_REFERENCE_TIME", "SIP_SYNTHETIC_REFERENCE_TIME",
+    "SIP_CLOCK_DEGRADED_MS", "SIP_CLOCK_SKEWED_MS",
 )
 
 
@@ -139,53 +139,57 @@ class Contracts(unittest.TestCase):
         self.assertEqual(json.loads(
             run("list", "north", env={"SIP_DEMO_SESSION": "unknown"}).stdout), [])
 
-    def test_trusted_events_do_not_echo_inputs_or_payloads(self):
+    def test_public_diagnostics_do_not_leak_or_escalate(self):
         credential_marker = "credential-marker-do-not-log"
-        trusted = {"SIP_DIAGNOSTICS": "trusted",
-                   "SIP_SYNTHETIC_CREDENTIAL": credential_marker}
+        key_marker = "key-marker-do-not-log"
+        capability_marker = "capability-marker-do-not-log"
+        env = {"SIP_SYNTHETIC_CREDENTIAL": credential_marker,
+               # Must be ignored; an environment variable is not authorization.
+               "SIP_DIAGNOSTICS": "trusted"}
         forbidden = ("North pump", "sip_assets_get", "sip_work_orders_get",
                      credential_marker, "north", "demo")
+        detail_codes = ('"code":"denied"', '"code":"not_found"',
+                        '"code":"stale_session"', '"code":"dependency_disabled"')
 
-        success = run("get", "north", "sip_assets_get", "A1", env=trusted)
+        success = run("get", "north", "sip_assets_get", "A1", env=env)
         self.assertEqual(json.loads(success.stdout), {"id": "A1", "name": "North pump"})
         check_event(parse_stderr(success), EVENTS["events"]["success"])
         self.check_raw_redaction(success, (*forbidden, "A1"))
 
-        key_marker = "key-marker-do-not-log"
-        missing = run("get", "north", "sip_assets_get", key_marker, rc=1, env=trusted)
-        check_event(parse_stderr(missing), EVENTS["events"]["missing"])
-        self.assertEqual(missing.stdout, "")
-        self.check_raw_redaction(missing, (*forbidden, key_marker))
-
-        capability_marker = "capability-marker-do-not-log"
-        unavailable = run("get", "north", capability_marker, "A1", rc=1, env=trusted)
-        check_event(parse_stderr(unavailable), EVENTS["events"]["unavailable"])
-        self.assertEqual(unavailable.stdout, "")
-        self.check_raw_redaction(unavailable, (*forbidden, capability_marker, "A1"))
-
-        denied = run("get", "north", "sip_work_orders_get", key_marker, rc=1,
-                     env={**trusted, "SIP_DEMO_SESSION": "denied"})
-        check_event(parse_stderr(denied), EVENTS["events"]["denied"])
-        self.assertEqual(denied.stdout, "")
-        self.check_raw_redaction(denied, (*forbidden, key_marker))
-
-        for mode in ("stale", "inactive", "foreign"):
-            with self.subTest(mode=mode):
-                stale = run("get", "north", "sip_assets_get", key_marker, rc=1,
-                            env={**trusted, "SIP_DEMO_SESSION": mode})
-                check_event(parse_stderr(stale), EVENTS["events"]["stale_session"])
-                self.assertEqual(stale.stdout, "")
-                self.check_raw_redaction(stale, (*forbidden, key_marker))
-
+        scenarios = [
+            ("missing", ("get", "north", "sip_assets_get", key_marker), ROOT, {}, 1),
+            ("unknown", ("get", "north", capability_marker, "A1"), ROOT, {}, 1),
+            ("denied", ("get", "north", "sip_work_orders_get", key_marker), ROOT,
+             {"SIP_DEMO_SESSION": "denied"}, 1),
+            ("partial", ("get", "north", "sip_work_orders_get", key_marker), ROOT,
+             {"SIP_DEMO_SESSION": "partial"}, 1),
+            ("stale", ("get", "north", "sip_assets_get", key_marker), ROOT,
+             {"SIP_DEMO_SESSION": "stale"}, 1),
+            ("inactive", ("get", "north", "sip_assets_get", key_marker), ROOT,
+             {"SIP_DEMO_SESSION": "inactive"}, 1),
+            ("foreign", ("get", "north", "sip_assets_get", key_marker), ROOT,
+             {"SIP_DEMO_SESSION": "foreign"}, 2),
+        ]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "plugins/assets/plugin.toml"
             path.parent.mkdir(parents=True)
             path.write_text((ROOT / "plugins/assets/plugin.toml").read_text())
-            disabled = run("get", "north", "sip_work_orders_get", key_marker,
-                           cwd=tmp, rc=1, env=trusted)
-            check_event(parse_stderr(disabled), EVENTS["events"]["dependency_disabled"])
-            self.assertEqual(disabled.stdout, "")
-            self.check_raw_redaction(disabled, (*forbidden, key_marker, "W1"))
+            scenarios.append(("disabled", ("get", "north", "sip_work_orders_get", key_marker),
+                              Path(tmp), {}, 1))
+            for name, args, cwd, extra, tenant_ref in scenarios:
+                with self.subTest(name=name):
+                    p = run(*args, cwd=cwd, rc=1, env={**env, **extra})
+                    self.assertEqual(p.stdout, "")
+                    expected = {**EVENTS["events"]["public_refusal"],
+                                "tenant_ref": tenant_ref}
+                    event = parse_stderr(p)
+                    check_event(event, expected)
+                    self.check_raw_redaction(
+                        p, (*forbidden, key_marker, capability_marker, "A1"))
+                    for detailed in detail_codes:
+                        self.assertNotIn(detailed, p.stderr)
+                    # Setting the old env flag alone must not unlock detail.
+                    self.assertEqual(event["code"], "unavailable")
 
     def check_raw_redaction(self, process, markers):
         for marker in markers:
@@ -194,40 +198,40 @@ class Contracts(unittest.TestCase):
     def test_public_refusals_are_indistinguishable(self):
         key_marker = "key-marker-do-not-log"
         cap_marker = "capability-marker-do-not-log"
-        expected = EVENTS["events"]["public_refusal"]
         scenarios = [
-            ("missing", ("get", "north", "sip_assets_get", key_marker), ROOT, {}),
-            ("unknown", ("get", "north", cap_marker, "A1"), ROOT, {}),
+            ("missing", ("get", "north", "sip_assets_get", key_marker), ROOT, {}, 1),
+            ("unknown", ("get", "north", cap_marker, "A1"), ROOT, {}, 1),
             ("denied", ("get", "north", "sip_work_orders_get", key_marker), ROOT,
-             {"SIP_DEMO_SESSION": "denied"}),
-            ("partial", ("get", "north", "sip_work_orders_get", key_marker), ROOT,
-             {"SIP_DEMO_SESSION": "partial"}),
+             {"SIP_DEMO_SESSION": "denied"}, 1),
             ("stale", ("get", "north", "sip_assets_get", key_marker), ROOT,
-             {"SIP_DEMO_SESSION": "stale"}),
+             {"SIP_DEMO_SESSION": "stale"}, 1),
             ("inactive", ("get", "north", "sip_assets_get", key_marker), ROOT,
-             {"SIP_DEMO_SESSION": "inactive"}),
-            ("foreign", ("get", "north", "sip_assets_get", key_marker), ROOT,
-             {"SIP_DEMO_SESSION": "foreign"}),
+             {"SIP_DEMO_SESSION": "inactive"}, 1),
         ]
+        outputs = []
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "plugins/assets/plugin.toml"
             path.parent.mkdir(parents=True)
             path.write_text((ROOT / "plugins/assets/plugin.toml").read_text())
             scenarios.append(("disabled", ("get", "north", "sip_work_orders_get", key_marker),
-                              Path(tmp), {}))
-            for name, args, cwd, env in scenarios:
+                              Path(tmp), {}, 1))
+            for name, args, cwd, env, tenant_ref in scenarios:
                 with self.subTest(name=name):
                     p = run(*args, cwd=cwd, rc=1, env=env)
                     self.assertEqual(p.stdout, "")
                     event = parse_stderr(p)
-                    check_event(event, expected)
+                    normalized = check_event(
+                        event, {**EVENTS["events"]["public_refusal"], "tenant_ref": tenant_ref})
+                    outputs.append((normalized["schema_version"], normalized["actor_ref"],
+                                    normalized["operation"], normalized["code"]))
                     self.assertNotIn(key_marker, p.stderr)
                     self.assertNotIn(cap_marker, p.stderr)
                     self.assertNotIn("sip_", p.stderr)
                     self.assertNotIn("North pump", p.stderr)
+        self.assertEqual(len(set(outputs)), 1)
 
     def test_trace_failure_does_not_change_result_or_access(self):
-        env = {"SIP_DIAGNOSTICS": "trusted", "SIP_DEMO_TRACE": "failed"}
+        env = {"SIP_DEMO_TRACE": "failed", "SIP_DIAGNOSTICS": "trusted"}
         success = run("get", "north", "sip_assets_get", "A1", env=env)
         self.assertEqual(json.loads(success.stdout), {"id": "A1", "name": "North pump"})
         event = parse_stderr(success)
@@ -238,30 +242,29 @@ class Contracts(unittest.TestCase):
         self.assertEqual(missing.stdout, "")
         event = parse_stderr(missing)
         self.assertIsNone(event["traceparent"])
-        check_event(event, EVENTS["events"]["missing"])
+        check_event(event, EVENTS["events"]["public_refusal"])
 
         denied = run("get", "north", "sip_assets_get", "A1", rc=1,
                      env={**env, "SIP_DEMO_SESSION": "inactive"})
         self.assertEqual(denied.stdout, "")
         event = parse_stderr(denied)
         self.assertIsNone(event["traceparent"])
-        check_event(event, EVENTS["events"]["stale_session"])
+        check_event(event, EVENTS["events"]["public_refusal"])
 
     def test_cross_process_trace_propagation_for_permit_and_deny(self):
         trace_id = "0123456789abcdef0123456789abcdef"
         parent_span = "1111111111111111"
-        trusted = {"TRACEPARENT": f"00-{trace_id}-{parent_span}-01",
-                   "SIP_DIAGNOSTICS": "trusted"}
+        env = {"TRACEPARENT": f"00-{trace_id}-{parent_span}-01"}
         cases = [
             ("permit", ("get", "north", "sip_assets_get", "A1"), 0, {},
              EVENTS["events"]["success"]),
             ("deny", ("get", "north", "sip_work_orders_get", "W1"), 1,
-             {"SIP_DEMO_SESSION": "denied"}, EVENTS["events"]["denied"]),
+             {"SIP_DEMO_SESSION": "denied"}, EVENTS["events"]["public_refusal"]),
         ]
         child_spans = []
         for name, args, rc, extra, expected in cases:
             with self.subTest(name=name):
-                p = run(*args, rc=rc, env={**trusted, **extra})
+                p = run(*args, rc=rc, env={**env, **extra})
                 event = parse_stderr(p)
                 check_event(event, expected)
                 version, trace, span, flags = event["traceparent"].split("-")
@@ -276,11 +279,38 @@ class Contracts(unittest.TestCase):
         self.assertNotEqual(child_spans[0], child_spans[1])
 
         unsampled = run("get", "north", "sip_assets_get", "A1", env={
-            "TRACEPARENT": f"00-{trace_id}-{parent_span}-00",
-            "SIP_DIAGNOSTICS": "trusted"})
+            "TRACEPARENT": f"00-{trace_id}-{parent_span}-00"})
         event = parse_stderr(unsampled)
         check_event(event, EVENTS["events"]["success"])
         self.assertTrue(event["traceparent"].endswith("-00"))
+
+        local = parse_stderr(run("get", "north", "sip_assets_get", "A1"))
+        check_event(local, EVENTS["events"]["success"])
+        self.assertTrue(local["traceparent"].endswith("-00"))
+
+    def test_future_trace_versions_and_flags_are_normalized(self):
+        trace_id = "0123456789abcdef0123456789abcdef"
+        parent_span = "1111111111111111"
+        cases = [
+            (f"01-{trace_id}-{parent_span}-01", "01"),
+            (f"01-{trace_id}-{parent_span}-01-extra", "01"),
+            (f"fe-{trace_id}-{parent_span}-09-extra", "01"),
+            (f"00-{trace_id}-{parent_span}-09", "01"),
+            (f"00-{trace_id}-{parent_span}-ff", "01"),
+            (f"00-{trace_id}-{parent_span}-02", "00"),
+            (f"00-{trace_id}-{parent_span}-fe", "00"),
+        ]
+        for value, expected_flags in cases:
+            with self.subTest(context=value):
+                p = run("get", "north", "sip_assets_get", "A1",
+                        env={"TRACEPARENT": value})
+                event = parse_stderr(p)
+                check_event(event, EVENTS["events"]["success"])
+                version, trace, span, flags = event["traceparent"].split("-")
+                self.assertEqual(version, "00")
+                self.assertEqual(trace, trace_id)
+                self.assertNotEqual(span, parent_span)
+                self.assertEqual(flags, expected_flags)
 
     def test_malformed_trace_context_is_ignored_and_never_echoed(self):
         trace_id = "0123456789abcdef0123456789abcdef"
@@ -291,14 +321,16 @@ class Contracts(unittest.TestCase):
             f"ff-{trace_id}-{parent_span}-01",
             f"00-{'0' * 32}-{parent_span}-01",
             f"00-{trace_id}-{'0' * 16}-01",
-            f"00-{trace_id}-{parent_span}-02",
             f"00-{trace_id.upper()}-{parent_span}-01",
             f"00-{trace_id}-{parent_span}-01-{marker}",
+            f"01-{trace_id}-{parent_span}-01x",
+            "01-short",
+            f"01-{trace_id}-{'f' * 16}-01-" + marker,
         ]
         for bad in bad_contexts:
             with self.subTest(context=bad):
                 p = run("get", "north", "sip_assets_get", "A1", env={
-                    "TRACEPARENT": bad, "SIP_DIAGNOSTICS": "trusted"})
+                    "TRACEPARENT": bad})
                 event = parse_stderr(p)
                 check_event(event, EVENTS["events"]["success"])
                 self.assertIsNotNone(event["traceparent"])
@@ -307,21 +339,29 @@ class Contracts(unittest.TestCase):
                 self.assertNotIn(bad, p.stderr)
 
         denied = run("get", "north", "sip_assets_get", "A1", rc=1, env={
-            "TRACEPARENT": marker, "SIP_DIAGNOSTICS": "trusted",
-            "SIP_DEMO_SESSION": "denied"})
-        check_event(parse_stderr(denied), EVENTS["events"]["denied"])
+            "TRACEPARENT": marker, "SIP_DEMO_SESSION": "denied"})
+        check_event(parse_stderr(denied), EVENTS["events"]["public_refusal"])
         self.assertEqual(denied.stdout, "")
         self.assertNotIn(marker, denied.stderr)
 
-    def test_clock_health_reports_unknown_healthy_degraded_and_skewed(self):
+    def test_clock_offset_report_is_explicitly_synthetic(self):
         unknown = json.loads(run("clock").stdout)
         self.assertEqual(unknown["schema_version"], 1)
         self.assertEqual(unknown["status"], "unknown")
-        self.assertEqual(unknown["offset_ns"], 0)
-        self.assertEqual(unknown["offset_abs_ns"], 0)
+        self.assertEqual(unknown["source"], "none")
+        self.assertFalse(unknown["measured"])
+        self.assertIsNone(unknown["offset_ns"])
+        self.assertIsNone(unknown["offset_abs_ns"])
         self.assertEqual(unknown["degraded_ns"], 100_000_000)
         self.assertEqual(unknown["skewed_ns"], 1_000_000_000)
         check_timestamp(unknown["observed_at"])
+
+        # The legacy trusted-looking variable is ignored.
+        legacy = json.loads(run("clock", env={
+            "SIP_REFERENCE_TIME": "2000-01-01T00:00:00Z"}).stdout)
+        self.assertEqual(legacy["status"], "unknown")
+        self.assertEqual(legacy["source"], "none")
+        self.assertIsNone(legacy["offset_ns"])
 
         def reference(offset_seconds):
             now = (datetime.datetime.now(datetime.timezone.utc) +
@@ -329,29 +369,31 @@ class Contracts(unittest.TestCase):
             return now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
         healthy = json.loads(run("clock", env={
-            "SIP_REFERENCE_TIME": reference(0)}).stdout)
+            "SIP_SYNTHETIC_REFERENCE_TIME": reference(0)}).stdout)
         self.assertEqual(healthy["status"], "healthy")
+        self.assertEqual(healthy["source"], "synthetic-reference")
+        self.assertFalse(healthy["measured"])
         self.assertLess(healthy["offset_abs_ns"], 100_000_000)
 
         future = json.loads(run("clock", env={
-            "SIP_REFERENCE_TIME": reference(0.6)}).stdout)
+            "SIP_SYNTHETIC_REFERENCE_TIME": reference(0.6)}).stdout)
         self.assertEqual(future["status"], "degraded")
         self.assertLess(future["offset_ns"], 0)
         self.assertGreaterEqual(future["offset_abs_ns"], 400_000_000)
         self.assertLess(future["offset_abs_ns"], 1_000_000_000)
 
         past = json.loads(run("clock", env={
-            "SIP_REFERENCE_TIME": reference(-0.6)}).stdout)
+            "SIP_SYNTHETIC_REFERENCE_TIME": reference(-0.6)}).stdout)
         self.assertEqual(past["status"], "degraded")
         self.assertGreater(past["offset_ns"], 0)
 
         skewed = json.loads(run("clock", env={
-            "SIP_REFERENCE_TIME": reference(5)}).stdout)
+            "SIP_SYNTHETIC_REFERENCE_TIME": reference(5)}).stdout)
         self.assertEqual(skewed["status"], "skewed")
         self.assertGreaterEqual(skewed["offset_abs_ns"], 1_000_000_000)
 
         custom = json.loads(run("clock", env={
-            "SIP_REFERENCE_TIME": reference(0.15),
+            "SIP_SYNTHETIC_REFERENCE_TIME": reference(0.15),
             "SIP_CLOCK_DEGRADED_MS": "10",
             "SIP_CLOCK_SKEWED_MS": "5000"}).stdout)
         self.assertEqual(custom["status"], "degraded")
@@ -361,7 +403,7 @@ class Contracts(unittest.TestCase):
     def test_invalid_clock_configuration_fails_closed_without_echo(self):
         marker = "clock-marker-do-not-log"
         cases = [
-            {"SIP_REFERENCE_TIME": marker},
+            {"SIP_SYNTHETIC_REFERENCE_TIME": marker},
             {"SIP_CLOCK_DEGRADED_MS": "5000", "SIP_CLOCK_SKEWED_MS": "1000"},
             {"SIP_CLOCK_DEGRADED_MS": marker},
             {"SIP_CLOCK_DEGRADED_MS": "0"},
@@ -386,8 +428,7 @@ class Contracts(unittest.TestCase):
         # Deliberately deliver the later parent record first.
         for parent in (parent_b, parent_a):
             p = run("get", "north", "sip_assets_get", "A1", env={
-                "TRACEPARENT": f"00-{parent['trace']}-{parent['span']}-01",
-                "SIP_DIAGNOSTICS": "trusted"})
+                "TRACEPARENT": f"00-{parent['trace']}-{parent['span']}-01"})
             event = parse_stderr(p)
             check_event(event, EVENTS["events"]["success"])
             check_timestamp(event["observed_at"])
@@ -399,8 +440,7 @@ class Contracts(unittest.TestCase):
             received.append((parent["observed_at"], event["observed_at"], trace))
         self.assertEqual([r[2] for r in received], [trace_b, trace_a])
 
-        local = parse_stderr(run("get", "north", "sip_assets_get", "A1", env={
-            "SIP_DIAGNOSTICS": "trusted"}))
+        local = parse_stderr(run("get", "north", "sip_assets_get", "A1"))
         check_event(local, EVENTS["events"]["success"])
         local_trace = local["traceparent"].split("-")[1]
         self.assertNotIn(local_trace, (trace_a, trace_b))
@@ -427,6 +467,9 @@ class Contracts(unittest.TestCase):
             package = (folder / "package.blood").read_text()
             self.assertEqual(re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', package), ["sdk"])
             self.assertRegex(package, r'(?m)^\s+caps:\s*\[\s*\]')
+        sdk_package = (ROOT / "sdk/package.blood").read_text()
+        self.assertEqual(re.findall(r'Dep\s*\{', sdk_package), [])
+        self.assertRegex(sdk_package, r'caps:\s*\[\s*\]')
 
 
 if __name__ == "__main__":

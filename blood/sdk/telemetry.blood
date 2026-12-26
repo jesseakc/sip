@@ -159,3 +159,19 @@ pub fn unmigrated_telemetry() -> Telemetry {
         audit: default_reject_audit
     }
 }
+
+// Runtime readiness gate for normal dispatch. This is stricter than the static
+// conformance harness: the binding must expose interface version 1, report a
+// structurally valid health value and not report itself unavailable.
+pub fn telemetry_usable(telemetry: Option<Telemetry>) -> bool {
+    let .Some(t) = telemetry else { return false }
+    if t.interface_version != 1 { return false }
+    let error_fn = t.errors
+    if error_fn(.NotFound) != "not_found" ||
+        error_fn(.InvalidInput) != "invalid_input" ||
+        error_fn(.Unavailable) != "unavailable" ||
+        error_fn(.Internal) != "internal" { return false }
+    let health_fn = t.health
+    let health = health_fn()
+    health_valid(health) && health.status != .Unavailable
+}

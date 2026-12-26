@@ -71,3 +71,34 @@ pub fn classify_clock_offset(offset_abs: u64, thresholds: ClockThresholds) -> Cl
     else if offset_abs >= thresholds.degraded_ns { .Degraded }
     else { .Healthy }
 }
+
+// A trusted reference-clock adapter supplies a reference wall reading bracketed
+// by monotonic local readings. The monotonic bracket bounds the uncertainty.
+// This structure records a measured sample; configured/synthetic values must
+// not be labeled as a measured synchronization result.
+@derive(Copy, Eq)
+pub struct ClockSample {
+    pub local_wall_ns: i64
+    pub reference_wall_ns: i64
+    pub monotonic_before_ns: u64
+    pub monotonic_after_ns: u64
+    pub offset_ns: i64
+    pub offset_abs_ns: u64
+    pub uncertainty_ns: u64
+}
+
+pub fn measure_clock_offset(local_wall_ns: i64, reference_wall_ns: i64, monotonic_before_ns: u64, monotonic_after_ns: u64) -> Option<ClockSample> {
+    if monotonic_after_ns < monotonic_before_ns { return .None }
+    let elapsed = monotonic_after_ns - monotonic_before_ns
+    .Some(ClockSample {
+        local_wall_ns, reference_wall_ns,
+        monotonic_before_ns, monotonic_after_ns,
+        offset_ns: offset_ns(local_wall_ns, reference_wall_ns),
+        offset_abs_ns: offset_abs_ns(local_wall_ns, reference_wall_ns),
+        uncertainty_ns: elapsed / 2
+    })
+}
+
+pub fn classify_clock_sample(sample: ClockSample, thresholds: ClockThresholds) -> ClockHealth {
+    classify_clock_offset(sample.offset_abs_ns, thresholds)
+}

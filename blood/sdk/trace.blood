@@ -5,6 +5,10 @@ priv fn hex_digit(b: u8) -> bool {
     (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
 }
 
+priv fn hex_value(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 } else { b - 87 }
+}
+
 priv fn hex_lower(s: str) -> bool {
     if s.is_empty() { return false }
     for i in 0..s.len() {
@@ -13,8 +17,9 @@ priv fn hex_lower(s: str) -> bool {
     true
 }
 
-// W3C Trace Context version 00, canonical lowercase hex, non-zero IDs and
-// only the defined sampled flag bit.
+// Canonical version-00 traceparent emitted by this host and accepted in plugin
+// trace signals: exact 55 bytes, lowercase hex, non-zero IDs and only the
+// defined sampled flag bit.
 pub fn validate_traceparent(value: str) -> bool {
     if value.len() != 55 { return false }
     if value.byte(2) != 45 || value.byte(35) != 45 || value.byte(52) != 45 {
@@ -31,13 +36,35 @@ pub fn validate_traceparent(value: str) -> bool {
     true
 }
 
+// W3C Trace Context parsing for an incoming traceparent. Version 00 is exact;
+// higher versions up to fe are parsed by their fixed prefix and extra fields are
+// ignored, then serialized back as version 00 (downgrade mutation). Version ff
+// is forbidden. Only the sampled bit of trace-flags is retained; unknown flags
+// are stripped. All-zero, uppercase, malformed or truncated IDs are rejected.
 pub fn parse_traceparent(value: str) -> Option<std.log.SpanContext> {
-    if !validate_traceparent(value) { return .None }
+    if value.len() < 55 { return .None }
+    if value.byte(2) != 45 || value.byte(35) != 45 || value.byte(52) != 45 {
+        return .None
+    }
     let parts = value.split("-")
-    let .Some(trace_id) = std.log.TraceId.from_hex(parts[1]) else { return .None }
-    let .Some(span_id) = std.log.SpanId.from_hex(parts[2]) else { return .None }
-    let flags: u8 = if parts[3] == "01" { 1 } else { 0 }
-    .Some(std.log.SpanContext { trace_id, span_id, flags })
+    if parts.len() < 4 { return .None }
+    let version = parts[0]
+    if version.len() != 2 || !hex_lower(version) || version == "ff" { return .None }
+    if version == "00" {
+        if value.len() != 55 || parts.len() != 4 { return .None }
+    } else if value.len() > 55 && value.byte(55) != 45 {
+        return .None
+    }
+    let trace = parts[1]
+    let span = parts[2]
+    let flags = parts[3]
+    if trace.len() != 32 || !hex_lower(trace) { return .None }
+    if span.len() != 16 || !hex_lower(span) { return .None }
+    if flags.len() != 2 || !hex_lower(flags) { return .None }
+    let .Some(trace_id) = std.log.TraceId.from_hex(trace) else { return .None }
+    let .Some(span_id) = std.log.SpanId.from_hex(span) else { return .None }
+    let sampled = hex_value(flags.byte(1)) & 1
+    .Some(std.log.SpanContext { trace_id, span_id, flags: sampled })
 }
 
 // Build a local span from 24 random bytes. With a valid parent, preserve its
@@ -53,7 +80,7 @@ pub fn child_context(parent: Option<std.log.SpanContext>, bytes: [u8]) -> Option
             let hi = std.bytes.load_u64_be(bytes, 0)
             let lo = std.bytes.load_u64_be(bytes, 8)
             let .Some(trace_id) = std.log.TraceId.from_u64s(hi, lo) else { return .None }
-            .Some(std.log.SpanContext { trace_id, span_id, flags: 1 })
+            .Some(std.log.SpanContext { trace_id, span_id, flags: 0 })
         }
     }
 }

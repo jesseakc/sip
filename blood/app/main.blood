@@ -5,8 +5,10 @@ priv struct ClockReport {
     schema_version: u64
     observed_at: str
     status: str
-    offset_ns: i64
-    offset_abs_ns: u64
+    source: str
+    measured: bool
+    offset_ns: Option<i64>
+    offset_abs_ns: Option<u64>
     degraded_ns: u64
     skewed_ns: u64
 }
@@ -113,18 +115,21 @@ priv fn env_thresholds() -> Option<kernel.ClockThresholds> needs { std.sys.Env }
     .Some(thresholds)
 }
 
-// Optional reference clock health. Without a reference the status is unknown;
-// local UTC event time does not require it.
+// Synthetic reference comparison for the local prototype. This is NOT a
+// measured clock synchronization result and is never wired as an authorization
+// or trusted adapter. Production deployments must provide a trusted reference
+// clock adapter; local UTC event time does not require one.
 priv fn clock_report() -> Option<ClockReport> needs { std.sys.Env, std.sys.Clock } {
     let .Some(thresholds) = env_thresholds() else { return .None }
     let local = std.sys.Clock.wall()
     let observed_at = std.time.format_rfc3339(local)
-    let reference_text = (std.sys.Env.var("SIP_REFERENCE_TIME") ?? "").trim()
+    let reference_text = (std.sys.Env.var("SIP_SYNTHETIC_REFERENCE_TIME") ?? "").trim()
     if reference_text.is_empty() {
         return .Some(ClockReport {
             schema_version: 1, observed_at,
             status: kernel.clock_health_text(.Unknown),
-            offset_ns: 0, offset_abs_ns: 0,
+            source: "none", measured: false,
+            offset_ns: .None, offset_abs_ns: .None,
             degraded_ns: thresholds.degraded_ns, skewed_ns: thresholds.skewed_ns
         })
     }
@@ -135,18 +140,15 @@ priv fn clock_report() -> Option<ClockReport> needs { std.sys.Env, std.sys.Clock
     let health = kernel.classify_clock_offset(offset_abs, thresholds)
     .Some(ClockReport {
         schema_version: 1, observed_at, status: kernel.clock_health_text(health),
-        offset_ns: offset, offset_abs_ns: offset_abs,
+        source: "synthetic-reference", measured: false,
+        offset_ns: .Some(offset), offset_abs_ns: .Some(offset_abs),
         degraded_ns: thresholds.degraded_ns, skewed_ns: thresholds.skewed_ns
     })
 }
 
-// Detailed policy outcomes are opt-in trusted diagnostics. The default public
-// sink only exposes a coarse refusal so an untrusted caller cannot distinguish
-// denied, stale, disabled or unknown capabilities.
-priv fn diagnostics_trusted() -> bool needs { std.sys.Env } {
-    (std.sys.Env.var("SIP_DIAGNOSTICS") ?? "") == "trusted"
-}
-
+// The public CLI is an untrusted caller boundary: it never emits detailed
+// policy outcomes. A production host may send detailed events only to a
+// host-owned trusted diagnostic sink after its own authorization decision.
 priv fn emit_event(encoded: str) needs { std.sys.Stdio } {
     if kernel.validate(encoded) {
         std.sys.Stdio.eprintln(encoded)
@@ -217,14 +219,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         let trace = trace_context()
         let timer = std.time.Timer.start()
         let reply = kernel.invoke(host, tenant, session, args[2], args[3])
-        let tenant_ref: u64 = if args[1] == "north" { 1 } else { 2 }
-        let actor_ref: u64 = 1
-        let event_outcome = if diagnostics_trusted() {
-            reply.outcome
-        } else {
-            kernel.public_outcome(reply.outcome)
-        }
-        let evt = kernel.event(trace, std.sys.Clock.wall(), timer.elapsed_ns(), tenant_ref, actor_ref, event_outcome)
+        let tenant_ref: u64 = if session.organization == "north" { 1 } else if session.organization == "south" { 2 } else { 0 }
+        let actor_ref: u64 = if session.actor == "demo" { 1 } else { 0 }
+        let evt = kernel.event(trace, std.sys.Clock.wall(), timer.elapsed_ns(), tenant_ref, actor_ref, reply.outcome)
         emit_event(std.json.encode(evt))
         let .Some(data) = reply.data else { return 1 }
         print_line(data)?

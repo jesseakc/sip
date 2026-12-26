@@ -56,9 +56,9 @@ priv fn stale(policy: Policy, session: Session) -> bool {
 priv fn descriptor_ok(host: Host, i: u64) -> bool {
     let item = host.installed[i]
     let .Some(d) = item.discovered else { return false }
-    !(!item.healthy || d != item.binding.expected || d.sip_version != "0.1.0" ||
-        d.plugin_type != "functional" || d.capabilities.len() != 1 ||
-        d.permissions.is_empty() || ambiguous(host, i))
+    !(!item.healthy || d != item.binding.expected ||
+        !sdk.plugin_descriptor_valid(d) || ambiguous(host, i) ||
+        !sdk.telemetry_usable(item.binding.telemetry.clone()))
 }
 
 // An ambiguous ID or capability quarantines both entries. Never use load order
@@ -123,9 +123,8 @@ priv fn refusal(host: Host, policy: Policy, session: Session, capability: str) -
     let expected = item.binding.expected
     if ambiguous(host, i) { return .Unavailable }
     let .Some(d) = item.discovered else { return .DependencyDisabled }
-    if !item.healthy || d != expected || d.sip_version != "0.1.0" ||
-        d.plugin_type != "functional" || d.capabilities.len() != 1 ||
-        d.permissions.is_empty() { return .DependencyDisabled }
+    if !item.healthy || d != expected || !sdk.plugin_descriptor_valid(d) ||
+        !sdk.telemetry_usable(item.binding.telemetry.clone()) { return .DependencyDisabled }
     if !host.enabled.contains(expected.id) { return .DependencyDisabled }
     if !policy.enabled.contains(expected.id) { return .Denied }
     if !includes(session.permissions, expected.permissions) { return .Denied }
@@ -133,7 +132,16 @@ priv fn refusal(host: Host, policy: Policy, session: Session, capability: str) -
     .DependencyDisabled
 }
 
+// Public dispatch deliberately returns only the coarse public outcome. Detailed
+// policy reasons require the explicit trusted-diagnostics entry point below.
 pub fn invoke(host: Host, policy: Policy, session: Session, capability: str, key: str) -> Reply {
+    let detailed = invoke_detailed(host, policy, session, capability, key)
+    Reply { outcome: public_outcome(detailed.outcome), data: detailed.data }
+}
+
+// Host-owned detailed dispatch for trusted diagnostics. Adapters must never
+// expose this detailed outcome directly to untrusted callers.
+pub fn invoke_detailed(host: Host, policy: Policy, session: Session, capability: str, key: str) -> Reply {
     let ids = ready(host, policy, session)
     for item in host.installed {
         let d = item.binding.expected

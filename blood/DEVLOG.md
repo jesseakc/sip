@@ -2,6 +2,59 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 26 December 2026 · Integrated OBS-001..003 review corrections
+
+A fresh independent review of the combined `2a265fc`, `7874c39` and `de58484`
+work found trust-boundary and enforcement gaps despite the passing suite. The
+settled corrections are:
+
+- **Diagnostics:** removed the caller-controlled `SIP_DIAGNOSTICS=trusted`
+  environment gate. `kernel.invoke` now returns only the public outcome;
+  detailed outcomes require the explicit host-owned `kernel.invoke_detailed`
+  API for a future authorized trusted sink. The CLI never emits detailed codes
+  and an environment variable cannot enable them.
+- **Mandatory telemetry:** kernel discovery/refusal now enforces descriptor
+  invariants plus `sdk.telemetry_usable`, requiring telemetry interface version
+  1, exact stable error mappings and valid non-unavailable health on every
+  call. Uninstrumented/nonconforming bindings are hidden and refused with zero
+  handler execution; conformance remains a stronger static/behavioral CI check.
+- **Trace compliance:** split canonical output validation from incoming W3C
+  parsing. Higher versions `01`..`fe` parse their fixed prefix and downgrade
+  to version `00`; trailing extension fields are tolerated; `ff` remains
+  forbidden; reserved flags are stripped to the sampled bit; root traces start
+  unsampled (`00`).
+- **Clock labeling:** the CLI report is explicitly a synthetic reference
+  comparison (`source`, `measured: false`, nullable offsets), uses
+  `SIP_SYNTHETIC_REFERENCE_TIME`, ignores the old variable, and documents a
+  separate trusted-adapter `measure_clock_offset` contract with monotonic
+  uncertainty. No measured synchronization is claimed.
+- **Zero-handler proof:** added a trap handler that aborts the test if invoked
+  even if its result were discarded, alongside the sentinel handler.
+- **Conformance depth:** sinks now validate signal kind, exact code, metric
+  value, traceparent and audit record; wrong-kind/constant-code/wrong-value
+  mutations are rejected. Descriptor invariants are shared with kernel
+  readiness and `enabled_by_default = false` is enforced. SDK package
+  dependency isolation is tested directly.
+- **Trusted refs:** emitted `tenant_ref`/`actor_ref` derive from the synthetic
+  session context rather than the caller's requested fixture argument.
+
+### What we tested
+
+Tested revision: working tree based on `de58484` on
+`blood/obs-001-event-contract`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| [Host tests](app/host_tests.blood) | 34 native tests passed, including trap non-execution, runtime telemetry gate, future-version/flags tracecases, conformance content mutations and clock sample uncertainty |
+| [Contract tests](tests/contracts.py) | 17 checks passed, including env diagnostic escalation attempts, public indistinguishability, synthetic clock labels/null fields and future trace versions |
+| `blood build app.main -o out/sip` | succeeded |
+
 ## 26 December 2026 · OBS-003 plugin telemetry SDK and conformance
 
 The native SDK now defines stable error codes, health, log/metric/trace signals

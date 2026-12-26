@@ -42,14 +42,13 @@ Each command prints one JSON result to standard output. The four expected lines 
 {"data":{"id":"W1","asset_id":"A1","status":"ON_HOLD"}}
 ```
 
-Each lookup also emits a [diagnostic event](kernel/telemetry.blood) on standard error. Trace IDs, timestamps and durations vary. By default a refusal emits the coarse public code `unavailable`; set `SIP_DIAGNOSTICS=trusted` in the local operator/test harness to emit the detailed policy reason. Asset details are flat. Work orders retain the `data` wrapper from the existing API. Both responses include only a subset of the web application's fields. The synthetic test-only `SIP_DEMO_SESSION` and `SIP_DEMO_TRACE` controls can only narrow access or simulate trace failure; see [the event contract](EVENTS.md).
+Each lookup also emits a [diagnostic event](kernel/telemetry.blood) on standard error. Trace IDs, timestamps and durations vary. The local CLI is an untrusted caller boundary and always emits only the coarse public code (`ok` or `unavailable`); detailed policy reasons require a host-owned trusted diagnostic sink and authorization, not an environment variable, header or request parameter. Asset details are flat. Work orders retain the `data` wrapper from the existing API. Both responses include only a subset of the web application's fields. The synthetic test-only `SIP_DEMO_SESSION` and `SIP_DEMO_TRACE` controls can only narrow access or suppress trace creation; see [the event contract](EVENTS.md).
 
 | Symptom | What to check |
 | --- | --- |
 | `list` returns `[]` | Check the working directory and asset manifest first. Both lookups depend on the asset binding. |
 | Only `sip_assets_get` appears | Check the work-order manifest against [its compiled descriptor](plugins/orders/lib.blood). |
-| `get` exits 1 with trusted `not_found` | The operation ran but the requested record was absent. Try `A1` for assets or `W1` for orders. |
-| `get` exits 1 with `unavailable` | The host withheld the operation or found no record; use `SIP_DIAGNOSTICS=trusted` locally to distinguish the policy reason. Check the capability name, policies, permissions, dependencies and manifest. |
+| `get` exits 1 with `unavailable` | The host withheld the operation or found no record. The public event deliberately does not distinguish denial, stale session, missing data or disabled dependency. Check the capability name, policies, permissions, dependencies and manifest; trusted host diagnostics require an authorized host-owned sink. |
 | Exit 2 | Check command arguments, the `north` or `south` fixture name, or the file passed to `inspect`. |
 
 Local tools and diagnostics help check compatibility and operations.
@@ -59,12 +58,12 @@ Local tools and diagnostics help check compatibility and operations.
 ./out/sip transitions
 ./out/sip clock
 ./out/sip conform
-SIP_REFERENCE_TIME=2026-12-26T18:00:00Z ./out/sip clock
+SIP_SYNTHETIC_REFERENCE_TIME=2026-12-26T18:00:00Z ./out/sip clock
 TRACEPARENT=00-0123456789abcdef0123456789abcdef-1111111111111111-01 \
-  SIP_DIAGNOSTICS=trusted ./out/sip get north sip_assets_get A1
+  ./out/sip get north sip_assets_get A1
 ```
 
-Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/plugins/manifest-reference.md#blood-manifest-subset) without activating the plugin or validating the entire web manifest. The transition command prints all 100 ordered pairs for the ten work-order states, 18 of which are allowed. The [tracing guide](TRACING.md) describes parent/child context propagation and the optional clock health report; the [SDK guide](SDK.md) describes plugin telemetry hooks and conformance checks.
+Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/plugins/manifest-reference.md#blood-manifest-subset) without activating the plugin or validating the entire web manifest. The transition command prints all 100 ordered pairs for the ten work-order states, 18 of which are allowed. The [tracing guide](TRACING.md) describes parent/child context propagation and the explicitly synthetic clock-offset report; the [SDK guide](SDK.md) describes plugin telemetry hooks, runtime readiness enforcement and conformance checks.
 
 ## How a plugin fits
 
@@ -85,7 +84,7 @@ Handlers are trusted code linked into one binary. Changing code requires a rebui
 
 1. Create `blood/plugins/<package>/package.blood` using [assets](plugins/assets/package.blood) as the example. Use a unique package name, `caps: []` and only `sdk` as a direct dependency. The workspace includes `plugins/*`.
 2. Add a [manifest](plugins/assets/plugin.toml) with a unique ID, one capability and at least one permission. Set `plugin_type = "functional"`, `sip_version = "0.1.0"` and `enabled_by_default = false`.
-3. Export a binding with the same descriptor and a lookup that receives the host-selected organization and record key. Encode typed results as JSON. Return `.None` when the record does not exist in that organization. Supply `telemetry: .Some(...)` with version 1 health, log, metric, trace and separate audit hooks as described in [SDK.md](SDK.md).
+3. Export a binding with the same descriptor and a lookup that receives the host-selected organization and record key. Encode typed results as JSON. Return `.None` when the record does not exist in that organization. Supply `telemetry: .Some(...)` with version 1 health, errors, log, metric, trace and separate audit hooks as described in [SDK.md](SDK.md); without it the kernel refuses dispatch.
 4. Add the package to [app/package.blood](app/package.blood). Register the binding and file path in `demo()`, update the installation and tenant selections, and grant the fixture actor the needed permission in [app/main.blood](app/main.blood). Keep domain rules out of the kernel.
 5. Extend the [host tests](app/host_tests.blood) and [CLI checks](tests/contracts.py). Run `sdk.check_conformance` on the binding, test both a permitted call and a denied direct call after discovery, update any affected expected catalogs and run `./verify.sh`.
 

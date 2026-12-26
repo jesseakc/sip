@@ -13,6 +13,49 @@ pub struct Descriptor {
     pub enabled_by_default: bool
 }
 
+priv fn valid_name(s: str) -> bool {
+    !s.trim().is_empty() && s == s.trim() && !s.contains(" ") &&
+        !s.contains("\t") && !s.contains("\n")
+}
+
+priv fn unique_list(items: Vec<str>, allow_empty: bool, coded: bool) -> bool {
+    if items.is_empty() { return allow_empty }
+    let seen: Vec<str> = []
+    for item in items {
+        if coded {
+            if !stable_code_valid(item) { return false }
+        } else if !valid_name(item) {
+            return false
+        }
+        if seen.contains(item) { return false }
+        seen.push(item.clone())
+    }
+    true
+}
+
+pub fn descriptor_valid(d: Descriptor) -> bool {
+    valid_name(d.id) && valid_name(d.version) &&
+        d.sip_version == "0.1.0" && d.plugin_type == "functional" &&
+        !d.enabled_by_default
+}
+
+pub fn capabilities_valid(d: Descriptor) -> bool {
+    d.capabilities.len() == 1 && unique_list(d.capabilities, false, true)
+}
+
+pub fn permissions_valid(d: Descriptor) -> bool {
+    unique_list(d.permissions, false, true)
+}
+
+pub fn dependencies_valid(d: Descriptor) -> bool {
+    unique_list(d.dependencies, true, false) && !d.dependencies.contains(d.id)
+}
+
+pub fn plugin_descriptor_valid(d: Descriptor) -> bool {
+    descriptor_valid(d) && capabilities_valid(d) &&
+        permissions_valid(d) && dependencies_valid(d)
+}
+
 // One read operation per trusted, statically linked plugin in this first slice.
 // The host supplies the organization. A lookup cannot choose its own principal.
 pub struct Binding {

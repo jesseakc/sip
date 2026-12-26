@@ -14,14 +14,23 @@ priv fn both() -> kernel.Host {
 }
 
 priv fn blocked(host: kernel.Host, p: kernel.Policy, s: kernel.Session, name: str, key: str, expected: kernel.Outcome) -> bool {
-    let result = kernel.invoke(host, p, s, name, key)
+    let result = kernel.invoke_detailed(host, p, s, name, key)
+    let public = kernel.invoke(host, p, s, name, key)
     !kernel.discover(host, p, s).contains(name) &&
-        result.outcome == expected && result.data.is_none()
+        result.outcome == expected && result.data.is_none() &&
+        public.outcome == kernel.public_outcome(expected) && public.data.is_none()
 }
 
 // Instrumented sentinel: every key returns a recognizable success. A blocked
 // call that reaches this handler cannot satisfy the exact outcome/data checks.
 priv fn sentinel_lookup(_organization: str, _key: str) -> Option<str> {
+    .Some("handler-executed-marker")
+}
+
+// Independently observable trap handler: any invocation aborts the test even
+// if the caller were to discard the return value.
+priv fn trap_lookup(_organization: str, _key: str) -> Option<str> {
+    assert false
     .Some("handler-executed-marker")
 }
 
@@ -33,11 +42,28 @@ priv fn sentinel(dependencies: Vec<str>) -> sdk.Binding {
             permissions: ["probe:read"], capabilities: ["probe_get"],
             dependencies: dependencies.clone()
         },
-        lookup: sentinel_lookup
+        lookup: sentinel_lookup,
+        telemetry: .Some(test_telemetry())
+    }
+}
+
+priv fn trapped(dependencies: Vec<str>) -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "trapped", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["probe:read"], capabilities: ["trap_get"],
+            dependencies: dependencies.clone()
+        },
+        lookup: trap_lookup,
+        telemetry: .Some(test_telemetry())
     }
 }
 
 priv fn test_health() -> sdk.Health { sdk.healthy() }
+priv fn unavailable_health() -> sdk.Health {
+    sdk.Health { status: .Unavailable, code: "unavailable" }
+}
 priv fn test_error_text(code: sdk.ErrorCode) -> str { sdk.error_text(code) }
 priv fn test_log(sink: sdk.Sink, code: str) -> bool { sdk.emit_log(sink, code) }
 priv fn test_metric(sink: sdk.Sink, code: str, value: u64) -> bool { sdk.emit_metric(sink, code, value) }
@@ -51,8 +77,59 @@ priv fn test_telemetry() -> sdk.Telemetry {
     }
 }
 
-priv fn conformance_lookup(_organization: str, _key: str) -> Option<str> {
-    .Some("{}")
+priv fn independent_lookup(organization: str, key: str) -> Option<str> {
+    if organization == "conformance-org" && key == "conformance-missing-key" {
+        .Some("{\"independent\":true}")
+    } else {
+        .None
+    }
+}
+
+priv fn independent_health() -> sdk.Health {
+    sdk.Health { status: .Healthy, code: "ok" }
+}
+
+priv fn independent_errors(code: sdk.ErrorCode) -> str {
+    match code {
+        .NotFound => "not_found",
+        .InvalidInput => "invalid_input",
+        .Unavailable => "unavailable",
+        .Internal => "internal"
+    }
+}
+
+priv fn independent_log(sink: sdk.Sink, code: str) -> bool {
+    if !sdk.stable_code_valid(code) { return false }
+    let send = sink.send
+    send(sdk.Signal { kind: .Log, code: code.clone(), value: 0, traceparent: .None })
+}
+
+priv fn independent_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    if !sdk.stable_code_valid(code) { return false }
+    let send = sink.send
+    send(sdk.Signal { kind: .Metric, code: code.clone(), value, traceparent: .None })
+}
+
+priv fn independent_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    if !sdk.stable_code_valid(code) { return false }
+    let .Some(value) = traceparent else { return false }
+    if !sdk.validate_traceparent(value) { return false }
+    let send = sink.send
+    send(sdk.Signal { kind: .Trace, code: code.clone(), value: 0, traceparent: .Some(value.clone()) })
+}
+
+priv fn independent_audit(sink: sdk.AuditSink, code: str) -> bool {
+    if !sdk.stable_code_valid(code) { return false }
+    let record = sink.record
+    record(sdk.AuditRecord { code: code.clone() })
+}
+
+priv fn independent_telemetry() -> sdk.Telemetry {
+    sdk.Telemetry {
+        interface_version: 1, health: independent_health, errors: independent_errors,
+        log: independent_log, metric: independent_metric, trace: independent_trace,
+        audit: independent_audit
+    }
 }
 
 priv fn independent_binding() -> sdk.Binding {
@@ -62,8 +139,8 @@ priv fn independent_binding() -> sdk.Binding {
             plugin_type: "functional", enabled_by_default: false,
             permissions: ["test:read"], capabilities: ["test_get"], dependencies: []
         },
-        lookup: conformance_lookup,
-        telemetry: .Some(test_telemetry())
+        lookup: independent_lookup,
+        telemetry: .Some(independent_telemetry())
     }
 }
 
@@ -74,6 +151,17 @@ priv fn bad_health() -> sdk.Health {
 priv fn bad_error_text(_code: sdk.ErrorCode) -> str { "Bad Marker" }
 
 priv fn ignore_sink_log(_sink: sdk.Sink, _code: str) -> bool { true }
+priv fn wrong_log_kind(sink: sdk.Sink, code: str) -> bool { sdk.emit_metric(sink, code, 0) }
+priv fn constant_log(sink: sdk.Sink, _code: str) -> bool { sdk.emit_log(sink, "constant_log") }
+priv fn wrong_metric_value(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value + 1)
+}
+priv fn wrong_trace_kind(sink: sdk.Sink, _traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+priv fn constant_audit(sink: sdk.AuditSink, _code: str) -> bool {
+    sdk.emit_audit(sink, "constant_audit")
+}
 
 priv fn bad_json_lookup(_organization: str, _key: str) -> Option<str> {
     .Some("not-json-marker")
@@ -150,8 +238,10 @@ test "revoked permission and denied dependency both fail closed" {
 
 test "unknown capability is hidden and missing key is not a successful read" {
     assert blocked(both(), policy("south"), fixture("south"), "unregistered", "A1", .Unavailable)
-    let r = kernel.invoke(both(), policy("south"), fixture("south"), "sip_assets_get", "W1")
+    let r = kernel.invoke_detailed(both(), policy("south"), fixture("south"), "sip_assets_get", "W1")
     assert r.outcome == .Missing && r.data.is_none()
+    let public = kernel.invoke(both(), policy("south"), fixture("south"), "sip_assets_get", "W1")
+    assert public.outcome == .Unavailable && public.data.is_none()
 }
 
 test "unhealthy optional plugin leaves other features up" {
@@ -268,27 +358,135 @@ test "instrumented handler proves blocked calls execute zero handler code" {
     assert blocked(hive, enabled_policy, after_discovery, "probe_get", "probe-key", .Denied)
 }
 
+test "trap handler independently proves blocked calls execute zero handler code" {
+    let h = kernel.Host { installed: [loaded(trapped([]))], enabled: ["trapped"] }
+    let p = kernel.Policy { organization: "north", enabled: ["trapped"] }
+    let allowed = fixture("north")
+    allowed.permissions = ["probe:read"]
+
+    let denied = fixture("north")
+    denied.permissions = []
+    assert blocked(h, p, denied, "trap_get", "any-key", .Denied)
+
+    let stale = fixture("north")
+    stale.permissions = ["probe:read"]
+    stale.current_epoch = 2
+    assert blocked(h, p, stale, "trap_get", "any-key", .StaleSession)
+
+    let inactive = fixture("north")
+    inactive.permissions = ["probe:read"]
+    inactive.active = false
+    assert blocked(h, p, inactive, "trap_get", "any-key", .StaleSession)
+
+    let foreign = fixture("north")
+    foreign.permissions = ["probe:read"]
+    foreign.organization = "south"
+    assert blocked(h, p, foreign, "trap_get", "any-key", .StaleSession)
+
+    let opt_out = kernel.Policy { organization: "north", enabled: [] }
+    assert blocked(h, opt_out, allowed, "trap_get", "any-key", .Denied)
+
+    let missing_dep = kernel.Host {
+        installed: [loaded(trapped(["missing-dependency"]))], enabled: ["trapped"]
+    }
+    assert blocked(missing_dep, p, allowed, "trap_get", "any-key", .DependencyDisabled)
+
+    let disabled_host = kernel.Host { installed: [loaded(trapped([]))], enabled: [] }
+    assert blocked(disabled_host, p, allowed, "trap_get", "any-key", .DependencyDisabled)
+
+    let unknown = kernel.Policy { organization: "north", enabled: ["trapped"] }
+    assert blocked(h, unknown, allowed, "not_a_capability", "any-key", .Unavailable)
+
+    let after_discovery = fixture("north")
+    after_discovery.permissions = ["probe:read"]
+    assert kernel.discover(h, p, after_discovery) == ["trap_get"]
+    after_discovery.permissions = []
+    assert blocked(h, p, after_discovery, "trap_get", "any-key", .Denied)
+}
+
+test "uninstrumented or nonconforming plugins cannot execute through dispatch" {
+    let unmigrated = sentinel([])
+    unmigrated.telemetry = .None
+    let h = kernel.Host { installed: [loaded(unmigrated)], enabled: ["instrumented"] }
+    let p = kernel.Policy { organization: "north", enabled: ["instrumented"] }
+    let s = fixture("north")
+    s.permissions = ["probe:read"]
+    assert blocked(h, p, s, "probe_get", "any-key", .DependencyDisabled)
+
+    let old_interface = sentinel([])
+    let t0 = test_telemetry()
+    t0.interface_version = 0
+    old_interface.telemetry = .Some(t0)
+    let h0 = kernel.Host { installed: [loaded(old_interface)], enabled: ["instrumented"] }
+    assert blocked(h0, p, s, "probe_get", "any-key", .DependencyDisabled)
+
+    let bad_errors = sentinel([])
+    bad_errors.telemetry = .Some(sdk.Telemetry {
+        interface_version: 1, health: test_health, errors: bad_error_text,
+        log: test_log, metric: test_metric, trace: test_trace, audit: test_audit
+    })
+    let he = kernel.Host { installed: [loaded(bad_errors)], enabled: ["instrumented"] }
+    assert blocked(he, p, s, "probe_get", "any-key", .DependencyDisabled)
+
+    let invalid_health = sentinel([])
+    invalid_health.telemetry = .Some(sdk.Telemetry {
+        interface_version: 1, health: bad_health, errors: test_error_text,
+        log: test_log, metric: test_metric, trace: test_trace, audit: test_audit
+    })
+    let hh = kernel.Host { installed: [loaded(invalid_health)], enabled: ["instrumented"] }
+    assert blocked(hh, p, s, "probe_get", "any-key", .DependencyDisabled)
+
+    // A structurally conforming plugin can report Unavailable health; the
+    // conformance harness accepts that contract, while runtime readiness blocks it.
+    let unavailable = independent_binding()
+    unavailable.telemetry = .Some(sdk.Telemetry {
+        interface_version: 1, health: unavailable_health, errors: test_error_text,
+        log: test_log, metric: test_metric, trace: test_trace, audit: test_audit
+    })
+    assert sdk.report_ok(sdk.check_conformance(unavailable.clone()))
+    let hu = kernel.Host { installed: [loaded(unavailable)], enabled: ["test-independent"] }
+    let pu = kernel.Policy { organization: "north", enabled: ["test-independent"] }
+    let su = fixture("north")
+    su.permissions = ["test:read"]
+    assert blocked(hu, pu, su, "test_get", "any-key", .DependencyDisabled)
+
+    // Plugin telemetry hooks that always fail do not suppress the host event.
+    let failing_hooks = sentinel([])
+    failing_hooks.telemetry = .Some(sdk.Telemetry {
+        interface_version: 1, health: test_health, errors: test_error_text,
+        log: ignore_sink_log, metric: test_metric, trace: test_trace, audit: test_audit
+    })
+    let hf = kernel.Host { installed: [loaded(failing_hooks)], enabled: ["instrumented"] }
+    let ok = kernel.invoke_detailed(hf, p, s, "probe_get", "any-key")
+    assert ok.outcome == .Found
+    let observed = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    let encoded = std.json.encode(kernel.event(.None, observed, 1, 1, 1, ok.outcome))
+    assert kernel.validate(encoded) && encoded.contains("\"code\":\"ok\"")
+}
+
 test "outcome codes distinguish denial, stale session and disabled dependency" {
     let h = both()
     let p = policy("north")
     let s = fixture("north")
     s.permissions = ["asset:read"]
-    let denied = kernel.invoke(h, p, s, "sip_work_orders_get", "W1")
+    let denied = kernel.invoke_detailed(h, p, s, "sip_work_orders_get", "W1")
     assert denied.outcome == .Denied && denied.data.is_none()
-    let direct = kernel.invoke(h, p, fixture("north"), "private-example", "A1")
+    let direct = kernel.invoke_detailed(h, p, fixture("north"), "private-example", "A1")
     assert direct.outcome == .Unavailable && direct.data.is_none()
     let stale = fixture("north")
     stale.current_epoch = 2
-    let expired = kernel.invoke(h, p, stale, "sip_assets_get", "A1")
+    let expired = kernel.invoke_detailed(h, p, stale, "sip_assets_get", "A1")
     assert expired.outcome == .StaleSession && expired.data.is_none()
     let disabled = both()
     disabled.enabled = ["sip-work-orders"]
-    let blocked_reply = kernel.invoke(disabled, p, fixture("north"), "sip_work_orders_get", "W1")
+    let blocked_reply = kernel.invoke_detailed(disabled, p, fixture("north"), "sip_work_orders_get", "W1")
     assert blocked_reply.outcome == .DependencyDisabled && blocked_reply.data.is_none()
     let no_permission = fixture("north")
     no_permission.permissions = []
-    let denied_direct = kernel.invoke(h, p, no_permission, "sip_assets_get", "A1")
+    let denied_direct = kernel.invoke_detailed(h, p, no_permission, "sip_assets_get", "A1")
     assert denied_direct.outcome == .Denied && denied_direct.data.is_none()
+    let public_denied = kernel.invoke(h, p, s, "sip_work_orders_get", "W1")
+    assert public_denied.outcome == .Unavailable && public_denied.data.is_none()
     assert kernel.outcome_code(.Found) == "ok"
     assert kernel.outcome_code(.Missing) == "not_found"
     assert kernel.outcome_code(.Denied) == "denied"
@@ -328,7 +526,19 @@ test "trace flags normalize and invalid trace context becomes null" {
     assert sdk.parse_traceparent(parent).is_some()
     assert sdk.parse_traceparent("00-00000000000000000000000000000000-0000000000000001-01").is_none()
     assert sdk.parse_traceparent("ff-00000000000000010000000000000002-0000000000000003-01").is_none()
-    assert sdk.parse_traceparent("00-00000000000000010000000000000002-0000000000000003-ff").is_none()
+    let flags_ff = sdk.parse_traceparent("00-00000000000000010000000000000002-0000000000000003-ff")
+    assert flags_ff.is_some()
+    assert (flags_ff ?? ctx).to_traceparent() == "00-00000000000000010000000000000002-0000000000000003-01"
+    let flags_02 = sdk.parse_traceparent("00-00000000000000010000000000000002-0000000000000003-02")
+    assert flags_02.is_some()
+    assert (flags_02 ?? ctx).to_traceparent() == "00-00000000000000010000000000000002-0000000000000003-00"
+    let future = sdk.parse_traceparent("01-00000000000000010000000000000002-0000000000000003-09-extra")
+    assert future.is_some()
+    assert (future ?? ctx).to_traceparent() == "00-00000000000000010000000000000002-0000000000000003-01"
+    assert sdk.parse_traceparent("00-00000000000000010000000000000002-0000000000000003-01-extra").is_none()
+    assert sdk.parse_traceparent("01-00000000000000010000000000000002-0000000000000003-01x").is_none()
+    assert !sdk.validate_traceparent("01-00000000000000010000000000000002-0000000000000003-01")
+    assert !sdk.validate_traceparent("00-00000000000000010000000000000002-0000000000000003-09")
 }
 
 test "event validation rejects unknown, duplicate, missing and malformed fields" {
@@ -396,6 +606,14 @@ test "clock offset handles sign and extremes without overflow" {
     assert kernel.offset_ns(std.i64.MIN, std.i64.MAX) == std.i64.MIN
 }
 
+test "trusted clock adapter measurements include monotonic uncertainty" {
+    let .Some(sample) = kernel.measure_clock_offset(1000, 900, 100, 300) else { assert false; return }
+    assert sample.offset_ns == 100 && sample.offset_abs_ns == 100
+    assert sample.uncertainty_ns == 100
+    assert kernel.classify_clock_sample(sample, kernel.default_clock_thresholds()) == .Healthy
+    assert kernel.measure_clock_offset(1000, 900, 300, 100).is_none()
+}
+
 test "trace propagation preserves trace id and creates a child span" {
     let parent_text = "00-00000000000000010000000000000002-0000000000000003-00"
     let .Some(parent) = sdk.parse_traceparent(parent_text) else { assert false; return }
@@ -403,7 +621,7 @@ test "trace propagation preserves trace id and creates a child span" {
     let .Some(child) = sdk.child_context(.Some(parent), bytes) else { assert false; return }
     assert child.to_traceparent() == "00-00000000000000010000000000000002-0000000000000009-00"
     let .Some(root) = sdk.child_context(.None, bytes) else { assert false; return }
-    assert root.to_traceparent() == "00-00000000000000000000000000000009-0000000000000009-01"
+    assert root.to_traceparent() == "00-00000000000000000000000000000009-0000000000000009-00"
     assert sdk.child_context(.None, [0, 1, 2]).is_none()
     let zero_span: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0]
     assert sdk.child_context(.None, zero_span).is_none()
@@ -456,8 +674,44 @@ test "SDK conformance rejects incompatible bindings and invalid telemetry" {
     let logs_report = sdk.check_conformance(ignores)
     assert logs_report.failed.contains("logs")
 
+    let wrong_log = independent_binding()
+    wrong_log.telemetry = .Some(sdk.Telemetry {
+        interface_version: 1, health: test_health, errors: test_error_text,
+        log: wrong_log_kind, metric: test_metric, trace: test_trace, audit: test_audit
+    })
+    assert sdk.check_conformance(wrong_log).failed.contains("logs")
+
+    let constant = independent_binding()
+    constant.telemetry = .Some(sdk.Telemetry {
+        interface_version: 1, health: test_health, errors: test_error_text,
+        log: constant_log, metric: test_metric, trace: test_trace, audit: test_audit
+    })
+    assert sdk.check_conformance(constant).failed.contains("logs")
+
+    let wrong_metric = independent_binding()
+    wrong_metric.telemetry = .Some(sdk.Telemetry {
+        interface_version: 1, health: test_health, errors: test_error_text,
+        log: test_log, metric: wrong_metric_value, trace: test_trace, audit: test_audit
+    })
+    assert sdk.check_conformance(wrong_metric).failed.contains("metrics")
+
+    let wrong_trace = independent_binding()
+    wrong_trace.telemetry = .Some(sdk.Telemetry {
+        interface_version: 1, health: test_health, errors: test_error_text,
+        log: test_log, metric: test_metric, trace: wrong_trace_kind, audit: test_audit
+    })
+    assert sdk.check_conformance(wrong_trace).failed.contains("traces")
+
+    let wrong_audit = independent_binding()
+    wrong_audit.telemetry = .Some(sdk.Telemetry {
+        interface_version: 1, health: test_health, errors: test_error_text,
+        log: test_log, metric: test_metric, trace: test_trace, audit: constant_audit
+    })
+    assert sdk.check_conformance(wrong_audit).failed.contains("audit")
+
     let incompatible = independent_binding()
     incompatible.expected.sip_version = "9.0.0"
+    incompatible.expected.enabled_by_default = true
     incompatible.expected.capabilities = ["dup", "dup"]
     incompatible.expected.permissions = []
     incompatible.expected.dependencies = ["test-independent"]
@@ -506,20 +760,20 @@ test "handler output and request markers stay out of encoded events" {
     let b = assets.binding()
     b.expected.id = "marker-module"
     b.expected.capabilities = ["marker_read"]
-    b.expected.permissions = ["credential-marker:read"]
+    b.expected.permissions = ["credential_marker:read"]
     b.lookup = { (org: str, key: str) -> Option<str> => .Some("response-marker-$org-$key") }
     let h = kernel.Host { installed: [loaded(b)], enabled: ["marker-module"] }
     let p = policy("north")
     p.enabled = ["marker-module"]
     let s = fixture("north")
-    s.permissions = ["credential-marker:read"]
+    s.permissions = ["credential_marker:read"]
     let r = kernel.invoke(h, p, s, "marker_read", "key-marker")
     assert r.outcome == .Found
     assert (r.data ?? "").contains("response-marker-north-key-marker")
     let observed = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
-    let encoded = std.json.encode(kernel.event(.None, observed, 1, 99, 5, r.outcome))
+    let encoded = std.json.encode(kernel.event(.None, observed, 1, 99, 5, .Found))
     assert kernel.validate(encoded)
-    for marker in ["key-marker", "credential-marker", "response-marker", "marker_read"] {
+    for marker in ["key-marker", "credential_marker", "response-marker", "marker_read"] {
         assert !encoded.contains(marker)
     }
 }
