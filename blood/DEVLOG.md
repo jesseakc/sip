@@ -55,6 +55,19 @@ Tested revision: working tree based on `de58484` on
 | [Contract tests](tests/contracts.py) | 17 checks passed, including env diagnostic escalation attempts, public indistinguishability, synthetic clock labels/null fields and future trace versions |
 | `blood build app.main -o out/sip` | succeeded |
 
+### Targeted mutation evidence
+
+In an isolated detached worktree at `4783eb6`, each mutation was applied alone,
+tested, and reverted:
+
+| Mutation | Result |
+| --- | --- |
+| Remove the permission-grant check in `kernel.ready` | 5 native tests failed, including revocation and the trap-handler zero-execution test |
+| Skip `sdk.telemetry_usable` in kernel readiness/refusal | 1 native test failed (uninstrumented/nonconforming dispatch blocked) |
+| Reject W3C future versions in `sdk.parse_traceparent` | 1 native test failed (future-version/flags normalization) |
+| Make the conformance log sink accept any signal | 1 native test failed (wrong signal kind/content rejected) |
+| Call `kernel.invoke_detailed` from the public CLI | 6+ contract checks failed (detailed outcome codes exposed instead of `unavailable`) |
+
 ## 26 December 2026 · OBS-003 plugin telemetry SDK and conformance
 
 The native SDK now defines stable error codes, health, log/metric/trace signals
