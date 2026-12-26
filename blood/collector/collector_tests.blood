@@ -1,0 +1,505 @@
+namespace collector
+
+priv fn event_text(tenant: u64) -> str fails { std.Malformed } {
+    event_with_duration(tenant, 1)?
+}
+
+priv fn event_with_duration(tenant: u64, elapsed: u64) -> str fails { std.Malformed } {
+    let observed = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    std.json.encode(kernel.event(.None, observed, elapsed, tenant, 1, .Found))
+}
+
+priv fn base_config() -> Config {
+    Config {
+        enabled: true,
+        max_events: 8,
+        max_bytes: 8192,
+        max_event_bytes: 1024,
+        max_events_per_tenant: 4,
+        max_bytes_per_tenant: 4096,
+        max_tenants: 8,
+        retention: .DropNewest,
+        max_batch: 4,
+        max_attempts: 3,
+        backoff_ns: 100,
+        max_backoff_ns: 400,
+        flush_deadline_ns: 1000
+    }
+}
+
+priv fn auth_for(tenant_ref: u64, destination: str) -> ExportAuthorization {
+    ExportAuthorization {
+        destination: destination.clone(), tenant_ref,
+        category: .Operational, granted: true
+    }
+}
+
+priv fn expect_tenant_one(events: Vec<str>, _attempt: u64) -> ExportOutcome {
+    for event in events {
+        assert kernel.validate(event)
+        assert event.contains("\"tenant_ref\":1,")
+        assert !event.contains("secret-marker")
+    }
+    .Delivered
+}
+
+priv fn expect_tenant_two(events: Vec<str>, _attempt: u64) -> ExportOutcome {
+    for event in events {
+        assert kernel.validate(event)
+        assert event.contains("\"tenant_ref\":2,")
+        assert !event.contains("secret-marker")
+    }
+    .Delivered
+}
+
+priv fn expect_only_newest(events: Vec<str>, _attempt: u64) -> ExportOutcome {
+    for event in events {
+        assert !event.contains("\"duration_ns\":1,")
+        assert event.contains("\"duration_ns\":2,") ||
+            event.contains("\"duration_ns\":3,")
+    }
+    .Delivered
+}
+
+priv fn expect_only_oldest(events: Vec<str>, _attempt: u64) -> ExportOutcome {
+    for event in events {
+        assert !event.contains("\"duration_ns\":3,")
+        assert event.contains("\"duration_ns\":1,") ||
+            event.contains("\"duration_ns\":2,")
+    }
+    .Delivered
+}
+
+priv fn expect_valid_events(events: Vec<str>, _attempt: u64) -> ExportOutcome {
+    for event in events {
+        assert kernel.validate(event)
+        assert !event.contains("secret-marker")
+    }
+    .Delivered
+}
+
+test "collector configuration validation and disabled collection" {
+    assert config_valid(default_config())
+    assert !config_valid(Config {
+        enabled: true, max_events: 0, max_bytes: 4096, max_event_bytes: 512,
+        max_events_per_tenant: 4, max_bytes_per_tenant: 1024, max_tenants: 4,
+        retention: .DropNewest, max_batch: 2, max_attempts: 2,
+        backoff_ns: 10, max_backoff_ns: 20, flush_deadline_ns: 100
+    })
+    assert !config_valid(Config {
+        enabled: true, max_events: 4, max_bytes: 4096, max_event_bytes: 512,
+        max_events_per_tenant: 8, max_bytes_per_tenant: 1024, max_tenants: 4,
+        retention: .DropNewest, max_batch: 2, max_attempts: 2,
+        backoff_ns: 10, max_backoff_ns: 20, flush_deadline_ns: 100
+    })
+    assert Collector.new(default_config()).is_some()
+
+    let disabled = Collector.new(default_config())
+    assert disabled.is_some()
+    let c = disabled ?? return
+    let ev = event_text(1)?
+    for i in 0..100 {
+        assert c.submit(ev) == .Disabled
+    }
+    let stats = c.stats()
+    assert stats.buffered_events == 0 && stats.buffered_bytes == 0
+    assert stats.dropped_disabled == 100 && stats.tenants == 0
+    assert stats.submitted == 0
+    let exporter = synthetic_exporter(.Connected, "dest")
+    let auth = auth_for(1, "dest")
+    assert c.flush(exporter, auth, 0).status == .Disabled
+    let shutdown = c.shutdown(exporter, auth, 0, 10)
+    assert shutdown.status == "disabled"
+    assert shutdown.remaining_events == 0
+}
+
+test "event count and byte limits are enforced independently" {
+    let ev = event_text(1)?
+    let n = ev.len()
+
+    let count_cfg = base_config()
+    count_cfg.max_events = 3
+    count_cfg.max_events_per_tenant = 2
+    count_cfg.max_bytes = n * 20
+    count_cfg.max_event_bytes = n + 10
+    count_cfg.max_bytes_per_tenant = n * 20
+    count_cfg.max_tenants = 4
+    let count_collector = Collector.new(count_cfg)
+    let cc = count_collector ?? return
+    assert cc.submit(ev) == .Accepted
+    assert cc.submit(ev) == .Accepted
+    assert cc.submit(ev) == .DroppedQuota
+    assert cc.submit(ev) == .Accepted
+    let fourth = cc.submit(ev)
+    assert fourth == .DroppedOverflow
+    let stats = cc.stats()
+    assert stats.buffered_events == 3
+    assert stats.buffered_bytes <= count_cfg.max_bytes
+    assert stats.dropped_quota == 1 && stats.dropped_overflow == 1
+    assert dropped_total(stats) == 2 && stats.exported == 0
+    assert stats.submitted == stats.accepted +
+        stats.dropped_invalid + stats.dropped_oversized +
+        stats.dropped_quota + stats.dropped_overflow
+    assert stats.accepted == stats.exported + stats.evicted +
+        stats.dropped_delivery + stats.buffered_events
+
+    let byte_cfg = base_config()
+    byte_cfg.max_events = 20
+    byte_cfg.max_events_per_tenant = 20
+    byte_cfg.max_bytes = n + n / 2
+    byte_cfg.max_bytes_per_tenant = n + n / 2
+    byte_cfg.max_event_bytes = n + 10
+    let byte_collector = Collector.new(byte_cfg)
+    let bc = byte_collector ?? return
+    assert bc.submit(ev) == .Accepted
+    assert bc.submit(ev) == .DroppedQuota
+    let bstats = bc.stats()
+    assert bstats.buffered_events == 1
+    assert bstats.buffered_bytes == n
+    assert bstats.buffered_bytes <= byte_cfg.max_bytes
+    assert bstats.dropped_quota == 1
+}
+
+test "oversized malformed and marker events never enter the buffer" {
+    let cfg = base_config()
+    cfg.max_event_bytes = 300
+    cfg.max_bytes_per_tenant = 1024
+    cfg.max_bytes = 2048
+    let c = Collector.new(cfg) ?? return
+    let oversized = "x".repeat(301)
+    assert c.submit(oversized) == .Oversized
+    let marker = "{\"secret-marker\":\"do-not-retain\",\"tenant_ref\":1}"
+    assert c.submit(marker) == .Invalid
+    assert c.submit("not json secret-marker") == .Invalid
+    let stats = c.stats()
+    assert stats.buffered_events == 0 && stats.buffered_bytes == 0
+    assert stats.dropped_oversized == 1 && stats.dropped_invalid == 2
+    let exporter = Exporter {
+        name: "inspect", destination: "dest", deliver: expect_tenant_one
+    }
+    let auth = auth_for(1, "dest")
+    let result = c.flush(exporter, auth, 0)
+    assert result.status == .Idle && result.delivered == 0
+    assert c.exporter_health(0).attempts == 0
+}
+
+test "deterministic retention policies choose exact survivors" {
+    let newest_cfg = base_config()
+    newest_cfg.max_events = 2
+    newest_cfg.max_events_per_tenant = 2
+    newest_cfg.max_batch = 4
+    let nc = Collector.new(newest_cfg) ?? return
+    assert nc.submit(event_with_duration(1, 1)?) == .Accepted
+    assert nc.submit(event_with_duration(1, 2)?) == .Accepted
+    assert nc.submit(event_with_duration(1, 3)?) == .DroppedQuota
+    assert nc.stats().dropped_quota == 1
+    let newest_exporter = Exporter {
+        name: "inspect", destination: "dest", deliver: expect_only_oldest
+    }
+    let result = nc.flush(newest_exporter, auth_for(1, "dest"), 0)
+    assert result.status == .Delivered && result.delivered == 2
+
+    let oldest_cfg = base_config()
+    oldest_cfg.max_events = 2
+    oldest_cfg.max_events_per_tenant = 2
+    oldest_cfg.max_batch = 4
+    oldest_cfg.retention = .DropOldest
+    let oc = Collector.new(oldest_cfg) ?? return
+    assert oc.submit(event_with_duration(1, 1)?) == .Accepted
+    assert oc.submit(event_with_duration(1, 2)?) == .Accepted
+    assert oc.submit(event_with_duration(1, 3)?) == .Accepted
+    let ostats = oc.stats()
+    assert ostats.buffered_events == 2 && ostats.evicted == 1
+    assert ostats.accepted == 3
+    assert ostats.accepted == ostats.exported + ostats.evicted +
+        ostats.dropped_delivery + ostats.buffered_events
+    let oldest_exporter = Exporter {
+        name: "inspect", destination: "dest", deliver: expect_only_newest
+    }
+    let oresult = oc.flush(oldest_exporter, auth_for(1, "dest"), 0)
+    assert oresult.status == .Delivered && oresult.delivered == 2
+}
+
+test "tenant quotas isolate exhaustion and metadata" {
+    let cfg = base_config()
+    cfg.max_events = 5
+    cfg.max_events_per_tenant = 2
+    cfg.max_tenants = 3
+    let ev1 = event_text(1)?
+    let ev2 = event_text(2)?
+    let ev3 = event_text(3)?
+    let ev4 = event_text(4)?
+    let fresh = Collector.new(cfg) ?? return
+    assert fresh.submit(ev1) == .Accepted
+    assert fresh.submit(ev1) == .Accepted
+    assert fresh.submit(ev1) == .DroppedQuota
+    assert fresh.submit(ev2) == .Accepted
+    assert fresh.submit(ev2) == .Accepted
+    assert fresh.submit(ev3) == .Accepted
+    assert fresh.submit(ev3) == .DroppedOverflow
+    assert fresh.submit(ev4) == .DroppedOverflow
+    let stats = fresh.stats()
+    assert stats.tenants == 3
+    assert stats.buffered_events == 5
+    assert dropped_total(stats) == stats.submitted - stats.buffered_events - stats.exported
+    assert fresh.tenant_stats(1).is_some()
+    assert fresh.tenant_stats(99).is_none()
+    let t1 = fresh.tenant_stats(1) ?? return
+    assert t1.tenant_ref == 1 && t1.buffered_events == 2 && t1.dropped_quota == 1
+
+    let exporter2 = Exporter {
+        name: "tenant-two", destination: "dest", deliver: expect_tenant_two
+    }
+    let result = fresh.flush(exporter2, auth_for(2, "dest"), 0)
+    assert result.status == .Delivered && result.delivered == 2
+    let t1_after = fresh.tenant_stats(1) ?? return
+    assert t1_after.buffered_events == 2 && t1_after.exported == 0
+    let t2_after = fresh.tenant_stats(2) ?? return
+    assert t2_after.buffered_events == 0 && t2_after.exported == 2
+    let stats_after = fresh.stats()
+    assert stats_after.buffered_events == 3 && stats_after.exported == 2
+}
+
+test "consent destination category scope and revocation are enforced" {
+    let c = Collector.new(base_config()) ?? return
+    assert c.submit(event_text(1)?) == .Accepted
+    assert c.submit(event_text(2)?) == .Accepted
+    let exporter = Exporter {
+        name: "tenant-one", destination: "dest", deliver: expect_tenant_one
+    }
+
+    let ungranted = ExportAuthorization {
+        destination: "dest", tenant_ref: 1,
+        category: .Operational, granted: false
+    }
+    let denied = c.flush(exporter, ungranted, 0)
+    assert denied.status == .Unauthorized
+    assert c.exporter_health(0).attempts == 0
+
+    let wrong_dest = auth_for(1, "other-dest")
+    assert c.flush(exporter, wrong_dest, 0).status == .Unauthorized
+    let audit_scope = ExportAuthorization {
+        destination: "dest", tenant_ref: 1,
+        category: .SecurityAudit, granted: true
+    }
+    assert c.flush(exporter, audit_scope, 0).status == .Unauthorized
+    assert c.exporter_health(0).attempts == 0
+
+    let allowed = c.flush(exporter, auth_for(1, "dest"), 0)
+    assert allowed.status == .Delivered && allowed.delivered == 1
+    // Tenant 2 remains buffered and was not visible to tenant 1's exporter.
+    let t2 = c.tenant_stats(2) ?? return
+    assert t2.buffered_events == 1 && t2.exported == 0
+
+    assert c.submit(event_text(1)?) == .Accepted
+    let revoked = ExportAuthorization {
+        destination: "dest", tenant_ref: 1,
+        category: .Operational, granted: false
+    }
+    let blocked = c.flush(exporter, revoked, 0)
+    assert blocked.status == .Unauthorized
+    assert c.stats().exported == 1
+    assert c.exporter_health(0).attempts == 1
+
+    let exporter2 = Exporter {
+        name: "tenant-two", destination: "dest", deliver: expect_tenant_two
+    }
+    let tenant2 = c.flush(exporter2, auth_for(2, "dest"), 0)
+    assert tenant2.status == .Delivered && tenant2.delivered == 1
+}
+
+test "exporter disconnect retries are bounded with deterministic backoff" {
+    let cfg = base_config()
+    cfg.max_batch = 2
+    cfg.max_attempts = 3
+    cfg.backoff_ns = 100
+    cfg.max_backoff_ns = 400
+    let c = Collector.new(cfg) ?? return
+    for _ in 0..4 {
+        assert c.submit(event_text(1)?) == .Accepted
+    }
+    let exporter = synthetic_exporter(.Disconnected, "dest")
+    let auth = auth_for(1, "dest")
+    assert c.exporter_health(0).status == "unknown"
+    let first = c.flush(exporter, auth, 0)
+    assert first.status == .Disconnected && first.delivered == 0
+    let h1 = c.exporter_health(1)
+    assert h1.status == "disconnected" && h1.retry_pending && h1.attempts == 1
+    let early = c.flush(exporter, auth, 50)
+    assert early.status == .Backoff
+    assert c.exporter_health(50).attempts == 1
+    let second = c.flush(exporter, auth, 100)
+    assert second.status == .Disconnected
+    let h2 = c.exporter_health(150)
+    assert h2.attempts == 2 && h2.status == "disconnected"
+    let early2 = c.flush(exporter, auth, 150)
+    assert early2.status == .Backoff
+    let third = c.flush(exporter, auth, 300)
+    assert third.status == .DroppedDelivery && third.dropped == 2
+    let h3 = c.exporter_health(400)
+    assert h3.attempts == 3 && h3.status == "degraded" && !h3.retry_pending
+    let stats = c.stats()
+    assert stats.buffered_events == 2
+    assert stats.dropped_delivery == 2
+    assert stats.delivery_failures == 3
+    // Exhausted retries drop only the failed batch; submitting more cannot
+    // recursively generate events or retry forever.
+    let submitted_before = stats.submitted
+    let idle_more = c.flush(exporter, auth, 1000)
+    assert idle_more.status == .DroppedDelivery || idle_more.status == .Disconnected
+    assert c.stats().submitted == submitted_before
+}
+
+test "exporter partial failure recovers without duplicate accepted delivery" {
+    let cfg = base_config()
+    cfg.max_batch = 4
+    cfg.max_attempts = 3
+    cfg.backoff_ns = 100
+    cfg.max_backoff_ns = 400
+    let c = Collector.new(cfg) ?? return
+    for _ in 0..4 {
+        assert c.submit(event_text(1)?) == .Accepted
+    }
+    let exporter = synthetic_exporter(.PartialOnce, "dest")
+    let auth = auth_for(1, "dest")
+    let first = c.flush(exporter, auth, 0)
+    assert first.status == .Partial && first.delivered == 2
+    let after_first = c.stats()
+    assert after_first.exported == 2 && after_first.buffered_events == 2
+    assert after_first.delivery_failures == 1
+    let backoff = c.flush(exporter, auth, 50)
+    assert backoff.status == .Backoff
+    let second = c.flush(exporter, auth, 100)
+    assert second.status == .Delivered && second.delivered == 2
+    let final = c.stats()
+    assert final.exported == 4 && final.buffered_events == 0
+    assert final.accepted == final.exported + final.evicted +
+        final.dropped_delivery + final.buffered_events
+    let health = c.exporter_health(100)
+    assert health.status == "healthy" && health.consecutive_failures == 0
+    assert health.successes == 1
+
+    let recover_cfg = base_config()
+    recover_cfg.max_batch = 2
+    recover_cfg.max_attempts = 4
+    recover_cfg.backoff_ns = 10
+    recover_cfg.max_backoff_ns = 100
+    let rc = Collector.new(recover_cfg) ?? return
+    assert rc.submit(event_text(1)?) == .Accepted
+    assert rc.submit(event_text(1)?) == .Accepted
+    let recovering = synthetic_exporter(.RecoverOnThird, "dest")
+    let a1 = rc.flush(recovering, auth, 0)
+    assert a1.status == .Disconnected
+    let a2 = rc.flush(recovering, auth, 10)
+    assert a2.status == .Disconnected
+    let a3 = rc.flush(recovering, auth, 30)
+    assert a3.status == .Delivered && a3.delivered == 2
+    assert rc.stats().exported == 2 && rc.stats().buffered_events == 0
+    assert rc.exporter_health(30).status == "healthy"
+    assert rc.exporter_health(30).attempts == 3
+    assert rc.exporter_health(30).successes == 1
+}
+
+test "disconnected exporter does not block submissions and collector does not recurse" {
+    let cfg = base_config()
+    cfg.max_events = 6
+    cfg.max_events_per_tenant = 6
+    let c = Collector.new(cfg) ?? return
+    let exporter = synthetic_exporter(.Disconnected, "dest")
+    let auth = auth_for(1, "dest")
+    let ev = event_text(1)?
+    for i in 0..20 {
+        let outcome = c.submit(ev)
+        if i < 6 { assert outcome == .Accepted } else {
+            assert outcome == .DroppedQuota || outcome == .DroppedOverflow
+        }
+        let stats = c.stats()
+        assert stats.buffered_events <= cfg.max_events
+        assert stats.buffered_bytes <= cfg.max_bytes
+    }
+    let failures = c.flush(exporter, auth, 0)
+    assert failures.status == .Disconnected
+    let stats_before = c.stats()
+    // Failure processing never calls submit or grows the buffer.
+    for _ in 0..50 {
+        let _ = c.flush(exporter, auth, 10000)
+    }
+    let stats_after = c.stats()
+    assert stats_after.submitted == stats_before.submitted
+    assert stats_after.buffered_events <= cfg.max_events
+    assert stats_after.buffered_bytes <= cfg.max_bytes
+    assert stats_after.dropped_delivery == stats_before.dropped_delivery +
+        (stats_before.buffered_events - stats_after.buffered_events)
+}
+
+test "graceful shutdown is bounded by deadline and exporter failure" {
+    let cfg = base_config()
+    cfg.max_events_per_tenant = 5
+    cfg.max_batch = 2
+    cfg.max_attempts = 3
+    cfg.backoff_ns = 100
+    cfg.flush_deadline_ns = 500
+    let c = Collector.new(cfg) ?? return
+    for _ in 0..5 {
+        assert c.submit(event_text(1)?) == .Accepted
+    }
+    let connected = synthetic_exporter(.Connected, "dest")
+    let result = c.shutdown(connected, auth_for(1, "dest"), 0, 1000)
+    assert result.status == "flushed"
+    assert result.delivered == 5 && result.dropped == 0
+    assert result.remaining_events == 0 && result.remaining_bytes == 0
+    assert !result.deadline_exceeded
+
+    let c2 = Collector.new(cfg) ?? return
+    for _ in 0..5 {
+        assert c2.submit(event_text(1)?) == .Accepted
+    }
+    let disconnected = synthetic_exporter(.Disconnected, "dest")
+    let failed = c2.shutdown(disconnected, auth_for(1, "dest"), 0, 1000)
+    assert failed.status == "incomplete"
+    assert failed.delivered == 0 && failed.remaining_events == 5
+    assert !failed.deadline_exceeded
+    assert c2.exporter_health(1).attempts == 1
+
+    let immediate = c2.shutdown(connected, auth_for(1, "dest"), 0, 0)
+    assert immediate.deadline_exceeded && immediate.remaining_events == 5
+    assert immediate.status == "deadline_exceeded"
+}
+
+test "sustained generation stays bounded across multiple volumes" {
+    let volumes = [50u64, 200, 500, 1000]
+    for volume in volumes {
+        let cfg = base_config()
+        cfg.max_events = 16
+        cfg.max_bytes = 4096
+        cfg.max_events_per_tenant = 8
+        cfg.max_bytes_per_tenant = 2048
+        cfg.max_tenants = 4
+        cfg.retention = .DropOldest
+        let c = Collector.new(cfg) ?? return
+        let ev1 = event_text(1)?
+        let ev2 = event_text(2)?
+        for i in 0..volume {
+            let ev = if i % 2 == 0 { ev1 } else { ev2 }
+            let _ = c.submit(ev)
+            let stats = c.stats()
+            assert stats.buffered_events <= cfg.max_events
+            assert stats.buffered_bytes <= cfg.max_bytes
+            assert stats.tenants <= cfg.max_tenants
+        }
+        let stats = c.stats()
+        assert stats.submitted == volume
+        assert stats.submitted == stats.accepted + stats.dropped_invalid +
+            stats.dropped_oversized + stats.dropped_quota + stats.dropped_overflow
+        assert stats.accepted == stats.exported + stats.evicted +
+            stats.dropped_delivery + stats.buffered_events
+        let exporter = Exporter {
+            name: "all", destination: "dest", deliver: expect_valid_events
+        }
+        let summary = c.shutdown(exporter, auth_for(1, "dest"), 0, 1000)
+        assert summary.remaining_events <= cfg.max_events
+        let final = c.stats()
+        assert final.accepted == final.exported + final.evicted +
+            final.dropped_delivery + final.buffered_events
+    }
+}

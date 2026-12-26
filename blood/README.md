@@ -58,19 +58,21 @@ Local tools and diagnostics help check compatibility and operations.
 ./out/sip transitions
 ./out/sip clock
 ./out/sip conform
+./out/sip collector-stress
 SIP_SYNTHETIC_REFERENCE_TIME=2026-12-26T18:00:00Z ./out/sip clock
 TRACEPARENT=00-0123456789abcdef0123456789abcdef-1111111111111111-01 \
   ./out/sip get north sip_assets_get A1
 ```
 
-Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/plugins/manifest-reference.md#blood-manifest-subset) without activating the plugin or validating the entire web manifest. The transition command prints all 100 ordered pairs for the ten work-order states, 18 of which are allowed. The [tracing guide](TRACING.md) describes parent/child context propagation and the explicitly synthetic clock-offset report; the [SDK guide](SDK.md) describes plugin telemetry hooks, runtime readiness enforcement and conformance checks.
+Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/plugins/manifest-reference.md#blood-manifest-subset) without activating the plugin or validating the entire web manifest. The transition command prints all 100 ordered pairs for the ten work-order states, 18 of which are allowed. The [tracing guide](TRACING.md) describes parent/child context propagation and the explicitly synthetic clock-offset report; the [SDK guide](SDK.md) describes plugin telemetry hooks, runtime readiness enforcement and conformance checks; the [collector guide](COLLECTOR.md) describes bounded in-memory collection, consent, retention and the synthetic stress command.
 
 ## How a plugin fits
 
 | Package | Owns | Direct dependencies |
 | --- | --- | --- |
 | [sdk](sdk/contract.blood) | Descriptor, lookup signature, plugin telemetry/health/error contracts, trace parser and conformance harness | Standard library only |
-| [kernel](kernel/lib.blood) | Session and policy checks, dependency resolution, discovery, dispatch, event format and clock health classification | sdk |
+| [kernel](kernel/lib.blood) | Session and policy checks, dependency resolution, discovery, dispatch, event format, audit obligations and clock classification | sdk |
+| [collector](collector/lib.blood) | Replaceable bounded operational telemetry buffer, retention, consent and exporter adapter boundary | sdk, kernel |
 | [manifest](manifest/parse.blood) | Reading the shared fields in TOML | sdk, pinned toml |
 | [plugins/assets](plugins/assets/lib.blood) | Synthetic asset lookup | sdk |
 | [plugins/orders](plugins/orders/lib.blood) | Synthetic order lookup, status encoding and transitions | sdk |

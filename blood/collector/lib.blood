@@ -1,0 +1,647 @@
+namespace collector
+
+// OBS-004 bounded, offline-first operational telemetry collector.
+// This package is a replaceable provider library. The host supplies validated
+// events and host-issued export authorization; the collector never performs
+// network I/O and never emits recursive telemetry events of its own.
+
+@derive(Copy, Eq)
+pub enum Retention { DropNewest, DropOldest }
+
+@derive(Copy, Eq)
+pub enum Category { Operational, SecurityAudit }
+
+@derive(Eq)
+pub struct Config {
+    pub enabled: bool
+    pub max_events: u64
+    pub max_bytes: u64
+    pub max_event_bytes: u64
+    pub max_events_per_tenant: u64
+    pub max_bytes_per_tenant: u64
+    pub max_tenants: u64
+    pub retention: Retention
+    pub max_batch: u64
+    pub max_attempts: u64
+    pub backoff_ns: u64
+    pub max_backoff_ns: u64
+    pub flush_deadline_ns: u64
+}
+
+pub fn default_config() -> Config {
+    Config {
+        enabled: false,
+        max_events: 128,
+        max_bytes: 65536,
+        max_event_bytes: 2048,
+        max_events_per_tenant: 32,
+        max_bytes_per_tenant: 16384,
+        max_tenants: 16,
+        retention: .DropNewest,
+        max_batch: 8,
+        max_attempts: 3,
+        backoff_ns: 100000000,
+        max_backoff_ns: 1000000000,
+        flush_deadline_ns: 5000000000
+    }
+}
+
+pub fn config_valid(config: Config) -> bool {
+    if config.max_events == 0 || config.max_bytes == 0 ||
+        config.max_event_bytes == 0 || config.max_tenants == 0 { return false }
+    if config.max_events_per_tenant == 0 ||
+        config.max_events_per_tenant > config.max_events { return false }
+    if config.max_bytes_per_tenant == 0 ||
+        config.max_bytes_per_tenant > config.max_bytes { return false }
+    if config.max_event_bytes > config.max_bytes ||
+        config.max_event_bytes > config.max_bytes_per_tenant { return false }
+    if config.max_batch == 0 || config.max_batch > config.max_events { return false }
+    if config.max_attempts == 0 { return false }
+    if config.backoff_ns > config.max_backoff_ns { return false }
+    if config.flush_deadline_ns == 0 { return false }
+    true
+}
+
+@derive(Eq)
+pub struct ExportAuthorization {
+    pub destination: str
+    pub tenant_ref: u64
+    pub category: Category
+    pub granted: bool
+}
+
+@derive(Copy, Eq)
+pub enum ExportOutcome { Delivered, Partial { accepted: u64 }, Disconnected }
+
+pub struct Exporter {
+    pub name: str
+    pub destination: str
+    pub deliver: fn(Vec<str>, u64) -> ExportOutcome
+}
+
+@derive(Copy, Eq)
+pub enum SyntheticMode { Connected, Disconnected, PartialOnce, RecoverOnThird }
+
+priv fn deliver_connected(_events: Vec<str>, _attempt: u64) -> ExportOutcome {
+    .Delivered
+}
+
+priv fn deliver_disconnected(_events: Vec<str>, _attempt: u64) -> ExportOutcome {
+    .Disconnected
+}
+
+priv fn deliver_partial(events: Vec<str>, attempt: u64) -> ExportOutcome {
+    if attempt == 1 && !events.is_empty() {
+        .Partial { accepted: events.len() / 2 }
+    } else {
+        .Delivered
+    }
+}
+
+priv fn deliver_recovering(events: Vec<str>, attempt: u64) -> ExportOutcome {
+    if attempt < 3 && !events.is_empty() {
+        .Disconnected
+    } else {
+        .Delivered
+    }
+}
+
+pub fn synthetic_exporter(mode: SyntheticMode, destination: str) -> Exporter {
+    let name = match mode {
+        .Connected => "synthetic-connected",
+        .Disconnected => "synthetic-disconnected",
+        .PartialOnce => "synthetic-partial",
+        .RecoverOnThird => "synthetic-recovering"
+    }
+    let deliver: fn(Vec<str>, u64) -> ExportOutcome = match mode {
+        .Connected => deliver_connected,
+        .Disconnected => deliver_disconnected,
+        .PartialOnce => deliver_partial,
+        .RecoverOnThird => deliver_recovering
+    }
+    Exporter { name, destination: destination.clone(), deliver }
+}
+
+priv fn authorized(auth: ExportAuthorization, exporter: Exporter) -> bool {
+    auth.granted && auth.tenant_ref > 0 &&
+        auth.destination == exporter.destination &&
+        !auth.destination.trim().is_empty() &&
+        auth.category == .Operational
+}
+
+priv struct Entry {
+    tenant_ref: u64
+    encoded: str
+    bytes: u64
+}
+
+priv struct TenantState {
+    tenant_ref: u64
+    submitted: u64
+    events: u64
+    bytes: u64
+    accepted: u64
+    dropped_quota: u64
+    dropped_overflow: u64
+    evicted: u64
+    exported: u64
+    delivery_failures: u64
+    dropped_delivery: u64
+    attempts: u64
+    retry_remaining: u64
+    retry_after_ns: u64
+}
+
+priv fn new_tenant(tenant_ref: u64) -> TenantState {
+    TenantState {
+        tenant_ref, submitted: 0, events: 0, bytes: 0, accepted: 0,
+        dropped_quota: 0, dropped_overflow: 0, evicted: 0, exported: 0,
+        delivery_failures: 0, dropped_delivery: 0,
+        attempts: 0, retry_remaining: 0, retry_after_ns: 0
+    }
+}
+
+pub struct Collector {
+    config: Config
+    entries: Vec<Entry>
+    tenants: Vec<TenantState>
+    total_bytes: u64
+    submitted: u64
+    accepted: u64
+    dropped_disabled: u64
+    dropped_invalid: u64
+    dropped_oversized: u64
+    dropped_quota: u64
+    dropped_overflow: u64
+    evicted: u64
+    exported: u64
+    delivery_failures: u64
+    dropped_delivery: u64
+    exporter_attempts: u64
+    exporter_successes: u64
+    consecutive_failures: u64
+    retry_after_ns: u64
+}
+
+@derive(Copy, Eq)
+pub enum SubmitOutcome { Accepted, Disabled, Invalid, Oversized, DroppedQuota, DroppedOverflow }
+
+@derive(Copy, Eq)
+pub enum FlushStatus { Disabled, Unauthorized, Idle, Delivered, Partial, Disconnected, Backoff, DroppedDelivery }
+
+@derive(Copy, Eq)
+pub struct FlushResult {
+    pub status: FlushStatus
+    pub delivered: u64
+    pub dropped: u64
+    pub remaining: u64
+}
+
+@derive(Eq, std.Json)
+pub struct Stats {
+    pub enabled: bool
+    pub buffered_events: u64
+    pub buffered_bytes: u64
+    pub submitted: u64
+    pub accepted: u64
+    pub dropped_disabled: u64
+    pub dropped_invalid: u64
+    pub dropped_oversized: u64
+    pub dropped_quota: u64
+    pub dropped_overflow: u64
+    pub evicted: u64
+    pub exported: u64
+    pub delivery_failures: u64
+    pub dropped_delivery: u64
+    pub tenants: u64
+}
+
+pub fn dropped_total(stats: Stats) -> u64 {
+    stats.dropped_disabled + stats.dropped_invalid + stats.dropped_oversized +
+        stats.dropped_quota + stats.dropped_overflow + stats.evicted +
+        stats.dropped_delivery
+}
+
+@derive(Eq, std.Json)
+pub struct TenantStats {
+    pub tenant_ref: u64
+    pub submitted: u64
+    pub buffered_events: u64
+    pub buffered_bytes: u64
+    pub accepted: u64
+    pub dropped_quota: u64
+    pub dropped_overflow: u64
+    pub evicted: u64
+    pub exported: u64
+    pub delivery_failures: u64
+    pub dropped_delivery: u64
+}
+
+@derive(Eq, std.Json)
+pub struct ExporterHealth {
+    pub status: str
+    pub attempts: u64
+    pub successes: u64
+    pub consecutive_failures: u64
+    pub retry_pending: bool
+    pub dropped_delivery: u64
+}
+
+@derive(Eq, std.Json)
+pub struct ShutdownResult {
+    pub status: str
+    pub delivered: u64
+    pub dropped: u64
+    pub remaining_events: u64
+    pub remaining_bytes: u64
+    pub deadline_exceeded: bool
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn backoff_for(config: Config, attempt: u64) -> u64 {
+    if config.backoff_ns == 0 { return 0 }
+    let shift = if attempt <= 1 { 0 } else { attempt - 1 }
+    if shift >= 64 { return config.max_backoff_ns }
+    let factor: u64 = 1 << shift
+    if config.backoff_ns > config.max_backoff_ns / factor { return config.max_backoff_ns }
+    let value = config.backoff_ns * factor
+    if value > config.max_backoff_ns { config.max_backoff_ns } else { value }
+}
+
+priv fn tenant_index(c: Collector, tenant_ref: u64) -> Option<u64> {
+    for i in 0..c.tenants.len() {
+        if c.tenants[i].tenant_ref == tenant_ref { return .Some(i) }
+    }
+    .None
+}
+
+priv fn reset_retry(mut c: Collector, ti: u64) {
+    c.tenants[ti].attempts = 0
+    c.tenants[ti].retry_remaining = 0
+    c.tenants[ti].retry_after_ns = 0
+}
+
+priv fn remove_entry_at(mut c: Collector, index: u64) -> Option<Entry> {
+    let result = try c.entries.remove(index)
+    let .Ok(entry) = result else { return .None }
+    c.total_bytes -= entry.bytes
+    let .Some(ti) = tenant_index(c, entry.tenant_ref) else { return .Some(entry) }
+    c.tenants[ti].events -= 1
+    c.tenants[ti].bytes -= entry.bytes
+    .Some(entry)
+}
+
+priv fn evict_oldest_for_tenant(mut c: Collector, ti: u64) -> bool {
+    let tenant_ref = c.tenants[ti].tenant_ref
+    let found: Vec<u64> = []
+    for i in 0..c.entries.len() {
+        if c.entries[i].tenant_ref == tenant_ref {
+            found.push(i)
+            break
+        }
+    }
+    if found.is_empty() { return false }
+    let .Some(entry) = remove_entry_at(mut c, found[0]) else { return false }
+    let _ = entry
+    c.tenants[ti].evicted += 1
+    c.evicted += 1
+    true
+}
+
+priv fn evict_oldest_global(mut c: Collector) -> bool {
+    if c.entries.is_empty() { return false }
+    let .Some(entry) = remove_entry_at(mut c, 0) else { return false }
+    let _ = entry
+    let .Some(ti) = tenant_index(c, entry.tenant_ref) else { return false }
+    c.tenants[ti].evicted += 1
+    c.evicted += 1
+    true
+}
+
+priv fn remove_oldest_for_tenant(mut c: Collector, tenant_ref: u64, count: u64) -> u64 {
+    loop (removed: u64 = 0) {
+        if removed >= count { break removed }
+        let found: Vec<u64> = []
+        for i in 0..c.entries.len() {
+            if c.entries[i].tenant_ref == tenant_ref {
+                found.push(i)
+                break
+            }
+        }
+        if found.is_empty() { break removed }
+        let .Some(entry) = remove_entry_at(mut c, found[0]) else { break removed }
+        let _ = entry
+        continue(removed + 1)
+    }
+}
+
+pub fn Collector.new(config: Config) -> Option<Collector> {
+    if !config_valid(config) { return .None }
+    .Some(Collector {
+        config: config.clone(),
+        entries: [],
+        tenants: [],
+        total_bytes: 0,
+        submitted: 0,
+        accepted: 0,
+        dropped_disabled: 0,
+        dropped_invalid: 0,
+        dropped_oversized: 0,
+        dropped_quota: 0,
+        dropped_overflow: 0,
+        evicted: 0,
+        exported: 0,
+        delivery_failures: 0,
+        dropped_delivery: 0,
+        exporter_attempts: 0,
+        exporter_successes: 0,
+        consecutive_failures: 0,
+        retry_after_ns: 0
+    })
+}
+
+// Validation and redaction happen before any buffer accounting. The event must
+// pass the host's strict event allowlist/validator; malformed, oversized or
+// marker-bearing payloads are rejected without retaining their bytes.
+pub fn Collector.submit(mut c: Collector, encoded: str) -> SubmitOutcome {
+    if !c.config.enabled {
+        c.dropped_disabled += 1
+        return .Disabled
+    }
+    c.submitted += 1
+    let bytes = encoded.len()
+    if bytes > c.config.max_event_bytes {
+        c.dropped_oversized += 1
+        return .Oversized
+    }
+    if !kernel.validate(encoded) {
+        c.dropped_invalid += 1
+        return .Invalid
+    }
+    let decoded = try std.json.decode<kernel.Event>(encoded)
+    let .Ok(event) = decoded else {
+        c.dropped_invalid += 1
+        return .Invalid
+    }
+    let tenant_ref = event.tenant_ref
+    let ti = match tenant_index(c, tenant_ref) {
+        .Some(value) => value,
+        .None => {
+            if c.tenants.len() >= c.config.max_tenants {
+                c.dropped_overflow += 1
+                return .DroppedOverflow
+            }
+            c.tenants.push(new_tenant(tenant_ref))
+            c.tenants.len() - 1
+        }
+    }
+    c.tenants[ti].submitted += 1
+    if bytes > c.config.max_bytes_per_tenant {
+        c.tenants[ti].dropped_quota += 1
+        c.dropped_quota += 1
+        return .DroppedQuota
+    }
+    while c.tenants[ti].events >= c.config.max_events_per_tenant ||
+        c.tenants[ti].bytes + bytes > c.config.max_bytes_per_tenant {
+        match c.config.retention {
+            .DropNewest => {
+                c.tenants[ti].dropped_quota += 1
+                c.dropped_quota += 1
+                return .DroppedQuota
+            }
+            .DropOldest => {
+                if !evict_oldest_for_tenant(mut c, ti) {
+                    c.tenants[ti].dropped_quota += 1
+                    c.dropped_quota += 1
+                    return .DroppedQuota
+                }
+            }
+        }
+    }
+    while c.entries.len() >= c.config.max_events ||
+        c.total_bytes + bytes > c.config.max_bytes {
+        match c.config.retention {
+            .DropNewest => {
+                c.tenants[ti].dropped_overflow += 1
+                c.dropped_overflow += 1
+                return .DroppedOverflow
+            }
+            .DropOldest => {
+                if !evict_oldest_global(mut c) {
+                    c.tenants[ti].dropped_overflow += 1
+                    c.dropped_overflow += 1
+                    return .DroppedOverflow
+                }
+            }
+        }
+    }
+    c.entries.push(Entry { tenant_ref, encoded: encoded.clone(), bytes })
+    c.total_bytes += bytes
+    c.tenants[ti].events += 1
+    c.tenants[ti].bytes += bytes
+    c.tenants[ti].accepted += 1
+    c.accepted += 1
+    .Accepted
+}
+
+pub fn Collector.flush(mut c: Collector, exporter: Exporter, auth: ExportAuthorization, now_ns: u64) -> FlushResult {
+    if !c.config.enabled {
+        return FlushResult { status: .Disabled, delivered: 0, dropped: 0, remaining: c.entries.len() }
+    }
+    if !authorized(auth, exporter) {
+        return FlushResult { status: .Unauthorized, delivered: 0, dropped: 0, remaining: c.entries.len() }
+    }
+    let .Some(ti) = tenant_index(c, auth.tenant_ref) else {
+        return FlushResult { status: .Idle, delivered: 0, dropped: 0, remaining: c.entries.len() }
+    }
+    if c.tenants[ti].retry_after_ns > now_ns {
+        return FlushResult { status: .Backoff, delivered: 0, dropped: 0, remaining: c.entries.len() }
+    }
+    let max_batch = c.config.max_batch
+    let limit = if c.tenants[ti].retry_remaining > 0 {
+        if c.tenants[ti].retry_remaining < max_batch { c.tenants[ti].retry_remaining } else { max_batch }
+    } else {
+        max_batch
+    }
+    let batch: Vec<str> = []
+    for entry in c.entries {
+        if entry.tenant_ref == auth.tenant_ref && batch.len() < limit {
+            batch.push(entry.encoded.clone())
+        }
+    }
+    if batch.is_empty() {
+        reset_retry(mut c, ti)
+        return FlushResult { status: .Idle, delivered: 0, dropped: 0, remaining: c.entries.len() }
+    }
+    let count = batch.len()
+    let attempt = c.tenants[ti].attempts + 1
+    let deliver = exporter.deliver
+    let outcome = deliver(batch, attempt)
+    c.exporter_attempts += 1
+    match outcome {
+        .Delivered => {
+            let removed = remove_oldest_for_tenant(mut c, auth.tenant_ref, count)
+            c.exported += removed
+            c.tenants[ti].exported += removed
+            c.exporter_successes += 1
+            c.consecutive_failures = 0
+            c.retry_after_ns = 0
+            reset_retry(mut c, ti)
+            FlushResult { status: .Delivered, delivered: removed, dropped: 0, remaining: c.entries.len() }
+        }
+        .Partial { accepted } => {
+            let take = if accepted < count { accepted } else { count }
+            let delivered = if take > 0 {
+                remove_oldest_for_tenant(mut c, auth.tenant_ref, take)
+            } else { 0 }
+            c.exported += delivered
+            c.tenants[ti].exported += delivered
+            let remaining_batch = count - delivered
+            if remaining_batch == 0 {
+                c.exporter_successes += 1
+                c.consecutive_failures = 0
+                c.retry_after_ns = 0
+                reset_retry(mut c, ti)
+                return FlushResult { status: .Delivered, delivered, dropped: 0, remaining: c.entries.len() }
+            }
+            c.delivery_failures += 1
+            c.tenants[ti].delivery_failures += 1
+            c.consecutive_failures += 1
+            c.tenants[ti].attempts = attempt
+            c.tenants[ti].retry_remaining = remaining_batch
+            if attempt >= c.config.max_attempts {
+                let dropped = remove_oldest_for_tenant(mut c, auth.tenant_ref, remaining_batch)
+                c.dropped_delivery += dropped
+                c.tenants[ti].dropped_delivery += dropped
+                c.retry_after_ns = 0
+                reset_retry(mut c, ti)
+                FlushResult { status: .DroppedDelivery, delivered, dropped, remaining: c.entries.len() }
+            } else {
+                let after = saturating_add(now_ns, backoff_for(c.config, attempt))
+                c.tenants[ti].retry_after_ns = after
+                c.retry_after_ns = after
+                FlushResult { status: .Partial, delivered, dropped: 0, remaining: c.entries.len() }
+            }
+        }
+        .Disconnected => {
+            c.delivery_failures += 1
+            c.tenants[ti].delivery_failures += 1
+            c.consecutive_failures += 1
+            c.tenants[ti].attempts = attempt
+            c.tenants[ti].retry_remaining = count
+            if attempt >= c.config.max_attempts {
+                let dropped = remove_oldest_for_tenant(mut c, auth.tenant_ref, count)
+                c.dropped_delivery += dropped
+                c.tenants[ti].dropped_delivery += dropped
+                c.retry_after_ns = 0
+                reset_retry(mut c, ti)
+                FlushResult { status: .DroppedDelivery, delivered: 0, dropped, remaining: c.entries.len() }
+            } else {
+                let after = saturating_add(now_ns, backoff_for(c.config, attempt))
+                c.tenants[ti].retry_after_ns = after
+                c.retry_after_ns = after
+                FlushResult { status: .Disconnected, delivered: 0, dropped: 0, remaining: c.entries.len() }
+            }
+        }
+    }
+}
+
+// Bounded graceful shutdown: never loops past the smaller of caller deadline
+// and configured flush deadline, drains in bounded batches, stops immediately
+// on backoff/disconnect/unauthorized, and reports remaining buffered state.
+pub fn Collector.shutdown(mut c: Collector, exporter: Exporter, auth: ExportAuthorization, now_ns: u64, deadline_ns: u64) -> ShutdownResult {
+    if !c.config.enabled {
+        return ShutdownResult {
+            status: "disabled", delivered: 0, dropped: 0,
+            remaining_events: c.entries.len(), remaining_bytes: c.total_bytes,
+            deadline_exceeded: false
+        }
+    }
+    let configured_deadline = saturating_add(now_ns, c.config.flush_deadline_ns)
+    let effective_deadline = if deadline_ns < configured_deadline { deadline_ns } else { configured_deadline }
+    let delivered: u64 = 0
+    let dropped: u64 = 0
+    let deadline_exceeded = false
+    loop {
+        if c.entries.is_empty() { break }
+        if now_ns >= effective_deadline { deadline_exceeded = true; break }
+        let result = c.flush(exporter, auth, now_ns)
+        delivered += result.delivered
+        dropped += result.dropped
+        match result.status {
+            .Delivered => { continue }
+            .Partial => { continue }
+            .DroppedDelivery => { continue }
+            _ => { break }
+        }
+    }
+    let status = if c.entries.is_empty() { "flushed" }
+        else if deadline_exceeded { "deadline_exceeded" }
+        else { "incomplete" }
+    ShutdownResult {
+        status, delivered, dropped,
+        remaining_events: c.entries.len(), remaining_bytes: c.total_bytes,
+        deadline_exceeded
+    }
+}
+
+pub fn Collector.stats(c: Collector) -> Stats {
+    Stats {
+        enabled: c.config.enabled,
+        buffered_events: c.entries.len(),
+        buffered_bytes: c.total_bytes,
+        submitted: c.submitted,
+        accepted: c.accepted,
+        dropped_disabled: c.dropped_disabled,
+        dropped_invalid: c.dropped_invalid,
+        dropped_oversized: c.dropped_oversized,
+        dropped_quota: c.dropped_quota,
+        dropped_overflow: c.dropped_overflow,
+        evicted: c.evicted,
+        exported: c.exported,
+        delivery_failures: c.delivery_failures,
+        dropped_delivery: c.dropped_delivery,
+        tenants: c.tenants.len()
+    }
+}
+
+pub fn Collector.tenant_stats(c: Collector, tenant_ref: u64) -> Option<TenantStats> {
+    let .Some(ti) = tenant_index(c, tenant_ref) else { return .None }
+    let t = c.tenants[ti]
+    .Some(TenantStats {
+        tenant_ref: t.tenant_ref,
+        submitted: t.submitted,
+        buffered_events: t.events,
+        buffered_bytes: t.bytes,
+        accepted: t.accepted,
+        dropped_quota: t.dropped_quota,
+        dropped_overflow: t.dropped_overflow,
+        evicted: t.evicted,
+        exported: t.exported,
+        delivery_failures: t.delivery_failures,
+        dropped_delivery: t.dropped_delivery
+    })
+}
+
+pub fn Collector.exporter_health(c: Collector, now_ns: u64) -> ExporterHealth {
+    let status = if c.exporter_attempts == 0 {
+        "unknown"
+    } else if c.consecutive_failures == 0 {
+        "healthy"
+    } else if c.retry_after_ns > now_ns {
+        "disconnected"
+    } else {
+        "degraded"
+    }
+    ExporterHealth {
+        status,
+        attempts: c.exporter_attempts,
+        successes: c.exporter_successes,
+        consecutive_failures: c.consecutive_failures,
+        retry_pending: c.retry_after_ns > now_ns,
+        dropped_delivery: c.dropped_delivery
+    }
+}

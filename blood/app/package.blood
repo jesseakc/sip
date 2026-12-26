@@ -6,6 +6,7 @@ Package {
         Dep { name: "sdk", caps: [] }
         Dep { name: "kernel", caps: [] }
         Dep { name: "manifest", caps: [] }
+        Dep { name: "collector", caps: [] }
         Dep { name: "assets", caps: [] }
         Dep { name: "orders", caps: [] }
     ]

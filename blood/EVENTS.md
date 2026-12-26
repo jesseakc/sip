@@ -11,9 +11,8 @@ response payloads.
 This is the local OBS-001 contract slice. Cross-process trace propagation and
 synthetic clock-offset reporting under OBS-002 are documented in
 [TRACING.md](TRACING.md); plugin telemetry and conformance under OBS-003 are
-documented in [SDK.md](SDK.md). Bounded collection and durable security audit
-are built on top under [#75](https://github.com/jesseakc/sip/pull/75) and
-[#76](https://github.com/jesseakc/sip/pull/76).
+documented in [SDK.md](SDK.md); bounded telemetry collection under OBS-004 is
+documented in [COLLECTOR.md](COLLECTOR.md).
 
 ## Envelope
 

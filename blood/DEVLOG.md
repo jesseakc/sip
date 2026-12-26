@@ -2,6 +2,54 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 26 December 2026 · OBS-004 bounded telemetry collection
+
+Added the replaceable [collector package](collector/lib.blood), wired only into
+a synthetic composition-root stress command. It remains outside the kernel:
+the host keeps strict event validation/redaction (collector rejects anything
+failing `kernel.validate` before buffering), tenant identity and consent
+authorization. No network exporter or external service is added; collection is
+disabled by default and external transmission requires an explicit
+host-issued `ExportAuthorization` matching destination, tenant scope and
+operational category (security audit is rejected as a separate obligation).
+
+The collector enforces explicit global and per-tenant event/byte limits,
+maximum event size, bounded tenant cardinality, deterministic DropNewest
+(default, preserving existing entries and isolating noisy tenants) or
+DropOldest retention, bounded batch delivery, per-tenant exponential backoff
+and max attempts, partial-prefix delivery accounting, aggregate exporter
+health, dropped/evicted counters, bounded graceful shutdown and no recursive
+telemetry generation. A deterministic synthetic exporter injects connected,
+disconnected, partial-once and recover-on-third behavior. Tests cover disabled
+collection, both limit types independently, oversized/malformed/marker events,
+both retention policies, tenant quota exhaustion and isolation, consent
+destination/category/scope/revocation, bounded retries/backoff, partial recovery
+without duplicate accepted delivery, failure isolation, shutdown deadline/
+disconnect, and sustained volumes 50/200/500/1000 with accounting invariants.
+
+### What we tested
+
+Tested revision: working tree based on `5cc342b` on
+`blood/obs-004-bounded-collection`, using Blood 0.0.23, Clang 21.1.8 and
+Python 3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+./out/sip collector-stress
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 45 passed (11 collector tests plus prior host/manifest coverage) |
+| [Contract tests](tests/contracts.py) | 18 passed, including stress bounds/shutdown invariants and package dependency isolation |
+| `blood build app.main -o out/sip` | succeeded |
+| Synthetic stress (16 events / 4096 byte cap) | Occupancy held at 16 events / 2576 bytes across 50/200/500/1000 volumes; submit time ~0.10/0.34/0.87/1.73 ms; 16 exported and 34/184/484/984 evicted; no process RSS claim |
+
+Limits: in-memory only in this slice; no durable spool, network/OTLP exporter,
+sampling policy or production storage adapter. Measurement is a small synthetic
+in-process run and is not a general performance claim.
+
 ## 26 December 2026 · Integrated OBS-001..003 review corrections
 
 A fresh independent review of the combined `2a265fc`, `7874c39` and `de58484`

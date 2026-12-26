@@ -460,6 +460,24 @@ class Contracts(unittest.TestCase):
             self.assertEqual(report["failed"], [])
             self.assertEqual(set(report["passed"]), expected_checks)
 
+    def test_collector_stress_bounds_and_shutdown(self):
+        proc = run("collector-stress")
+        reports = json.loads(proc.stdout)
+        self.assertEqual([r["volume"] for r in reports], [50, 200, 500, 1000])
+        for report in reports:
+            self.assertEqual(report["schema_version"], 1)
+            self.assertLessEqual(report["occupancy_events"], report["max_events"])
+            self.assertLessEqual(report["occupancy_bytes"], report["max_bytes"])
+            self.assertGreaterEqual(report["elapsed_ns"], 0)
+            self.assertGreaterEqual(report["avg_latency_ns"], 0)
+            self.assertGreaterEqual(report["events_per_second"], 0)
+            self.assertEqual(report["accepted"], report["volume"])
+            self.assertEqual(report["remaining_events"], 0)
+            self.assertEqual(
+                report["accepted"],
+                report["exported"] + report["evicted"] + report["remaining_events"])
+            self.assertGreaterEqual(report["dropped_total"], report["evicted"])
+
     def test_plugin_packages_depend_only_on_sdk(self):
         for folder in [ROOT / "kernel", *sorted((ROOT / "plugins").glob("*"))]:
             if not folder.is_dir():
@@ -470,6 +488,11 @@ class Contracts(unittest.TestCase):
         sdk_package = (ROOT / "sdk/package.blood").read_text()
         self.assertEqual(re.findall(r'Dep\s*\{', sdk_package), [])
         self.assertRegex(sdk_package, r'caps:\s*\[\s*\]')
+        collector_package = (ROOT / "collector/package.blood").read_text()
+        self.assertEqual(
+            re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', collector_package),
+            ["sdk", "kernel"])
+        self.assertRegex(collector_package, r'caps:\s*\[\s*\]')
 
 
 if __name__ == "__main__":

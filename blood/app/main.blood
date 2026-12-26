@@ -21,6 +21,24 @@ priv struct ConformanceResult {
     failed: Vec<str>
 }
 
+@derive(std.Json)
+priv struct CollectorStressResult {
+    schema_version: u64
+    volume: u64
+    elapsed_ns: u64
+    avg_latency_ns: u64
+    events_per_second: u64
+    occupancy_events: u64
+    occupancy_bytes: u64
+    max_events: u64
+    max_bytes: u64
+    accepted: u64
+    evicted: u64
+    exported: u64
+    dropped_total: u64
+    remaining_events: u64
+}
+
 // The composition root is the only package that knows concrete implementations.
 priv fn install(binding: sdk.Binding, path: str) -> kernel.Installation needs { std.sys.Fs } {
     let source = std.sys.Fs.read_text(path) ?? ""
@@ -155,6 +173,63 @@ priv fn emit_event(encoded: str) needs { std.sys.Stdio } {
     }
 }
 
+// Deterministic synthetic stress for OBS-004 buffer bounds and occupancy.
+// Uses a local synthetic connected exporter only; no external transmission.
+priv fn collector_stress() -> Vec<CollectorStressResult> needs { std.sys.Clock } {
+    let volumes: Vec<u64> = [50, 200, 500, 1000]
+    let results: Vec<CollectorStressResult> = []
+    let observed = std.time.Timestamp { ns: 0 }
+    let event = std.json.encode(kernel.event(.None, observed, 1, 1, 1, .Found))
+    for volume in volumes {
+        let cfg = collector.Config {
+            enabled: true,
+            max_events: 16,
+            max_bytes: 4096,
+            max_event_bytes: 1024,
+            max_events_per_tenant: 16,
+            max_bytes_per_tenant: 4096,
+            max_tenants: 4,
+            retention: .DropOldest,
+            max_batch: 8,
+            max_attempts: 3,
+            backoff_ns: 100,
+            max_backoff_ns: 400,
+            flush_deadline_ns: 1000
+        }
+        let .Some(c) = collector.Collector.new(cfg) else { continue }
+        let timer = std.time.Timer.start()
+        for _ in 0..volume {
+            let _ = c.submit(event)
+        }
+        let elapsed = timer.elapsed_ns()
+        let avg_latency = if volume > 0 { elapsed / volume } else { 0 }
+        let events_per_second = if elapsed > 0 {
+            volume * 1000000000 / elapsed
+        } else { 0 }
+        let occupancy = c.stats()
+        let exporter = collector.synthetic_exporter(.Connected, "synthetic-local")
+        let auth = collector.ExportAuthorization {
+            destination: "synthetic-local", tenant_ref: 1,
+            category: .Operational, granted: true
+        }
+        let shutdown = c.shutdown(exporter, auth, 0, 1000)
+        let stats = c.stats()
+        results.push(CollectorStressResult {
+            schema_version: 1, volume, elapsed_ns: elapsed,
+            avg_latency_ns: avg_latency,
+            events_per_second,
+            occupancy_events: occupancy.buffered_events,
+            occupancy_bytes: occupancy.buffered_bytes,
+            max_events: cfg.max_events, max_bytes: cfg.max_bytes,
+            accepted: stats.accepted, evicted: stats.evicted,
+            exported: stats.exported,
+            dropped_total: collector.dropped_total(stats),
+            remaining_events: shutdown.remaining_events
+        })
+    }
+    results
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 2 && args[0] == "inspect" {
@@ -183,6 +258,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
             return 2
         }
         print_line(std.json.encode(report))?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "collector-stress" {
+        print_line(std.json.encode(collector_stress()))?
         return 0
     }
     if args.len() == 1 && args[0] == "conform" {
@@ -227,6 +306,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(data)?
         return 0
     }
-    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | list north|south | get north|south CAPABILITY KEY")
+    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | list north|south | get north|south CAPABILITY KEY")
     2
 }

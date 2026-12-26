@@ -11,10 +11,10 @@ As of 25 December 2026, the [first public build](https://github.com/jesseakc/sip
 | Host and SDK | Static read handlers, dependency checks, permission checks at discovery and invocation | Durable enablement, explicit startup and shutdown, compatibility negotiation and independent providers |
 | Assets and work orders | Two organizations, ten status encodings and all 100 transition pairs compared with the Rust source | Database-backed reads, full API responses and authorized writes |
 | Plugin compatibility | Eight fields read from three existing manifests | UI hosting, routing, jobs and third-party execution boundaries |
-| Observability | Strictly validated allowlisted lookup event, indistinguishable public refusals, host-owned detailed diagnostic API, W3C parent/child trace propagation with future-version normalization, synthetic clock-offset report, runtime telemetry readiness enforcement, trap-verified zero handler execution and plugin conformance harness | Bounded collection and separate durable security audit |
-| Verification | 34 native tests and 17 independent checks on Linux | Automated Blood checks on a fresh CI runner |
+| Observability | Strictly validated allowlisted lookup event, indistinguishable public refusals, host-owned detailed diagnostic API, W3C parent/child trace propagation with future-version normalization, synthetic clock-offset report, runtime telemetry readiness enforcement, trap-verified zero handler execution, plugin conformance harness and bounded tenant-aware collector with consent/retention/retry controls | Separate durable security audit |
+| Verification | 45 native tests and 18 independent checks on Linux | Automated Blood checks on a fresh CI runner |
 
-**Next milestone.** Bound local collection and define separate security audit obligations for protected operations. Follow [#75](https://github.com/jesseakc/sip/pull/75) and [#76](https://github.com/jesseakc/sip/pull/76) in the [existing queue](https://github.com/jesseakc/sip/issues/82).
+**Next milestone.** Define durable security audit obligations for protected operations. Follow [#76](https://github.com/jesseakc/sip/pull/76) in the [existing queue](https://github.com/jesseakc/sip/issues/82).
 
 [Run the CLI](../blood/README.md) · [Read the development log](../blood/DEVLOG.md) · [Review the rollout sequence](../blood/ROADMAP.md)
 
