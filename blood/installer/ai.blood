@@ -1,0 +1,153 @@
+namespace installer
+
+// Explicit, optional AI setup step. Skipping is always allowed and is the
+// default. AI turns on only when the operator supplies a complete explicit
+// provider profile, model, secret reference and a ready probe. There is no
+// default provider or model, and failures leave AI off with stable redacted
+// error codes.
+
+@derive(Eq, std.Json)
+pub struct AiRequest {
+    pub skipped: bool
+    pub provider_profile: str
+    pub provider: str
+    pub model: str
+    pub secret_ref: str
+    pub probe_ready: bool
+}
+
+@derive(Eq, std.Json)
+pub struct AiDecision {
+    pub enabled: bool
+    pub skipped: bool
+    pub status: str
+    pub code: str
+    pub provider_profile: str
+    pub provider: str
+    pub model: str
+    pub secret_ref: str
+    pub probe_ready: bool
+    pub errors: Vec<str>
+}
+
+pub fn ai_skip() -> AiRequest {
+    AiRequest {
+        skipped: true,
+        provider_profile: "",
+        provider: "",
+        model: "",
+        secret_ref: "",
+        probe_ready: false
+    }
+}
+
+pub fn ai_configure(
+    provider_profile: str,
+    provider: str,
+    model: str,
+    secret_ref: str,
+    probe_ready: bool
+) -> AiRequest {
+    AiRequest {
+        skipped: false,
+        provider_profile: provider_profile.clone(),
+        provider: provider.clone(),
+        model: model.clone(),
+        secret_ref: secret_ref.clone(),
+        probe_ready
+    }
+}
+
+priv fn secret_token_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+        (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46
+}
+
+pub fn secret_reference_valid(value: str) -> bool {
+    if value.starts_with("env:") {
+        let name = value[4..value.len()]
+        if name.is_empty() || name.len() > 128 { return false }
+        for i in 0..name.len() {
+            if !secret_token_char(name.byte(i)) { return false }
+        }
+        return true
+    }
+    if value.starts_with("file:/") {
+        let path = value[5..value.len()]
+        if path.len() < 2 || path.len() > 512 { return false }
+        for i in 0..path.len() {
+            let b = path.byte(i)
+            if b < 33 || b == 127 { return false }
+        }
+        return true
+    }
+    false
+}
+
+pub fn redact_secret_reference(value: str) -> str {
+    if value.starts_with("env:") { return "env:[REDACTED]" }
+    if value.starts_with("file:") { return "file:[REDACTED]" }
+    "[REDACTED]"
+}
+
+pub fn evaluate_ai(request: AiRequest) -> AiDecision {
+    if request.skipped {
+        return AiDecision {
+            enabled: false,
+            skipped: true,
+            status: "skipped",
+            code: "ai_skipped",
+            provider_profile: "",
+            provider: "",
+            model: "",
+            secret_ref: "",
+            probe_ready: false,
+            errors: []
+        }
+    }
+    let errors: Vec<str> = []
+    if request.provider_profile.trim().is_empty() {
+        errors.push("ai_profile_missing")
+    }
+    if request.provider.trim().is_empty() {
+        errors.push("ai_provider_missing")
+    }
+    if request.model.trim().is_empty() {
+        errors.push("ai_model_missing")
+    }
+    if request.secret_ref.trim().is_empty() {
+        errors.push("ai_secret_missing")
+    } else if !secret_reference_valid(request.secret_ref) {
+        errors.push("ai_secret_invalid")
+    }
+    if !request.probe_ready {
+        errors.push("ai_probe_not_ready")
+    }
+    if !errors.is_empty() {
+        let code = errors[0].clone()
+        return AiDecision {
+            enabled: false,
+            skipped: false,
+            status: "disabled",
+            code,
+            provider_profile: "",
+            provider: "",
+            model: "",
+            secret_ref: "",
+            probe_ready: request.probe_ready,
+            errors
+        }
+    }
+    AiDecision {
+        enabled: true,
+        skipped: false,
+        status: "enabled",
+        code: "ai_enabled",
+        provider_profile: request.provider_profile.clone(),
+        provider: request.provider.clone(),
+        model: request.model.clone(),
+        secret_ref: redact_secret_reference(request.secret_ref),
+        probe_ready: true,
+        errors: []
+    }
+}

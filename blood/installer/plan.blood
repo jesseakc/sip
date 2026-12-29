@@ -1,0 +1,393 @@
+namespace installer
+
+// Pure, deterministic install selection engine. A plan is always a dry run,
+// never mutates host state and encodes identically for identical requests.
+// Core components are always selected. Default business plugins can be turned
+// off; optional implemented plugins can be turned on; unavailable entries fail
+// closed with stable codes.
+
+@derive(Eq, std.Json)
+pub struct PlanError {
+    pub code: str
+    pub id: str
+    pub message: str
+}
+
+@derive(Eq, std.Json)
+pub struct SelectionRequest {
+    pub profile: str
+    pub disable: Vec<str>
+    pub enable: Vec<str>
+    pub ai: AiRequest
+}
+
+@derive(Eq, std.Json)
+pub struct PluginContribution {
+    pub id: str
+    pub plain_name: str
+    pub permissions: Vec<str>
+    pub capabilities: Vec<str>
+}
+
+@derive(Eq, std.Json)
+pub struct InstallPlan {
+    pub schema_version: u64
+    pub dry_run: bool
+    pub profile: str
+    pub profile_name: str
+    pub selected_core: Vec<str>
+    pub selected_plugins: Vec<str>
+    pub disabled_defaults: Vec<str>
+    pub omitted_optional: Vec<str>
+    pub unavailable_plugins: Vec<str>
+    pub dependency_order: Vec<str>
+    pub permissions: Vec<str>
+    pub capabilities: Vec<str>
+    pub contributions: Vec<PluginContribution>
+    pub warnings: Vec<str>
+    pub ai: AiDecision
+}
+
+pub const PLAN_SCHEMA_VERSION: u64 = 1
+
+pub fn request(profile: str) -> SelectionRequest {
+    SelectionRequest {
+        profile: profile.clone(),
+        disable: [],
+        enable: [],
+        ai: ai_skip()
+    }
+}
+
+pub fn request_with(
+    profile: str,
+    disable: Vec<str>,
+    enable: Vec<str>,
+    ai: AiRequest
+) -> SelectionRequest {
+    SelectionRequest {
+        profile: profile.clone(),
+        disable: disable.clone(),
+        enable: enable.clone(),
+        ai: ai.clone()
+    }
+}
+
+priv fn failure(code: str, id: str, message: str) -> PlanError {
+    PlanError { code: code.clone(), id: id.clone(), message: message.clone() }
+}
+
+priv fn unavailable_failure(entry: CatalogEntry) -> PlanError {
+    if entry.status == "in_development" {
+        return failure("plugin_in_development", entry.id, "this feature is still in development and cannot be selected yet")
+    }
+    if entry.status == "planned" {
+        return failure("plugin_planned", entry.id, "this feature is planned but not available yet")
+    }
+    if entry.status == "external" {
+        return failure("plugin_external", entry.id, "this feature is external and not selectable in this installer")
+    }
+    failure("plugin_unavailable", entry.id, "this feature is not available for selection")
+}
+
+priv fn has_duplicate(items: Vec<str>) -> bool {
+    let seen: Vec<str> = []
+    for item in items {
+        if seen.contains(item) { return true }
+        seen.push(item.clone())
+    }
+    false
+}
+
+priv fn find_profile(profs: Vec<Profile>, id: str) -> Option<Profile> {
+    for profile in profs {
+        if profile.id == id { return .Some(profile.clone()) }
+    }
+    .None
+}
+
+priv fn check_enable_deps(
+    cat: Catalog,
+    id: str,
+    disable_ids: Vec<str>,
+    visited: Vec<str>
+) -> Option<PlanError> {
+    let .Some(entry) = entry_by_id(cat, id) else {
+        return .Some(failure("unknown_plugin", id, "selected feature is not in the catalog"))
+    }
+    for dep in entry.dependencies {
+        if disable_ids.contains(dep) {
+            return .Some(failure("dependency_disabled", id, "a required feature is turned off in this selection"))
+        }
+        if dep == id || visited.contains(dep) { continue }
+        let .Some(dep_entry) = entry_by_id(cat, dep) else {
+            return .Some(failure("dependency_unknown", id, "a required feature is missing from the catalog"))
+        }
+        if dep_entry.tier == "core" { continue }
+        if !dep_entry.plugin || dep_entry.mandatory {
+            continue
+        }
+        if dep_entry.status != "implemented" {
+            return .Some(unavailable_failure(dep_entry))
+        }
+        let next_visited = visited.clone()
+        next_visited.push(dep.clone())
+        match check_enable_deps(cat, dep, disable_ids, next_visited) {
+            .Some(nested) => return .Some(nested),
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn topo_selected(cat: Catalog, ids: Vec<str>) -> Result<Vec<str>, PlanError> {
+    let ordered: Vec<str> = []
+    for _ in 0..ids.len() {
+        let before = ordered.len()
+        for entry in cat.entries {
+            if !ids.contains(entry.id) || ordered.contains(entry.id) { continue }
+            let ready = true
+            for dep in entry.dependencies {
+                if ids.contains(dep) && !ordered.contains(dep) {
+                    ready = false
+                }
+            }
+            if ready { ordered.push(entry.id.clone()) }
+        }
+        if ordered.len() == before { break }
+    }
+    if ordered.len() != ids.len() {
+        return .Err(failure("dependency_cycle", "selection", "selected features contain a circular dependency"))
+    }
+    .Ok(ordered)
+}
+
+pub fn resolve(
+    cat: Catalog,
+    profs: Vec<Profile>,
+    selection: SelectionRequest
+) -> Result<InstallPlan, PlanError> {
+    let .Some(profile) = find_profile(profs, selection.profile) else {
+        return .Err(failure("unknown_profile", selection.profile, "install profile is not known"))
+    }
+    let disable_ids = selection.disable.clone()
+    let enable_ids = selection.enable.clone()
+
+    if has_duplicate(disable_ids) {
+        return .Err(failure("duplicate_toggle", "disable", "a feature is listed twice in the turn-off list"))
+    }
+    if has_duplicate(enable_ids) {
+        return .Err(failure("duplicate_toggle", "enable", "a feature is listed twice in the turn-on list"))
+    }
+
+    for id in disable_ids {
+        let .Some(entry) = entry_by_id(cat, id) else {
+            return .Err(failure("unknown_plugin", id, "feature is not in the catalog"))
+        }
+        if !entry.plugin || entry.mandatory || entry.tier == "core" {
+            return .Err(failure("core_immutable", id, "core components are mandatory and cannot be turned off"))
+        }
+        if entry.status != "implemented" {
+            return .Err(unavailable_failure(entry))
+        }
+        if !profile.default_plugins.contains(id) {
+            return .Err(failure("not_default_selected", id, "feature is not turned on by this profile, so it cannot be turned off here"))
+        }
+        if enable_ids.contains(id) {
+            return .Err(failure("conflicting_toggle", id, "feature cannot be both turned on and turned off"))
+        }
+    }
+
+    for id in enable_ids {
+        let .Some(entry) = entry_by_id(cat, id) else {
+            return .Err(failure("unknown_plugin", id, "feature is not in the catalog"))
+        }
+        if !entry.plugin || entry.mandatory || entry.tier == "core" {
+            return .Err(failure("core_immutable", id, "core components are mandatory and cannot be toggled"))
+        }
+        if entry.status != "implemented" {
+            return .Err(unavailable_failure(entry))
+        }
+        if disable_ids.contains(id) {
+            return .Err(failure("conflicting_toggle", id, "feature cannot be both turned on and turned off"))
+        }
+        match check_enable_deps(cat, id, disable_ids, []) {
+            .Some(problem) => return .Err(problem),
+            .None => {}
+        }
+    }
+
+    // Build the initial selection in catalog order, then close over
+    // dependencies deterministically.
+    let selected: Vec<str> = []
+    for entry in cat.entries {
+        if entry.plugin && !entry.mandatory && profile.default_plugins.contains(entry.id) && !disable_ids.contains(entry.id) {
+            selected.push(entry.id.clone())
+        }
+    }
+    for entry in cat.entries {
+        if entry.plugin && !entry.mandatory && enable_ids.contains(entry.id) && !selected.contains(entry.id) {
+            selected.push(entry.id.clone())
+        }
+    }
+
+    for _ in 0..cat.entries.len() {
+        for entry in cat.entries {
+            if !selected.contains(entry.id) { continue }
+            for dep in entry.dependencies {
+                if selected.contains(dep) { continue }
+                let .Some(dep_entry) = entry_by_id(cat, dep) else {
+                    return .Err(failure("dependency_unknown", entry.id, "a required feature is missing from the catalog"))
+                }
+                if dep_entry.tier == "core" { continue }
+                if disable_ids.contains(dep) {
+                    if enable_ids.contains(entry.id) {
+                        return .Err(failure("dependency_disabled", entry.id, "a required feature is turned off in this selection"))
+                    }
+                    return .Err(failure("dependency_required", dep, "a turned-on feature still needs this feature; turn that feature off first"))
+                }
+                if dep_entry.status != "implemented" {
+                    return .Err(unavailable_failure(dep_entry))
+                }
+                selected.push(dep.clone())
+            }
+        }
+    }
+
+    for id in selected {
+        let .Some(entry) = entry_by_id(cat, id) else {
+            return .Err(failure("unknown_plugin", id, "feature is not in the catalog"))
+        }
+        if !entry.plugin || entry.mandatory || entry.tier == "core" {
+            return .Err(failure("core_immutable", id, "core components are not toggled through plugin selection"))
+        }
+        if entry.status != "implemented" {
+            return .Err(unavailable_failure(entry))
+        }
+    }
+
+    let core_ids: Vec<str> = []
+    for entry in cat.entries {
+        if entry.tier == "core" || entry.mandatory || !entry.plugin {
+            core_ids.push(entry.id.clone())
+        }
+    }
+    let selected_core = match topo_selected(cat, core_ids) {
+        .Ok(value) => value,
+        .Err(err) => return .Err(err)
+    }
+    let selected_plugins = match topo_selected(cat, selected) {
+        .Ok(value) => value,
+        .Err(err) => return .Err(err)
+    }
+
+    let dependency_order: Vec<str> = []
+    for id in selected_core {
+        dependency_order.push(id.clone())
+    }
+    for id in selected_plugins {
+        dependency_order.push(id.clone())
+    }
+
+    let permissions: Vec<str> = []
+    let capabilities: Vec<str> = []
+    let contributions: Vec<PluginContribution> = []
+    for id in selected_plugins {
+        let .Some(entry) = entry_by_id(cat, id) else {
+            return .Err(failure("unknown_plugin", id, "feature is not in the catalog"))
+        }
+        let own_permissions: Vec<str> = []
+        for item in entry.permissions {
+            if !permissions.contains(item) { permissions.push(item.clone()) }
+            own_permissions.push(item.clone())
+        }
+        let own_capabilities: Vec<str> = []
+        for item in entry.capabilities {
+            if !capabilities.contains(item) { capabilities.push(item.clone()) }
+            own_capabilities.push(item.clone())
+        }
+        contributions.push(PluginContribution {
+            id: entry.id.clone(),
+            plain_name: entry.plain_name.clone(),
+            permissions: own_permissions,
+            capabilities: own_capabilities
+        })
+    }
+
+    let disabled_defaults: Vec<str> = []
+    let omitted_optional: Vec<str> = []
+    let unavailable_plugins: Vec<str> = []
+    for entry in cat.entries {
+        if !entry.plugin || entry.mandatory { continue }
+        if entry.tier == "default" && entry.status == "implemented" && !selected_plugins.contains(entry.id) {
+            disabled_defaults.push(entry.id.clone())
+        }
+        if entry.tier == "optional" && !selected_plugins.contains(entry.id) {
+            omitted_optional.push(entry.id.clone())
+        }
+        if entry.status != "implemented" {
+            unavailable_plugins.push(entry.id.clone())
+        }
+    }
+
+    let ai = evaluate_ai(selection.ai)
+    let warnings: Vec<str> = []
+    if selected_plugins.is_empty() {
+        warnings.push("no_business_plugins_selected")
+    }
+    for entry in cat.entries {
+        let is_disabled = disable_ids.contains(entry.id)
+        let is_enabled = enable_ids.contains(entry.id)
+        if is_disabled {
+            warnings.push("default_disabled:${entry.id}")
+        }
+        if is_enabled && entry.tier == "optional" {
+            warnings.push("optional_enabled:${entry.id}")
+        }
+    }
+    if ai.skipped {
+        warnings.push("ai_skipped")
+    } else if !ai.enabled {
+        warnings.push("ai_disabled:${ai.code}")
+    }
+
+    .Ok(InstallPlan {
+        schema_version: PLAN_SCHEMA_VERSION,
+        dry_run: true,
+        profile: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        selected_core,
+        selected_plugins,
+        disabled_defaults,
+        omitted_optional,
+        unavailable_plugins,
+        dependency_order,
+        permissions,
+        capabilities,
+        contributions,
+        warnings,
+        ai
+    })
+}
+
+pub fn plan(selection: SelectionRequest) -> Result<InstallPlan, PlanError> {
+    resolve(default_catalog(), profiles(), selection)
+}
+
+pub fn plan_with_catalog(
+    cat: Catalog,
+    selection: SelectionRequest
+) -> Result<InstallPlan, PlanError> {
+    resolve(cat, profiles(), selection)
+}
+
+pub fn dry_run(selection: SelectionRequest) -> Result<InstallPlan, PlanError> {
+    plan(selection)
+}
+
+pub fn plan_json(selection: SelectionRequest) -> Result<str, PlanError> {
+    match plan(selection) {
+        .Ok(value) => .Ok(std.json.encode(value)),
+        .Err(error) => .Err(error)
+    }
+}

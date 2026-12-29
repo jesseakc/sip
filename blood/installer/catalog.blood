@@ -1,0 +1,901 @@
+namespace installer
+
+// Authoritative machine-readable catalog of SIPcore components and first-party
+// plugins, together with install profiles. Core components are mandatory and
+// never selectable off. Plugins are removable; status controls availability.
+//
+// Technical fields (identity, status, dependencies, permissions, capabilities,
+// versions) are grouped first. Plain-language fields for workers, shop owners
+// and receptionists are grouped after them and avoid unexplained jargon.
+
+pub const CATALOG_SCHEMA_VERSION: u64 = 1
+pub const SIP_VERSION: str = "0.1.0"
+
+pub const SETUP_EFFORT_BASIC: str = "Works out of the box"
+pub const SETUP_EFFORT_CONNECT: str = "Connect email or calendar"
+pub const SETUP_EFFORT_IT: str = "Needs IT help"
+
+@derive(Eq, std.Json)
+pub struct CatalogEntry {
+    // Technical fields.
+    pub id: str
+    pub name: str
+    pub category: str
+    pub status: str
+    pub tier: str
+    pub plugin: bool
+    pub mandatory: bool
+    pub default_selected: bool
+    pub disableable: bool
+    pub dependencies: Vec<str>
+    pub permissions: Vec<str>
+    pub capabilities: Vec<str>
+    pub version: str
+    pub sip_version: str
+    pub description: str
+    pub verticals: Vec<str>
+    pub tags: Vec<str>
+    // Plain-language fields for the primary worker / owner facing path.
+    pub plain_name: str
+    pub what_it_helps_you_do: str
+    pub benefits: Vec<str>
+    pub typical_for: Vec<str>
+    pub when_to_turn_on: str
+    pub when_off: str
+    pub setup_effort: str
+}
+
+@derive(Eq, std.Json)
+pub struct Catalog {
+    pub schema_version: u64
+    pub sip_version: str
+    pub entries: Vec<CatalogEntry>
+}
+
+@derive(Eq, std.Json)
+pub struct Profile {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub default_plugins: Vec<str>
+    pub recommended_optional: Vec<str>
+    pub verticals: Vec<str>
+    pub typical_business: str
+}
+
+pub fn valid_status(status: str) -> bool {
+    status == "implemented" || status == "in_development" ||
+        status == "planned" || status == "external"
+}
+
+pub fn valid_tier(tier: str) -> bool {
+    tier == "core" || tier == "default" || tier == "optional"
+}
+
+pub fn valid_setup_effort(effort: str) -> bool {
+    effort == SETUP_EFFORT_BASIC || effort == SETUP_EFFORT_CONNECT ||
+        effort == SETUP_EFFORT_IT
+}
+
+pub fn plugin_available(entry: CatalogEntry) -> bool {
+    entry.plugin && !entry.mandatory && entry.status == "implemented"
+}
+
+// Internal grouping for the plain-language fields, copied into the flat
+// CatalogEntry fields so the published catalog stays easy to read.
+@derive(Eq)
+pub struct PlainInfo {
+    pub plain_name: str
+    pub what_it_helps_you_do: str
+    pub benefits: Vec<str>
+    pub typical_for: Vec<str>
+    pub when_to_turn_on: str
+    pub when_off: str
+    pub setup_effort: str
+}
+
+priv fn plain(
+    plain_name: str,
+    what_it_helps_you_do: str,
+    benefits: Vec<str>,
+    typical_for: Vec<str>,
+    when_to_turn_on: str,
+    when_off: str,
+    setup_effort: str
+) -> PlainInfo {
+    PlainInfo {
+        plain_name: plain_name.clone(),
+        what_it_helps_you_do: what_it_helps_you_do.clone(),
+        benefits: benefits.clone(),
+        typical_for: typical_for.clone(),
+        when_to_turn_on: when_to_turn_on.clone(),
+        when_off: when_off.clone(),
+        setup_effort: setup_effort.clone()
+    }
+}
+
+priv fn core_entry(
+    id: str,
+    name: str,
+    category: str,
+    dependencies: Vec<str>,
+    capabilities: Vec<str>,
+    description: str,
+    tags: Vec<str>,
+    info: PlainInfo
+) -> CatalogEntry {
+    CatalogEntry {
+        id: id.clone(),
+        name: name.clone(),
+        category: category.clone(),
+        status: "implemented",
+        tier: "core",
+        plugin: false,
+        mandatory: true,
+        default_selected: true,
+        disableable: false,
+        dependencies: dependencies.clone(),
+        permissions: [],
+        capabilities: capabilities.clone(),
+        version: "0.1.0",
+        sip_version: "0.1.0",
+        description: description.clone(),
+        verticals: ["all"],
+        tags: tags.clone(),
+        plain_name: info.plain_name.clone(),
+        what_it_helps_you_do: info.what_it_helps_you_do.clone(),
+        benefits: info.benefits.clone(),
+        typical_for: info.typical_for.clone(),
+        when_to_turn_on: info.when_to_turn_on.clone(),
+        when_off: info.when_off.clone(),
+        setup_effort: info.setup_effort.clone()
+    }
+}
+
+priv fn plugin_entry(
+    id: str,
+    name: str,
+    category: str,
+    status: str,
+    tier: str,
+    default_selected: bool,
+    dependencies: Vec<str>,
+    permissions: Vec<str>,
+    capabilities: Vec<str>,
+    description: str,
+    verticals: Vec<str>,
+    tags: Vec<str>,
+    info: PlainInfo
+) -> CatalogEntry {
+    CatalogEntry {
+        id: id.clone(),
+        name: name.clone(),
+        category: category.clone(),
+        status: status.clone(),
+        tier: tier.clone(),
+        plugin: true,
+        mandatory: false,
+        default_selected,
+        disableable: true,
+        dependencies: dependencies.clone(),
+        permissions: permissions.clone(),
+        capabilities: capabilities.clone(),
+        version: "0.1.0",
+        sip_version: "0.1.0",
+        description: description.clone(),
+        verticals: verticals.clone(),
+        tags: tags.clone(),
+        plain_name: info.plain_name.clone(),
+        what_it_helps_you_do: info.what_it_helps_you_do.clone(),
+        benefits: info.benefits.clone(),
+        typical_for: info.typical_for.clone(),
+        when_to_turn_on: info.when_to_turn_on.clone(),
+        when_off: info.when_off.clone(),
+        setup_effort: info.setup_effort.clone()
+    }
+}
+
+pub fn core_entries() -> Vec<CatalogEntry> {
+    [
+        core_entry(
+            "core-sdk", "SIP SDK", "core", [], ["core.sdk"],
+            "Shared types, lifecycle calls, error semantics and native conformance contract.",
+            ["core", "sdk", "mandatory"],
+            plain(
+                "SIP Core Foundation",
+                "The shared building blocks every part of SIP uses to talk to each other safely.",
+                ["Keeps all parts of SIP working together", "Gives every feature the same reliable base"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        core_entry(
+            "core-manifest", "SIP Manifest Reader", "core", ["core-sdk"], ["core.manifest"],
+            "Reads and validates plugin discovery manifests without executing plugin code.",
+            ["core", "manifest", "mandatory"],
+            plain(
+                "SIP Feature Reader",
+                "Checks that each optional feature is described correctly before SIP turns it on.",
+                ["Helps stop broken setups before they start", "Keeps feature details accurate"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        core_entry(
+            "core-plugin-lifecycle", "SIP Plugin Lifecycle", "core",
+            ["core-sdk", "core-kernel"], ["core.lifecycle"],
+            "Validates install, enable, disable, upgrade, rollback, removal and dependency ordering.",
+            ["core", "lifecycle", "mandatory"],
+            plain(
+                "SIP Feature On/Off Rules",
+                "Makes sure features turn on and off in the right order and do not break each other.",
+                ["Safe turning on and off of features", "Protects your setup during updates"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        core_entry(
+            "core-providers", "SIP Provider Configuration", "core", ["core-sdk"], ["core.providers"],
+            "Typed provider settings, precedence, secret references and redacted diagnostics.",
+            ["core", "providers", "mandatory"],
+            plain(
+                "SIP Service Connections",
+                "Keeps outside connections such as email or storage settings safe and clearly separated.",
+                ["Know which outside connections are on", "Keeps passwords and keys hidden from reports"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        core_entry(
+            "core-identity", "SIP Identity and Tenant Policy", "core", ["core-sdk"], ["core.identity"],
+            "Authenticated membership, tenant isolation, roles, grants, revocation and request context.",
+            ["core", "identity", "security", "mandatory"],
+            plain(
+                "SIP Sign-In & Access",
+                "Handles who can sign in and what each person is allowed to see and do.",
+                ["Keeps one customer's records apart from another", "Lets you control staff access", "Removes access quickly when someone leaves"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_IT
+            )
+        ),
+        core_entry(
+            "core-storage", "SIP Storage Provider Contract", "core", ["core-sdk"], ["core.storage"],
+            "Tenant-scoped transactions, record versions, migrations and replaceable persistence adapters.",
+            ["core", "storage", "mandatory"],
+            plain(
+                "SIP Safe Record Keeping",
+                "Saves your records reliably in one place and protects them from accidental overwrites.",
+                ["Your records are saved safely", "Changes can be recovered after mistakes"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_IT
+            )
+        ),
+        core_entry(
+            "core-outbox", "SIP Durable Outbox and Events", "core", ["core-sdk", "core-storage"], ["core.outbox"],
+            "Versioned event envelope, idempotency, retries, replay protection and dead-letter handling.",
+            ["core", "events", "outbox", "mandatory"],
+            plain(
+                "SIP Reliable Updates",
+                "Delivers updates such as reminders and history entries reliably, even after a brief outage.",
+                ["Reminders and updates do not get lost", "Retries safely without doing work twice"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        core_entry(
+            "core-audit", "SIP Audit and Observability", "core", ["core-sdk"], ["core.audit"],
+            "Required event fields, outcome codes, redaction, telemetry and durable audit obligations.",
+            ["core", "audit", "observability", "mandatory"],
+            plain(
+                "SIP Activity Log",
+                "Keeps a safe record of important actions and helps support understand what happened.",
+                ["See who changed what and when", "Support can troubleshoot without seeing private details"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        core_entry(
+            "core-transport", "SIP Transport and API Engine", "core",
+            ["core-sdk", "core-kernel", "core-identity"], ["core.transport"],
+            "Versioned HTTP and CLI dispatch, authorization, error mapping and redacted responses.",
+            ["core", "transport", "api", "mandatory"],
+            plain(
+                "SIP App & Terminal Connection",
+                "Connects the main program safely to the screens and command line tools your team uses.",
+                ["Works with office screens and terminal tools", "Blocks calls from people who should not have access"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_IT
+            )
+        ),
+        core_entry(
+            "core-mcp-gateway", "SIP MCP Gateway", "core",
+            ["core-sdk", "core-kernel", "core-transport"], ["core.mcp_gateway"],
+            "Read-only capability discovery, bounded pagination, evidence links and revocation rechecks.",
+            ["core", "mcp", "agent", "mandatory"],
+            plain(
+                "SIP Assistant Connection",
+                "Lets approved helper tools look up answers while respecting the same access rules as staff.",
+                ["Approved helpers can read only what they should", "Access is checked again on every request"],
+                ["Every business"],
+                "Always on when approved helper tools are connected.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        core_entry(
+            "core-kernel", "SIP Kernel", "core", ["core-sdk", "core-manifest"], ["core.kernel"],
+            "Registry, dependency resolution, conflict quarantine, permission policy and capability dispatch.",
+            ["core", "kernel", "mandatory"],
+            plain(
+                "SIP Core Rules",
+                "The central rules engine that keeps features organized and routes work to the right place.",
+                ["Keeps features from fighting each other", "Routes every request to the right feature"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        core_entry(
+            "core-host", "SIP Host Runtime", "core",
+            ["core-sdk", "core-kernel", "core-manifest", "core-providers", "core-identity",
+             "core-storage", "core-outbox", "core-audit", "core-transport", "core-mcp-gateway",
+             "core-plugin-lifecycle"],
+            ["core.host"],
+            "Host composition, configuration, readiness, health and explicit plugin selection runtime.",
+            ["core", "host", "mandatory"],
+            plain(
+                "SIP Main Program",
+                "Starts SIP with the features you chose and reports whether the system is healthy.",
+                ["Starts your chosen setup reliably", "Tells you clearly when something needs attention"],
+                ["Every business"],
+                "Always on because every setup needs it.",
+                "Cannot be turned off.",
+                SETUP_EFFORT_IT
+            )
+        )
+    ]
+}
+
+pub fn plugin_entries() -> Vec<CatalogEntry> {
+    let service_typical: Vec<str> = [
+        "HVAC & Field Service", "Apartment & Property Maintenance",
+        "Auto & Diesel Repair", "Lawn & Small Engine", "Warehouse & Parts",
+        "Industrial Maintenance"
+    ]
+    [
+        // Currently integrated Blood plugins (implemented, default business tier).
+        plugin_entry(
+            "sip-assets", "SIP Assets", "service", "implemented", "default", true,
+            [], ["asset:read"], ["sip_assets_get"],
+            "Assets and equipment registry with location, hierarchy and lifecycle metadata.",
+            ["field-service", "property-maintenance", "automotive-diesel", "warehouse", "enterprise-industrial"],
+            ["service", "assets", "default-business"],
+            plain(
+                "Equipment & Asset List",
+                "Keep one simple list of every machine, vehicle, tool and piece of equipment you service, with its make, model, serial number and where it lives.",
+                ["Find any piece of equipment in seconds", "See what is due for service at a glance", "Keep serial numbers and service details in one place"],
+                service_typical.clone(),
+                "Turn this on as soon as you want to track the equipment you fix or maintain.",
+                "Turn it off if you only want stock or scheduling and do not want an equipment list yet.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-locations", "SIP Locations", "service", "implemented", "default", true,
+            [], ["asset:read"], ["sip_locations_get"],
+            "Sites, buildings, floors, rooms, zones, bins and service addresses.",
+            ["field-service", "property-maintenance", "warehouse", "enterprise-industrial"],
+            ["service", "locations", "default-business"],
+            plain(
+                "Sites & Service Addresses",
+                "Save the buildings, sites, rooms, zones or bins where equipment and jobs are located.",
+                ["Know exactly where a job or machine is", "Group work by site or building", "Stop guessing which address to send a tech to"],
+                service_typical.clone(),
+                "Turn on when you work at more than one address or want to organize equipment by site.",
+                "Turn off if your whole operation lives in one place and you do not need addresses.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-parts", "SIP Parts", "supply-chain", "implemented", "default", true,
+            [], ["part:read"], ["sip_parts_get"],
+            "Parts catalog, units, manufacturers and replacement references.",
+            ["field-service", "automotive-diesel", "warehouse", "enterprise-industrial"],
+            ["supply-chain", "parts", "default-business"],
+            plain(
+                "Parts List",
+                "Keep a catalog of the parts, filters, belts and supplies you use, with part numbers and supplier details.",
+                ["Look up the right part before a job", "Keep common part numbers handy", "Know what fits which machine"],
+                service_typical.clone(),
+                "Turn on when your team needs a shared parts list.",
+                "Turn off if you do not track parts yet.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-work-orders", "SIP Work Orders", "service", "implemented", "default", true,
+            ["sip-assets"], ["work_order:read"], ["sip_work_orders_get"],
+            "Work orders with canonical statuses, transitions, assignments and history.",
+            ["field-service", "property-maintenance", "automotive-diesel", "enterprise-industrial"],
+            ["service", "work-orders", "default-business"],
+            plain(
+                "Jobs & Work Orders",
+                "Create jobs for repairs, service calls and projects, assign them to staff and track them from open to done.",
+                ["See every open job in one list", "Know who is working on what", "Keep a clear record of completed repairs"],
+                service_typical.clone(),
+                "Turn on when you want a shared list of jobs instead of paper tickets or texts.",
+                "Turn off if your shop only tracks equipment and does not need job tickets.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-schedules", "SIP Schedules", "service", "implemented", "default", true,
+            [], ["schedule:read"], ["sip_schedules_get"],
+            "Preventive maintenance plans, recurring due projection and visit generation.",
+            ["field-service", "property-maintenance", "automotive-diesel", "enterprise-industrial"],
+            ["service", "schedules", "preventive-maintenance", "default-business"],
+            plain(
+                "Repeat Maintenance Planner",
+                "Plan recurring maintenance such as monthly filter changes, annual tune-ups and seasonal checkups, and see what is coming due.",
+                ["Set up repeat visits once and forget them", "See next week's maintenance before it sneaks up", "Stop losing track of annual tune-ups"],
+                service_typical.clone(),
+                "Turn on when you do scheduled maintenance, inspections or repeat service visits.",
+                "Turn off if you only do one-off repairs and never schedule repeat visits.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-inspections", "SIP Inspections", "service", "implemented", "default", true,
+            [], ["inspection:read"], ["sip_inspections_get"],
+            "Versioned checklists with typed responses, required checks and completion history.",
+            ["field-service", "property-maintenance", "automotive-diesel", "enterprise-industrial"],
+            ["service", "inspections", "default-business"],
+            plain(
+                "Checklists & Inspections",
+                "Use simple checklists to record pass/fail checks, readings, notes and photos during a visit or intake.",
+                ["Give every tech the same checklist", "Keep proof of what was checked", "Spot problems before they become callbacks"],
+                service_typical.clone(),
+                "Turn on when you want consistent checklists for inspections, tune-ups or equipment intake.",
+                "Turn off if you do not need checklists or inspection records.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-inventory", "SIP Inventory", "supply-chain", "implemented", "default", true,
+            [], ["inventory:read"], ["sip_inventory_get"],
+            "Stock, lots and serials, movement ledger, balances and reservations.",
+            ["warehouse", "field-service", "automotive-diesel", "enterprise-industrial"],
+            ["supply-chain", "inventory", "default-business"],
+            plain(
+                "Stock & Parts Room",
+                "Track what is in the truck, parts room or warehouse, record stock in and out, and know what to reorder.",
+                ["Know what is on hand before you promise a job", "Record parts used on each job", "See what needs reordering before you run out"],
+                service_typical.clone(),
+                "Turn on when you keep stock of parts or supplies and need to know what is left.",
+                "Turn off if you buy parts job by job and do not keep stock.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-expenses", "SIP Expenses", "finance", "implemented", "default", true,
+            [], ["expense:read"], ["sip_expenses_get"],
+            "Exact money expenses, receipt links, allocations and approval state.",
+            ["property-maintenance", "automotive-diesel", "enterprise-industrial"],
+            ["finance", "expenses", "default-business"],
+            plain(
+                "Job Costs & Receipts",
+                "Record money spent on jobs, attach receipts and keep simple totals for parts, labor and other costs.",
+                ["See what each job really cost", "Keep receipts with the job instead of a shoebox", "Know your costs before you bill a customer"],
+                service_typical.clone(),
+                "Turn on when you want to track job costs, receipts or simple billing totals.",
+                "Turn off if you track costs in another accounting system.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-notifications", "SIP Notifications", "operations", "implemented", "default", true,
+            [], ["notification:read"], ["sip_notifications_get"],
+            "Event subscriptions, audiences, cooldowns and optional delivery adapters.",
+            ["field-service", "property-maintenance", "enterprise-industrial"],
+            ["operations", "notifications", "default-business"],
+            plain(
+                "Customer Reminders & Alerts",
+                "Send reminders and updates when a visit is due, a part arrives or a job is ready, and alert your team about work that needs attention.",
+                ["Remind customers before a visit", "Alert the office when a job is overdue", "Cut down on no-shows and phone tag"],
+                service_typical.clone(),
+                "Turn on when you want automatic reminders for customers or alerts for your team.",
+                "Turn off if you prefer to call customers yourself or do not want alerts.",
+                SETUP_EFFORT_CONNECT
+            )
+        ),
+
+        // In-development first-party plugins. Listed, never enabled by default,
+        // and not selectable until their status is marked implemented.
+        plugin_entry(
+            "sip-field-service", "SIP Field Service", "service", "in_development", "default", false,
+            ["sip-work-orders", "sip-assets", "sip-schedules"],
+            ["field_service:read", "schedule:read"], ["sip_field_service_view"],
+            "Service calls, customer coordination, technician briefings and calendar integration.",
+            ["hvac-field-service", "field-service", "property-maintenance"],
+            ["in-development", "field-service", "scheduling"],
+            plain(
+                "Field Visits & Customer Coordination",
+                "Plan customer visits, gather what each tech needs before leaving, and coordinate confirmations and reschedules.",
+                ["Give techs a clear briefing before each stop", "Confirm visits with customers", "Show upcoming visits on one calendar"],
+                ["HVAC & Field Service", "Apartment & Property Maintenance", "Lawn & Small Engine"],
+                "Turn on when crews visit customer sites and need visit plans and customer confirmations.",
+                "Turn off if you only work at your own shop.",
+                SETUP_EFFORT_CONNECT
+            )
+        ),
+        plugin_entry(
+            "sip-dispatch", "SIP Dispatch", "service", "in_development", "default", false,
+            ["sip-work-orders", "sip-schedules", "sip-field-service"],
+            ["dispatch:read"], ["sip_dispatch_board"],
+            "Dispatcher availability board, candidate ranking and quick assignment workflows.",
+            ["hvac-field-service", "field-service", "property-maintenance"],
+            ["in-development", "dispatch", "availability"],
+            plain(
+                "Daily Dispatch Board",
+                "See who is free, who is busy and who is closest to the next job, then assign or move work with a click.",
+                ["Fill open time slots faster", "See schedule conflicts before they happen", "Answer the phone knowing who can take the call"],
+                ["HVAC & Field Service", "Apartment & Property Maintenance", "Lawn & Small Engine"],
+                "Turn on when a dispatcher or receptionist assigns multiple field staff each day.",
+                "Turn off if the same person schedules their own work.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-activity", "SIP Activity", "service", "in_development", "default", false,
+            ["sip-assets", "sip-work-orders"],
+            ["activity:read"], ["sip_activity_timeline"],
+            "Immutable service history and activity timeline fed by domain events.",
+            ["field-service", "property-maintenance", "automotive-diesel", "enterprise-industrial"],
+            ["in-development", "history", "activity"],
+            plain(
+                "Service History Timeline",
+                "Keep a running history of everything that happened to a machine or job, from calls and notes to parts and inspections.",
+                ["See the full story of a machine in one place", "Stop asking around about past repairs", "Back up warranty or repeat-fix conversations"],
+                service_typical.clone(),
+                "Turn on when you want one timeline of past work for every machine.",
+                "Turn off if work order notes are enough history for you.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-relationships", "SIP Asset Relationships", "service", "in_development", "default", false,
+            ["sip-assets"], ["relationship:read"], ["sip_relationships_graph"],
+            "Typed asset relationships, component identity, dependency traversal and genealogy.",
+            ["enterprise-industrial", "warehouse"],
+            ["in-development", "assets", "relationships"],
+            plain(
+                "Machine Connections",
+                "Show how equipment connects to other equipment, such as a compressor feeding a line or a part belonging to a larger unit.",
+                ["Understand what else is affected when a machine goes down", "Track components inside larger equipment", "Keep replacement history linked to the right unit"],
+                ["Industrial Maintenance", "Warehouse & Parts"],
+                "Turn on when you maintain connected systems or equipment built from smaller parts.",
+                "Turn off if every machine stands on its own.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-knowledge", "SIP Knowledge and SIPmem", "knowledge", "in_development", "optional", false,
+            ["sip-assets"], ["knowledge:read"], ["sip_knowledge_search"],
+            "Document ingestion, SIPmem retrieval, versioning, connectors and grounded evidence.",
+            ["enterprise-industrial", "field-service"],
+            ["in-development", "knowledge", "sipmem", "ai-optional"],
+            plain(
+                "Manuals & Past Fixes Search",
+                "Store manuals, service bulletins and notes in one searchable place so techs can find answers from past jobs.",
+                ["Find the right manual without digging through folders", "Reuse fixes that worked before", "Help new techs learn from past jobs"],
+                ["Industrial Maintenance", "HVAC & Field Service"],
+                "Turn on when your team spends time hunting for manuals or past repair notes.",
+                "Turn off if you keep manuals on paper or in another system.",
+                SETUP_EFFORT_IT
+            )
+        ),
+        plugin_entry(
+            "sip-contracts", "SIP Contracts", "finance", "in_development", "optional", false,
+            ["sip-assets", "sip-work-orders"], ["contract:read"], ["sip_contracts_coverage"],
+            "Service agreements, entitlements, coverage decisions and renewal analytics.",
+            ["enterprise-industrial", "hvac-field-service"],
+            ["in-development", "contracts", "finance"],
+            plain(
+                "Service Agreements",
+                "Track service agreements, what each customer is entitled to and when agreements renew.",
+                ["Know which customers have a service plan", "Check what is covered before a visit", "See renewals before they lapse"],
+                ["HVAC & Field Service", "Industrial Maintenance"],
+                "Turn on when you sell maintenance plans or service agreements.",
+                "Turn off if you only do one-off work.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+        plugin_entry(
+            "sip-billing", "SIP Billing", "finance", "in_development", "optional", false,
+            ["sip-work-orders", "sip-contracts", "sip-expenses"],
+            ["billing:read"], ["sip_billing_ledger"],
+            "Work-order financial ledger, invoice snapshots and accounting export adapters.",
+            ["enterprise-industrial", "field-service"],
+            ["in-development", "billing", "finance"],
+            plain(
+                "Invoices & Billing",
+                "Turn completed jobs into clear invoices, track what is paid and connect job costs to the bill.",
+                ["Bill jobs faster after the work is done", "See what customers still owe", "Keep job costs and invoices together"],
+                ["HVAC & Field Service", "Industrial Maintenance"],
+                "Turn on when you want to create and track invoices from completed work.",
+                "Turn off if you send invoices through another accounting program.",
+                SETUP_EFFORT_IT
+            )
+        ),
+        plugin_entry(
+            "sip-logistics", "SIP Logistics", "supply-chain", "in_development", "optional", false,
+            ["sip-inventory", "sip-assets"],
+            ["logistics:read"], ["sip_logistics_shipments"],
+            "Cargo visibility, mobile assets, shipments and logistics dispatch after inventory.",
+            ["warehouse", "enterprise-industrial"],
+            ["in-development", "logistics", "supply-chain"],
+            plain(
+                "Deliveries & Shipments",
+                "Track parts, equipment and shipments moving between trucks, warehouses and customer sites.",
+                ["Know where a part or machine is in transit", "Plan deliveries around service visits", "Stop losing track of items between locations"],
+                ["Warehouse & Parts", "Industrial Maintenance"],
+                "Turn on when parts or equipment move between sites and you need to follow them.",
+                "Turn off if everything stays in one place.",
+                SETUP_EFFORT_BASIC
+            )
+        ),
+
+        // Planned specialist plugin.
+        plugin_entry(
+            "sip-infrastructure", "SIP Infrastructure", "infrastructure", "planned", "optional", false,
+            ["sip-assets", "sip-inventory"],
+            ["infrastructure:read"], ["sip_infrastructure_view"],
+            "Infrastructure profiles, reconciliation, temporal views, capacity and read-only Redfish.",
+            ["enterprise-industrial", "data-center"],
+            ["planned", "infrastructure", "telemetry"],
+            plain(
+                "Facility & Equipment Monitoring",
+                "Keep a profile of critical facility equipment and compare planned maintenance with what is actually running.",
+                ["See which critical equipment needs attention first", "Spot gaps between maintenance plans and real conditions", "Prepare for capacity and backup needs"],
+                ["Industrial Maintenance"],
+                "Turn on when you manage a large facility or data center and need a bigger-picture equipment view.",
+                "Turn off for small shops or single-site teams.",
+                SETUP_EFFORT_IT
+            )
+        ),
+
+        // Existing web and interface plugins from the reference application.
+        plugin_entry(
+            "sip-core-ui", "SIP Web Console", "interface", "external", "optional", false,
+            ["sip-assets", "sip-work-orders"],
+            ["ui:access"], ["sip_web_console"],
+            "Existing Next.js browser console; external interface plugin outside the native Blood runtime.",
+            ["all"],
+            ["external", "web", "interface", "reference"],
+            plain(
+                "Office Dashboard",
+                "The existing browser workspace for office staff to view and manage day-to-day records.",
+                ["Give office staff a familiar screen for daily work", "Share one view of jobs and equipment across the team", "Use the existing browser tools alongside the new core"],
+                ["Every business"],
+                "Turn on when office staff want the full browser workspace.",
+                "Turn off if you only use terminal or connected helper tools.",
+                SETUP_EFFORT_IT
+            )
+        ),
+        plugin_entry(
+            "sip-migration-studio", "SIP Migration Studio", "interface", "external", "optional", false,
+            ["sip-assets"], ["migration:manage"], ["sip_migration_studio"],
+            "Existing migration workspace and fixture tooling for staged cutover from the reference.",
+            ["all"],
+            ["external", "web", "migration", "interface"],
+            plain(
+                "Data Transfer & Setup Helper",
+                "Existing workspace for moving records from an older system and checking them before going live.",
+                ["Move existing customer and equipment lists in stages", "Check imported records before staff rely on them", "Keep a rollback path during a switch"],
+                ["Every business"],
+                "Turn on when moving from an older system or testing a staged switch.",
+                "Turn off for a brand new setup with no old records to move.",
+                SETUP_EFFORT_IT
+            )
+        ),
+        plugin_entry(
+            "sip-test-bench", "SIP Test Bench", "interface", "external", "optional", false,
+            [], ["test:run"], ["sip_test_bench"],
+            "Existing browser test bench for synthetic workflow and contract checks.",
+            ["all"],
+            ["external", "web", "testing", "interface"],
+            plain(
+                "Workflow Test Bench",
+                "Existing browser workbench for trying sample workflows and checking results before training staff.",
+                ["Try common jobs before staff use them live", "Check changes with sample records", "Train staff in a safe practice space"],
+                ["Every business"],
+                "Turn on when you want a practice space to test workflows.",
+                "Turn off in everyday use to keep the menu simple.",
+                SETUP_EFFORT_IT
+            )
+        ),
+
+        // Implemented optional specialist plugin already present in Blood.
+        plugin_entry(
+            "sip-diagnostics-viewer", "SIP Diagnostics Viewer", "operations", "implemented", "optional", false,
+            [], ["diagnostics:read"], ["sip_diagnostics_view"],
+            "Offline diagnostics bundle viewer with bounded, tenant-scoped terminal and HTML output.",
+            ["all"],
+            ["operations", "observability", "viewer", "optional"],
+            plain(
+                "Support Bundle Viewer",
+                "Opens a saved support file offline so you or your support contact can review what happened without sending live data.",
+                ["Share a safe snapshot with support", "Review recent issues offline", "Keep sensitive details out of the shared file"],
+                ["Every business"],
+                "Turn on when support asks for a saved snapshot or you need offline troubleshooting.",
+                "Turn off if you do not share support snapshots.",
+                SETUP_EFFORT_BASIC
+            )
+        )
+    ]
+}
+
+pub fn catalog() -> Catalog {
+    Catalog {
+        schema_version: CATALOG_SCHEMA_VERSION,
+        sip_version: SIP_VERSION,
+        entries: core_entries()
+    }
+}
+
+pub fn default_catalog() -> Catalog {
+    let entries = core_entries()
+    for entry in plugin_entries() {
+        entries.push(entry.clone())
+    }
+    Catalog {
+        schema_version: CATALOG_SCHEMA_VERSION,
+        sip_version: SIP_VERSION,
+        entries
+    }
+}
+
+pub fn catalog_json() -> str {
+    std.json.encode(default_catalog())
+}
+
+pub fn entry_by_id(cat: Catalog, id: str) -> Option<CatalogEntry> {
+    for entry in cat.entries {
+        if entry.id == id { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+pub fn profiles() -> Vec<Profile> {
+    [
+        Profile {
+            id: "empty-host",
+            name: "Empty / Just Core",
+            description: "Just the core system, offline, with no extra business features turned on.",
+            default_plugins: [],
+            recommended_optional: [],
+            verticals: ["all"],
+            typical_business: "Anyone who wants a clean, safe starting point before choosing features."
+        },
+        Profile {
+            id: "small-service-shop",
+            name: "Small Service Shop",
+            description: "A small repair or trades shop keeping track of equipment, sites, parts, jobs, repeat maintenance and checklists.",
+            default_plugins: [
+                "sip-assets", "sip-locations", "sip-parts", "sip-work-orders",
+                "sip-schedules", "sip-inspections"
+            ],
+            recommended_optional: ["sip-notifications", "sip-expenses"],
+            verticals: ["small-business", "trades", "field-service"],
+            typical_business: "Owner-operated repair shops and small service teams."
+        },
+        Profile {
+            id: "hvac-field-service",
+            name: "HVAC & Field Service",
+            description: "Heating, cooling, plumbing, electrical and refrigeration teams sending techs on service calls and maintenance visits.",
+            default_plugins: [
+                "sip-assets", "sip-locations", "sip-parts", "sip-work-orders",
+                "sip-schedules", "sip-inspections", "sip-notifications"
+            ],
+            recommended_optional: ["sip-field-service", "sip-dispatch", "sip-contracts"],
+            verticals: ["hvac", "field-service", "trades"],
+            typical_business: "HVAC, plumbing, electrical and refrigeration companies."
+        },
+        Profile {
+            id: "property-maintenance",
+            name: "Apartment & Property Maintenance",
+            description: "Apartment buildings, housing authorities and facilities teams tracking appliances, repair requests, parts, checklists, reminders and job costs.",
+            default_plugins: [
+                "sip-assets", "sip-locations", "sip-parts", "sip-work-orders",
+                "sip-schedules", "sip-inspections", "sip-notifications", "sip-expenses"
+            ],
+            recommended_optional: ["sip-field-service", "sip-dispatch", "sip-contracts"],
+            verticals: ["property-management", "multi-family", "facilities"],
+            typical_business: "Apartment maintenance teams and property managers."
+        },
+        Profile {
+            id: "automotive-diesel",
+            name: "Auto & Diesel Repair",
+            description: "Independent auto shops, dealership service bays, diesel shops and fleet garages tracking vehicles, parts, jobs, maintenance and repair costs.",
+            default_plugins: [
+                "sip-assets", "sip-locations", "sip-parts", "sip-work-orders",
+                "sip-schedules", "sip-inspections", "sip-expenses"
+            ],
+            recommended_optional: ["sip-inventory", "sip-field-service"],
+            verticals: ["automotive", "diesel", "fleet"],
+            typical_business: "Auto repair shops, diesel shops and fleet maintenance garages."
+        },
+        Profile {
+            id: "lawn-small-engine",
+            name: "Lawn & Small Engine",
+            description: "Lawn care crews, grounds teams and small-engine repair shops tracking mowers, trimmers, service visits, parts and checklists.",
+            default_plugins: [
+                "sip-assets", "sip-locations", "sip-parts", "sip-work-orders",
+                "sip-schedules", "sip-inspections"
+            ],
+            recommended_optional: ["sip-notifications", "sip-field-service", "sip-dispatch"],
+            verticals: ["lawn-care", "grounds", "small-engine"],
+            typical_business: "Lawn care companies, grounds crews and small-engine repair shops."
+        },
+        Profile {
+            id: "warehouse-inventory",
+            name: "Warehouse & Parts",
+            description: "Parts rooms, spare-parts stores, warehouses and equipment rental counters tracking equipment, locations, parts and stock without field scheduling or billing.",
+            default_plugins: ["sip-assets", "sip-locations", "sip-parts", "sip-inventory"],
+            recommended_optional: ["sip-logistics", "sip-relationships"],
+            verticals: ["warehouse", "inventory", "logistics"],
+            typical_business: "Parts rooms, warehouses and equipment rental counters."
+        },
+        Profile {
+            id: "enterprise-industrial",
+            name: "Industrial Maintenance",
+            description: "Multi-site plants, manufacturers, utilities and service groups with equipment, sites, parts, jobs, repeat maintenance, checklists, stock, job costs and reminders turned on.",
+            default_plugins: [
+                "sip-assets", "sip-locations", "sip-parts", "sip-work-orders",
+                "sip-schedules", "sip-inspections", "sip-inventory", "sip-expenses",
+                "sip-notifications"
+            ],
+            recommended_optional: [
+                "sip-contracts", "sip-billing", "sip-knowledge", "sip-infrastructure",
+                "sip-relationships"
+            ],
+            verticals: ["enterprise", "industrial", "manufacturing", "utilities"],
+            typical_business: "Factories, utilities, data centers and multi-site maintenance teams."
+        },
+        Profile {
+            id: "custom",
+            name: "Build My Own",
+            description: "Start from a blank list and add only the features you choose.",
+            default_plugins: [],
+            recommended_optional: [],
+            verticals: ["custom"],
+            typical_business: "Anyone with a setup that does not match a standard business type."
+        }
+    ]
+}
+
+pub fn profile_by_id(id: str) -> Option<Profile> {
+    for profile in profiles() {
+        if profile.id == id { return .Some(profile.clone()) }
+    }
+    .None
+}

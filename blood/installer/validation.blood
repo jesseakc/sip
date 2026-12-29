@@ -1,0 +1,406 @@
+namespace installer
+
+// Catalog and profile validation helpers. These are pure and fail closed:
+// duplicates, unknown dependencies, disableable core entries, hidden defaults
+// for optional or unavailable entries, cycles and missing manifest IDs are all
+// reported with stable codes.
+
+@derive(Eq, std.Json)
+pub struct ValidationIssue {
+    pub code: str
+    pub id: str
+    pub message: str
+}
+
+@derive(Eq, std.Json)
+pub struct ValidationReport {
+    pub valid: bool
+    pub checked: u64
+    pub issues: Vec<ValidationIssue>
+}
+
+pub fn banned_plain_words() -> Vec<str> {
+    [
+        "plugin", "plugins", "manifest", "manifests", "capability", "capabilities",
+        "permission", "permissions", "schema", "schemas", "api", "apis", "mcp",
+        "tenant", "tenants", "rls", "outbox", "outboxes", "migration", "migrations",
+        "webhook", "webhooks", "oidc", "json"
+    ]
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 65 && c <= 90 {
+            bytes.push_byte(c + 32)
+        } else {
+            bytes.push_byte(c)
+        }
+    }
+    bytes.to_str() ?? ""
+}
+
+priv fn banned_token(token: str) -> bool {
+    for word in banned_plain_words() {
+        if token == word { return true }
+    }
+    false
+}
+
+pub fn plain_text_clear(text: str) -> bool {
+    let lowered = ascii_lower(text)
+    let start: u64 = 0
+    let in_word = false
+    for i in 0..lowered.len() {
+        let b = lowered.byte(i)
+        let is_letter = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if is_letter {
+            if !in_word {
+                start = i
+                in_word = true
+            }
+        } else if in_word {
+            if banned_token(lowered[start..i]) { return false }
+            in_word = false
+        }
+    }
+    if in_word {
+        if banned_token(lowered[start..lowered.len()]) { return false }
+    }
+    true
+}
+
+fn nonempty(value: str) -> bool {
+    !value.trim().is_empty()
+}
+
+priv fn token_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+        (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46
+}
+
+priv fn id_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for i in 0..value.len() {
+        if !token_char(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn digits_only(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn version_valid(value: str) -> bool {
+    let parts = value.split(".")
+    if parts.len() != 3 { return false }
+    digits_only(parts[0]) && digits_only(parts[1]) && digits_only(parts[2])
+}
+
+priv fn issue(code: str, id: str, message: str) -> ValidationIssue {
+    ValidationIssue { code: code.clone(), id: id.clone(), message: message.clone() }
+}
+
+priv fn plain_issue_for_entry(entry: CatalogEntry) -> Option<ValidationIssue> {
+    if !nonempty(entry.plain_name) {
+        return .Some(issue("plain_name_missing", entry.id, "plain_name is required"))
+    }
+    if !nonempty(entry.what_it_helps_you_do) {
+        return .Some(issue("plain_help_missing", entry.id, "what_it_helps_you_do is required"))
+    }
+    if entry.benefits.len() < 2 || entry.benefits.len() > 4 {
+        return .Some(issue("plain_benefits_invalid", entry.id, "benefits must contain two to four daily wins"))
+    }
+    for benefit in entry.benefits {
+        if !nonempty(benefit) {
+            return .Some(issue("plain_benefits_invalid", entry.id, "benefit text must not be empty"))
+        }
+    }
+    if entry.typical_for.is_empty() {
+        return .Some(issue("plain_typical_for_missing", entry.id, "typical_for must name trades or business types"))
+    }
+    for trade in entry.typical_for {
+        if !nonempty(trade) {
+            return .Some(issue("plain_typical_for_missing", entry.id, "typical_for text must not be empty"))
+        }
+    }
+    if !nonempty(entry.when_to_turn_on) {
+        return .Some(issue("plain_when_to_turn_on_missing", entry.id, "when_to_turn_on is required"))
+    }
+    if !nonempty(entry.when_off) {
+        return .Some(issue("plain_when_off_missing", entry.id, "when_off is required"))
+    }
+    if !valid_setup_effort(entry.setup_effort) {
+        return .Some(issue("setup_effort_invalid", entry.id, "setup_effort is not a supported plain-language value"))
+    }
+    let clear = plain_text_clear(entry.plain_name) &&
+        plain_text_clear(entry.what_it_helps_you_do) &&
+        plain_text_clear(entry.when_to_turn_on) &&
+        plain_text_clear(entry.when_off) &&
+        plain_text_clear(entry.setup_effort)
+    if clear {
+        for benefit in entry.benefits {
+            if !plain_text_clear(benefit) { clear = false }
+        }
+    }
+    if clear {
+        for trade in entry.typical_for {
+            if !plain_text_clear(trade) { clear = false }
+        }
+    }
+    if !clear {
+        return .Some(issue("plain_language_jargon", entry.id, "plain-language fields must explain terms in everyday words"))
+    }
+    .None
+}
+
+priv fn entry_static_issues(entry: CatalogEntry) -> Vec<ValidationIssue> {
+    let issues: Vec<ValidationIssue> = []
+    if !id_valid(entry.id) {
+        issues.push(issue("invalid_id", entry.id, "id must be a short stable token"))
+    }
+    if !nonempty(entry.name) {
+        issues.push(issue("name_missing", entry.id, "name is required"))
+    }
+    if !nonempty(entry.category) {
+        issues.push(issue("category_missing", entry.id, "category is required"))
+    }
+    if !nonempty(entry.description) {
+        issues.push(issue("description_missing", entry.id, "description is required"))
+    }
+    if !valid_tier(entry.tier) {
+        issues.push(issue("invalid_tier", entry.id, "tier must be core, default or optional"))
+    }
+    if !valid_status(entry.status) {
+        issues.push(issue("invalid_status", entry.id, "status must be implemented, in_development, planned or external"))
+    }
+    if !version_valid(entry.version) {
+        issues.push(issue("invalid_version", entry.id, "version must use major.minor.patch"))
+    }
+    if entry.sip_version != SIP_VERSION {
+        issues.push(issue("invalid_sip_version", entry.id, "sip_version must match the catalog contract"))
+    }
+    if entry.verticals.is_empty() {
+        issues.push(issue("verticals_missing", entry.id, "verticals must not be empty"))
+    }
+    if entry.tags.is_empty() {
+        issues.push(issue("tags_missing", entry.id, "tags must not be empty"))
+    }
+    if entry.tier == "core" {
+        if entry.plugin {
+            issues.push(issue("core_plugin_flag", entry.id, "core components are not plugins"))
+        }
+        if !entry.mandatory {
+            issues.push(issue("core_not_mandatory", entry.id, "core components must be mandatory"))
+        }
+        if entry.disableable {
+            issues.push(issue("core_disableable", entry.id, "core components cannot be disabled"))
+        }
+        if !entry.default_selected {
+            issues.push(issue("core_not_selected", entry.id, "core components are always selected"))
+        }
+        if entry.status != "implemented" {
+            issues.push(issue("core_not_implemented", entry.id, "core components must be implemented"))
+        }
+    } else {
+        if !entry.plugin {
+            issues.push(issue("plugin_flag_missing", entry.id, "entries outside the core tier must be plugins"))
+        }
+        if entry.mandatory {
+            issues.push(issue("plugin_mandatory", entry.id, "plugins cannot be mandatory"))
+        }
+        if !entry.disableable {
+            issues.push(issue("plugin_not_disableable", entry.id, "plugins must be disableable"))
+        }
+    }
+    if (entry.tier == "optional" || entry.status != "implemented") && entry.default_selected {
+        issues.push(issue("invalid_default_selected", entry.id, "optional or unavailable entries must not be enabled by default"))
+    }
+    match plain_issue_for_entry(entry) {
+        .Some(plain_problem) => issues.push(plain_problem),
+        .None => {}
+    }
+    issues
+}
+
+pub fn catalog_issue_count(cat: Catalog) -> u64 {
+    validate_catalog(cat).issues.len()
+}
+
+pub fn validate_catalog(cat: Catalog) -> ValidationReport {
+    let issues: Vec<ValidationIssue> = []
+    if cat.schema_version != CATALOG_SCHEMA_VERSION {
+        issues.push(issue("invalid_schema_version", "catalog", "catalog schema version is not supported"))
+    }
+    if cat.sip_version != SIP_VERSION {
+        issues.push(issue("invalid_sip_version", "catalog", "catalog sip_version is not supported"))
+    }
+    let seen_ids: Vec<str> = []
+    for entry in cat.entries {
+        if seen_ids.contains(entry.id) {
+            issues.push(issue("duplicate_id", entry.id, "catalog id is listed more than once"))
+        } else {
+            seen_ids.push(entry.id.clone())
+        }
+        for problem in entry_static_issues(entry) {
+            issues.push(problem.clone())
+        }
+        for dep in entry.dependencies {
+            if dep == entry.id {
+                issues.push(issue("dependency_self", entry.id, "an entry cannot depend on itself"))
+            } else if !seen_or_catalog(cat, dep) {
+                issues.push(issue("dependency_unknown", entry.id, "dependency is not present in the catalog"))
+            }
+        }
+    }
+    if has_cycle(cat.entries) {
+        issues.push(issue("dependency_cycle", "catalog", "catalog dependencies contain a cycle"))
+    }
+    ValidationReport {
+        valid: issues.is_empty(),
+        checked: cat.entries.len(),
+        issues
+    }
+}
+
+priv fn seen_or_catalog(cat: Catalog, id: str) -> bool {
+    for entry in cat.entries {
+        if entry.id == id { return true }
+    }
+    false
+}
+
+pub fn validate_catalog_with_manifests(
+    cat: Catalog,
+    manifest_ids: Vec<str>
+) -> ValidationReport {
+    let base = validate_catalog(cat)
+    let issues: Vec<ValidationIssue> = []
+    for item in base.issues { issues.push(item.clone()) }
+    let manifest_seen: Vec<str> = []
+    for id in manifest_ids {
+        if manifest_seen.contains(id) {
+            issues.push(issue("manifest_duplicate", id, "manifest id is listed more than once"))
+            continue
+        }
+        manifest_seen.push(id.clone())
+        match entry_by_id(cat, id) {
+            .None => issues.push(issue("manifest_id_missing", id, "implemented plugin manifest id is not represented in the catalog")),
+            .Some(entry) => {
+                if !entry.plugin || entry.mandatory {
+                    issues.push(issue("manifest_not_plugin", id, "manifest id resolves to a core entry instead of a plugin"))
+                }
+                if entry.status != "implemented" {
+                    issues.push(issue("manifest_not_implemented", id, "manifest id is not marked implemented in the catalog"))
+                }
+            }
+        }
+    }
+    ValidationReport {
+        valid: issues.is_empty(),
+        checked: base.checked,
+        issues
+    }
+}
+
+pub fn validate_profiles(cat: Catalog, profs: Vec<Profile>) -> ValidationReport {
+    let issues: Vec<ValidationIssue> = []
+    let seen: Vec<str> = []
+    for profile in profs {
+        if !id_valid(profile.id) || seen.contains(profile.id) {
+            issues.push(issue("profile_id_invalid", profile.id, "profile id must be unique and stable"))
+        } else {
+            seen.push(profile.id.clone())
+        }
+        if !nonempty(profile.name) || !plain_text_clear(profile.name) {
+            issues.push(issue("profile_plain_name_invalid", profile.id, "profile name must use plain everyday words"))
+        }
+        if !nonempty(profile.description) || !plain_text_clear(profile.description) {
+            issues.push(issue("profile_plain_description_invalid", profile.id, "profile description must use plain everyday words"))
+        }
+        if !nonempty(profile.typical_business) || !plain_text_clear(profile.typical_business) {
+            issues.push(issue("profile_typical_business_invalid", profile.id, "profile typical_business must use plain everyday words"))
+        }
+        for vertical in profile.verticals {
+            if !nonempty(vertical) || !plain_text_clear(vertical) {
+                issues.push(issue("profile_verticals_invalid", profile.id, "profile verticals must be plain labels"))
+            }
+        }
+        let defaults: Vec<str> = []
+        for id in profile.default_plugins {
+            defaults.push(id.clone())
+            match entry_by_id(cat, id) {
+                .None => issues.push(issue("profile_default_unknown", profile.id, "default names an id missing from the catalog")),
+                .Some(entry) => {
+                    if !entry.plugin || entry.mandatory {
+                        issues.push(issue("profile_default_not_plugin", profile.id, "default names a core component instead of a plugin"))
+                    }
+                    if entry.status != "implemented" {
+                        issues.push(issue("profile_default_unavailable", profile.id, "default names an unavailable plugin"))
+                    }
+                    if entry.tier != "default" {
+                        issues.push(issue("profile_default_wrong_tier", profile.id, "default names an optional-tier plugin"))
+                    }
+                    if !entry.default_selected {
+                        issues.push(issue("profile_default_not_default", profile.id, "default names a plugin not marked default_selected"))
+                    }
+                }
+            }
+        }
+        for id in profile.default_plugins {
+            match entry_by_id(cat, id) {
+                .Some(entry) => {
+                    for dep in entry.dependencies {
+                        if !defaults.contains(dep) {
+                            issues.push(issue("profile_dependency_missing", profile.id, "profile defaults omit a dependency of a default plugin"))
+                        }
+                    }
+                },
+                .None => {}
+            }
+        }
+        for id in profile.recommended_optional {
+            if entry_by_id(cat, id).is_none() {
+                issues.push(issue("profile_recommendation_unknown", profile.id, "recommended extra is not in the catalog"))
+            }
+        }
+    }
+    ValidationReport {
+        valid: issues.is_empty(),
+        checked: profs.len(),
+        issues
+    }
+}
+
+priv fn remaining_after_topo(entries: Vec<CatalogEntry>) -> Vec<str> {
+    let ordered: Vec<str> = []
+    let ids: Vec<str> = []
+    for entry in entries { ids.push(entry.id.clone()) }
+    for _ in 0..entries.len() {
+        let before = ordered.len()
+        for entry in entries {
+            if ordered.contains(entry.id) { continue }
+            let ready = true
+            for dep in entry.dependencies {
+                if ids.contains(dep) && !ordered.contains(dep) { ready = false }
+            }
+            if ready { ordered.push(entry.id.clone()) }
+        }
+        if ordered.len() == before { break }
+    }
+    let left: Vec<str> = []
+    for id in ids {
+        if !ordered.contains(id) { left.push(id.clone()) }
+    }
+    left
+}
+
+pub fn has_cycle(entries: Vec<CatalogEntry>) -> bool {
+    !remaining_after_topo(entries).is_empty()
+}

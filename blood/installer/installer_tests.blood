@@ -1,0 +1,620 @@
+namespace installer
+
+// Native tests for the plugin catalog, plain-language guidance, profiles,
+// trades-first planner, selection engine, AI step, validation and JSON output.
+
+priv fn manifest_ids() -> Vec<str> {
+    [
+        "sip-assets", "sip-locations", "sip-parts", "sip-work-orders",
+        "sip-schedules", "sip-inspections", "sip-inventory", "sip-expenses",
+        "sip-notifications"
+    ]
+}
+
+priv fn plan_code(result: Result<InstallPlan, PlanError>) -> str {
+    match result {
+        .Ok(_) => "ok",
+        .Err(error) => error.code.clone()
+    }
+}
+
+priv fn report_has(report: ValidationReport, code: str) -> bool {
+    for item in report.issues {
+        if item.code == code { return true }
+    }
+    false
+}
+
+priv fn catalog_with_replacement(cat: Catalog, replacement: CatalogEntry) -> Catalog {
+    let entries: Vec<CatalogEntry> = []
+    for entry in cat.entries {
+        if entry.id == replacement.id {
+            entries.push(replacement.clone())
+        } else {
+            entries.push(entry.clone())
+        }
+    }
+    Catalog {
+        schema_version: cat.schema_version,
+        sip_version: cat.sip_version.clone(),
+        entries
+    }
+}
+
+priv fn catalog_with_extra(cat: Catalog, extra: CatalogEntry) -> Catalog {
+    let entries: Vec<CatalogEntry> = []
+    for entry in cat.entries { entries.push(entry.clone()) }
+    entries.push(extra.clone())
+    Catalog {
+        schema_version: cat.schema_version,
+        sip_version: cat.sip_version.clone(),
+        entries
+    }
+}
+
+priv fn catalog_from(entries: Vec<CatalogEntry>) -> Catalog {
+    Catalog { schema_version: CATALOG_SCHEMA_VERSION, sip_version: SIP_VERSION, entries: entries.clone() }
+}
+
+priv fn base_entry(id: str) -> CatalogEntry {
+    for entry in default_catalog().entries {
+        if entry.id == id { return entry.clone() }
+    }
+    default_catalog().entries[0].clone()
+}
+
+priv fn synthetic_entry(id: str, deps: Vec<str>, tier: str, permissions: Vec<str>, capabilities: Vec<str>) -> CatalogEntry {
+    let entry = base_entry("sip-parts")
+    entry.id = id.clone()
+    entry.name = id.clone()
+    entry.tier = tier.clone()
+    entry.status = "implemented"
+    entry.plugin = true
+    entry.mandatory = false
+    entry.default_selected = false
+    entry.disableable = true
+    entry.dependencies = deps.clone()
+    entry.permissions = permissions.clone()
+    entry.capabilities = capabilities.clone()
+    entry
+}
+
+priv fn index_of(items: Vec<str>, id: str) -> u64 {
+    for i in 0..items.len() {
+        if items[i] == id { return i }
+    }
+    9999
+}
+
+priv fn all_default_plugin_ids() -> Vec<str> {
+    [
+        "sip-assets", "sip-locations", "sip-parts", "sip-work-orders",
+        "sip-schedules", "sip-inspections", "sip-inventory", "sip-expenses",
+        "sip-notifications"
+    ]
+}
+
+test "catalog lists every core component and first-party plugin with plain language" {
+    let cat = default_catalog()
+    let report = validate_catalog(cat)
+    assert report.valid
+    assert report.issues.is_empty()
+    assert report.checked == 34
+
+    let core_ids = [
+        "core-sdk", "core-kernel", "core-host", "core-manifest", "core-providers",
+        "core-identity", "core-storage", "core-outbox", "core-audit",
+        "core-transport", "core-mcp-gateway", "core-plugin-lifecycle"
+    ]
+    for id in core_ids {
+        let .Some(entry) = entry_by_id(cat, id) else { assert false; return }
+        assert entry.tier == "core"
+        assert !entry.plugin && entry.mandatory
+        assert !entry.disableable
+        assert entry.default_selected
+        assert entry.status == "implemented"
+    }
+
+    let implemented = [
+        "sip-assets", "sip-locations", "sip-parts", "sip-work-orders",
+        "sip-schedules", "sip-inspections", "sip-inventory", "sip-expenses",
+        "sip-notifications"
+    ]
+    for id in implemented {
+        let .Some(entry) = entry_by_id(cat, id) else { assert false; return }
+        assert entry.plugin && !entry.mandatory
+        assert entry.status == "implemented"
+        assert entry.tier == "default"
+        assert entry.disableable && entry.default_selected
+    }
+
+    let in_development = [
+        "sip-field-service", "sip-dispatch", "sip-activity", "sip-knowledge",
+        "sip-relationships", "sip-contracts", "sip-billing", "sip-logistics"
+    ]
+    for id in in_development {
+        let .Some(entry) = entry_by_id(cat, id) else { assert false; return }
+        assert entry.status == "in_development"
+        assert !entry.default_selected
+        assert entry.disableable
+    }
+
+    let .Some(infra) = entry_by_id(cat, "sip-infrastructure") else { assert false; return }
+    assert infra.status == "planned" && infra.tier == "optional" && !infra.default_selected
+    for id in ["sip-core-ui", "sip-migration-studio", "sip-test-bench"] {
+        let .Some(entry) = entry_by_id(cat, id) else { assert false; return }
+        assert entry.status == "external"
+        assert entry.tier == "optional"
+        assert !entry.default_selected
+    }
+    let .Some(viewer) = entry_by_id(cat, "sip-diagnostics-viewer") else { assert false; return }
+    assert viewer.status == "implemented" && viewer.tier == "optional" && !viewer.default_selected
+
+    for entry in cat.entries {
+        assert !entry.plain_name.is_empty()
+        assert !entry.what_it_helps_you_do.is_empty()
+        assert entry.benefits.len() >= 2 && entry.benefits.len() <= 4
+        assert !entry.typical_for.is_empty()
+        assert !entry.when_to_turn_on.is_empty()
+        assert !entry.when_off.is_empty()
+        assert valid_setup_effort(entry.setup_effort)
+        assert plain_text_clear(entry.plain_name)
+        assert plain_text_clear(entry.what_it_helps_you_do)
+        assert plain_text_clear(entry.when_to_turn_on)
+        assert plain_text_clear(entry.when_off)
+        for benefit in entry.benefits { assert plain_text_clear(benefit) }
+        for trade in entry.typical_for { assert plain_text_clear(trade) }
+    }
+
+    let covered = validate_catalog_with_manifests(cat, manifest_ids())
+    assert covered.valid
+    let missing = validate_catalog_with_manifests(cat, ["sip-not-a-real-manifest"])
+    assert !missing.valid && report_has(missing, "manifest_id_missing")
+}
+
+test "catalog json file matches embedded machine-readable catalog" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read_text("installer/catalog.json")?
+        let on_disk = std.json.decode<Catalog>(raw)?
+        assert on_disk == default_catalog()
+    }
+}
+
+test "catalog validation rejects malformed entries and hidden defaults" {
+    let cat = default_catalog()
+
+    let duplicate_entries: Vec<CatalogEntry> = []
+    for entry in cat.entries { duplicate_entries.push(entry.clone()) }
+    duplicate_entries.push(base_entry("sip-assets"))
+    let duplicate = validate_catalog(catalog_from(duplicate_entries))
+    assert !duplicate.valid && report_has(duplicate, "duplicate_id")
+
+    let bad_tier_entry = base_entry("sip-parts")
+    bad_tier_entry.tier = "gold"
+    let bad_tier = validate_catalog(catalog_with_replacement(cat, bad_tier_entry))
+    assert !bad_tier.valid && report_has(bad_tier, "invalid_tier")
+
+    let bad_status_entry = base_entry("sip-parts")
+    bad_status_entry.status = "maybe"
+    let bad_status = validate_catalog(catalog_with_replacement(cat, bad_status_entry))
+    assert !bad_status.valid && report_has(bad_status, "invalid_status")
+
+    let unknown_dep = base_entry("sip-parts")
+    unknown_dep.dependencies = ["sip-ghost"]
+    let unknown_dep_report = validate_catalog(catalog_with_replacement(cat, unknown_dep))
+    assert !unknown_dep_report.valid && report_has(unknown_dep_report, "dependency_unknown")
+
+    let disableable_core = base_entry("core-sdk")
+    disableable_core.disableable = true
+    let core_report = validate_catalog(catalog_with_replacement(cat, disableable_core))
+    assert !core_report.valid && report_has(core_report, "core_disableable")
+
+    let optional_default = base_entry("sip-diagnostics-viewer")
+    optional_default.default_selected = true
+    let optional_report = validate_catalog(catalog_with_replacement(cat, optional_default))
+    assert !optional_report.valid && report_has(optional_report, "invalid_default_selected")
+
+    let in_dev_default = base_entry("sip-field-service")
+    in_dev_default.default_selected = true
+    let in_dev_report = validate_catalog(catalog_with_replacement(cat, in_dev_default))
+    assert !in_dev_report.valid && report_has(in_dev_report, "invalid_default_selected")
+
+    let jargon = base_entry("sip-parts")
+    jargon.plain_name = "Parts plugin"
+    let jargon_report = validate_catalog(catalog_with_replacement(cat, jargon))
+    assert !jargon_report.valid && report_has(jargon_report, "plain_language_jargon")
+
+    let weak_benefits = base_entry("sip-parts")
+    weak_benefits.benefits = ["Only one win"]
+    let benefits_report = validate_catalog(catalog_with_replacement(cat, weak_benefits))
+    assert !benefits_report.valid && report_has(benefits_report, "plain_benefits_invalid")
+
+    let cycle_a = synthetic_entry("test-cycle-a", ["test-cycle-b"], "optional", ["a:read"], ["test_a"])
+    let cycle_b = synthetic_entry("test-cycle-b", ["test-cycle-a"], "optional", ["b:read"], ["test_b"])
+    let cycle_report = validate_catalog(catalog_from([cycle_a, cycle_b]))
+    assert !cycle_report.valid && report_has(cycle_report, "dependency_cycle")
+}
+
+test "profiles are plain-language real businesses with valid defaults" {
+    let cat = default_catalog()
+    let profs = profiles()
+    let report = validate_profiles(cat, profs)
+    assert report.valid
+    assert report.issues.is_empty()
+    assert profs.len() == 9
+
+    let expected_names = [
+        "Empty / Just Core", "Small Service Shop", "HVAC & Field Service",
+        "Apartment & Property Maintenance", "Auto & Diesel Repair",
+        "Lawn & Small Engine", "Warehouse & Parts", "Industrial Maintenance",
+        "Build My Own"
+    ]
+    for name in expected_names {
+        let seen = false
+        for profile in profs {
+            if profile.name == name { seen = true }
+        }
+        assert seen
+    }
+    for profile in profs {
+        assert plain_text_clear(profile.name)
+        assert plain_text_clear(profile.description)
+        assert plain_text_clear(profile.typical_business)
+        for vertical in profile.verticals { assert plain_text_clear(vertical) }
+    }
+
+    let empty = plan(request("empty-host"))
+    let .Ok(empty_plan) = empty else { assert false; return }
+    assert empty_plan.selected_core.contains("core-sdk")
+    assert empty_plan.selected_core.contains("core-plugin-lifecycle")
+    assert empty_plan.selected_plugins.is_empty()
+    assert empty_plan.warnings.contains("no_business_plugins_selected")
+
+    let warehouse = plan(request("warehouse-inventory"))
+    let .Ok(warehouse_plan) = warehouse else { assert false; return }
+    assert warehouse_plan.selected_plugins.contains("sip-inventory")
+    assert warehouse_plan.selected_plugins.contains("sip-parts")
+    assert !warehouse_plan.selected_plugins.contains("sip-work-orders")
+    assert !warehouse_plan.selected_plugins.contains("sip-schedules")
+
+    let hvac = plan(request("hvac-field-service"))
+    let .Ok(hvac_plan) = hvac else { assert false; return }
+    assert hvac_plan.selected_plugins.contains("sip-notifications")
+    assert hvac_plan.selected_plugins.contains("sip-schedules")
+
+    let lawn = plan(request("lawn-small-engine"))
+    let .Ok(lawn_plan) = lawn else { assert false; return }
+    assert lawn_plan.profile_name == "Lawn & Small Engine"
+    assert lawn_plan.selected_plugins.contains("sip-parts")
+    assert lawn_plan.selected_plugins.contains("sip-schedules")
+}
+
+test "default business features are selected in dependency order and every one can be turned off" {
+    let enterprise = plan(request("enterprise-industrial"))
+    let .Ok(full) = enterprise else { assert false; return }
+    for id in all_default_plugin_ids() {
+        assert full.selected_plugins.contains(id)
+    }
+    assert index_of(full.selected_plugins, "sip-assets") < index_of(full.selected_plugins, "sip-work-orders")
+    assert !full.ai.enabled && full.ai.skipped && full.ai.code == "ai_skipped"
+    assert full.ai.provider.is_empty() && full.ai.model.is_empty()
+    assert full.dry_run
+    assert index_of(full.dependency_order, "core-sdk") < index_of(full.dependency_order, "core-host")
+    assert full.warnings.contains("ai_skipped")
+    for id in ["sip-field-service", "sip-dispatch", "sip-activity", "sip-knowledge",
+               "sip-relationships", "sip-contracts", "sip-billing", "sip-logistics",
+               "sip-infrastructure", "sip-core-ui", "sip-migration-studio", "sip-test-bench"] {
+        assert !full.selected_plugins.contains(id)
+        assert full.unavailable_plugins.contains(id)
+    }
+
+    let no_inspections = plan(request_with("small-service-shop", ["sip-inspections"], [], ai_skip()))
+    let .Ok(toggled) = no_inspections else { assert false; return }
+    assert !toggled.selected_plugins.contains("sip-inspections")
+    assert toggled.disabled_defaults.contains("sip-inspections")
+    assert toggled.warnings.contains("default_disabled:sip-inspections")
+
+    let all_off = plan(request_with("enterprise-industrial", all_default_plugin_ids(), [], ai_skip()))
+    let .Ok(off_plan) = all_off else { assert false; return }
+    assert off_plan.selected_plugins.is_empty()
+    for id in all_default_plugin_ids() {
+        assert off_plan.disabled_defaults.contains(id)
+    }
+    assert off_plan.warnings.contains("no_business_plugins_selected")
+
+    let assets_only_off = plan(request_with("small-service-shop", ["sip-assets"], [], ai_skip()))
+    assert plan_code(assets_only_off) == "dependency_required"
+
+    let assets_and_jobs_off = plan(request_with("small-service-shop", ["sip-assets", "sip-work-orders"], [], ai_skip()))
+    let .Ok(detached) = assets_and_jobs_off else { assert false; return }
+    assert !detached.selected_plugins.contains("sip-assets")
+    assert !detached.selected_plugins.contains("sip-work-orders")
+
+    let optional_off = plan(request_with("small-service-shop", ["sip-diagnostics-viewer"], [], ai_skip()))
+    assert plan_code(optional_off) == "not_default_selected"
+
+    let conflict = plan(request_with("small-service-shop", ["sip-inspections"], ["sip-inspections"], ai_skip()))
+    assert plan_code(conflict) == "conflicting_toggle"
+
+    let custom = plan(request("custom"))
+    let .Ok(custom_plan) = custom else { assert false; return }
+    assert custom_plan.selected_plugins.is_empty()
+    assert custom_plan.selected_core.contains("core-sdk")
+    assert custom_plan.selected_core.len() == 12
+    assert custom_plan.omitted_optional.contains("sip-diagnostics-viewer")
+    for id in all_default_plugin_ids() {
+        assert custom_plan.disabled_defaults.contains(id)
+    }
+}
+
+test "optional implemented selection resolves dependency closure and rejects bad selections" {
+    let optional_select = plan(request_with("custom", [], ["sip-diagnostics-viewer"], ai_skip()))
+    let .Ok(selected) = optional_select else { assert false; return }
+    assert selected.selected_plugins == ["sip-diagnostics-viewer"]
+    assert !selected.omitted_optional.contains("sip-diagnostics-viewer")
+    assert selected.permissions.contains("diagnostics:read")
+    assert selected.capabilities.contains("sip_diagnostics_view")
+    assert selected.warnings.contains("optional_enabled:sip-diagnostics-viewer")
+    assert selected.contributions.len() == 1
+    assert selected.contributions[0].plain_name == "Support Bundle Viewer"
+
+    let dep_entry = synthetic_entry("test-base", [], "optional", ["base:read"], ["test_base"])
+    let child_entry = synthetic_entry("test-child", ["test-base"], "optional", ["child:read"], ["test_child"])
+    let closure_cat = catalog_from([child_entry, dep_entry])
+    let closure = resolve(closure_cat, profiles(), request_with("custom", [], ["test-child"], ai_skip()))
+    let .Ok(closed) = closure else { assert false; return }
+    assert closed.selected_plugins == ["test-base", "test-child"]
+    assert closed.permissions == ["base:read", "child:read"]
+    assert closed.capabilities == ["test_base", "test_child"]
+    assert closed.dependency_order == ["test-base", "test-child"]
+
+    let child_extra = synthetic_entry("test-child", ["sip-assets"], "optional", ["child:read"], ["test_child"])
+    let disabled_dep_cat = catalog_with_extra(default_catalog(), child_extra)
+    let disabled_dep = resolve(
+        disabled_dep_cat,
+        profiles(),
+        request_with("small-service-shop", ["sip-assets"], ["test-child"], ai_skip())
+    )
+    assert plan_code(disabled_dep) == "dependency_disabled"
+
+    let unknown_enable = plan(request_with("custom", [], ["sip-unknown"], ai_skip()))
+    assert plan_code(unknown_enable) == "unknown_plugin"
+    let unknown_disable = plan(request_with("custom", ["sip-unknown"], [], ai_skip()))
+    assert plan_code(unknown_disable) == "unknown_plugin"
+    let unknown_profile = plan(request("not-a-profile"))
+    assert plan_code(unknown_profile) == "unknown_profile"
+
+    let core_disable = plan(request_with("custom", ["core-sdk"], [], ai_skip()))
+    assert plan_code(core_disable) == "core_immutable"
+    let core_enable = plan(request_with("custom", [], ["core-kernel"], ai_skip()))
+    assert plan_code(core_enable) == "core_immutable"
+
+    let planned = plan(request_with("custom", [], ["sip-infrastructure"], ai_skip()))
+    assert plan_code(planned) == "plugin_planned"
+    let in_dev = plan(request_with("custom", [], ["sip-field-service"], ai_skip()))
+    assert plan_code(in_dev) == "plugin_in_development"
+    let external = plan(request_with("custom", [], ["sip-core-ui"], ai_skip()))
+    assert plan_code(external) == "plugin_external"
+
+    let cycle_a = synthetic_entry("test-cycle-a", ["test-cycle-b"], "optional", ["a:read"], ["test_a"])
+    let cycle_b = synthetic_entry("test-cycle-b", ["test-cycle-a"], "optional", ["b:read"], ["test_b"])
+    let cycle = resolve(catalog_from([cycle_a, cycle_b]), profiles(), request_with("custom", [], ["test-cycle-a"], ai_skip()))
+    assert plan_code(cycle) == "dependency_cycle"
+
+    let duplicate_disable = plan(request_with("small-service-shop", ["sip-inspections", "sip-inspections"], [], ai_skip()))
+    assert plan_code(duplicate_disable) == "duplicate_toggle"
+}
+
+test "dry run plan encoding is deterministic and idempotent" {
+    let selection = request_with(
+        "hvac-field-service",
+        ["sip-inspections"],
+        ["sip-diagnostics-viewer"],
+        ai_skip()
+    )
+    let first = plan(selection.clone())
+    let second = plan(selection.clone())
+    let third = dry_run(selection.clone())
+    let .Ok(one) = first else { assert false; return }
+    let .Ok(two) = second else { assert false; return }
+    let .Ok(three) = third else { assert false; return }
+    assert one == two && two == three
+    let encoded_one = std.json.encode(one)
+    let encoded_two = std.json.encode(two)
+    assert encoded_one == encoded_two
+    let json_result = plan_json(selection.clone())
+    let .Ok(json_text) = json_result else { assert false; return }
+    assert json_text == encoded_one
+    assert json_text.contains("\"dry_run\":true")
+    assert json_text.contains("\"profile\":\"hvac-field-service\"")
+
+    let round_trip = std.json.decode<InstallPlan>(json_text)?
+    assert round_trip == one
+
+    let reordered = request_with(
+        "small-service-shop",
+        ["sip-inspections", "sip-parts"],
+        [],
+        ai_skip()
+    )
+    let swapped = request_with(
+        "small-service-shop",
+        ["sip-parts", "sip-inspections"],
+        [],
+        ai_skip()
+    )
+    let r1 = plan(reordered)
+    let r2 = plan(swapped)
+    let .Ok(p1) = r1 else { assert false; return }
+    let .Ok(p2) = r2 else { assert false; return }
+    assert std.json.encode(p1) == std.json.encode(p2)
+}
+
+test "AI setup skips explicitly, requires complete explicit config and redacts failures" {
+    let skipped_plan = plan(request("custom"))
+    let .Ok(skipped) = skipped_plan else { assert false; return }
+    assert !skipped.ai.enabled && skipped.ai.skipped
+    assert skipped.ai.code == "ai_skipped"
+    assert skipped.ai.provider_profile.is_empty()
+    assert skipped.ai.provider.is_empty()
+    assert skipped.ai.model.is_empty()
+    assert skipped.ai.secret_ref.is_empty()
+    assert !skipped.ai.probe_ready
+    assert skipped.ai.errors.is_empty()
+    assert skipped.warnings.contains("ai_skipped")
+
+    let incomplete = plan(request_with("custom", [], [], ai_configure("", "", "", "", false)))
+    let .Ok(incomplete_plan) = incomplete else { assert false; return }
+    assert !incomplete_plan.ai.enabled && !incomplete_plan.ai.skipped
+    assert incomplete_plan.ai.status == "disabled"
+    assert incomplete_plan.ai.code == "ai_profile_missing"
+    assert incomplete_plan.ai.errors == [
+        "ai_profile_missing", "ai_provider_missing", "ai_model_missing",
+        "ai_secret_missing", "ai_probe_not_ready"
+    ]
+    assert incomplete_plan.ai.provider.is_empty() && incomplete_plan.ai.model.is_empty()
+
+    let unready = plan(request_with("custom", [], [], ai_configure(
+        "office-ai", "local", "small-model", "env:SIP_AI_KEY", false
+    )))
+    let .Ok(unready_plan) = unready else { assert false; return }
+    assert !unready_plan.ai.enabled
+    assert unready_plan.ai.code == "ai_probe_not_ready"
+    assert unready_plan.ai.errors == ["ai_probe_not_ready"]
+    assert unready_plan.ai.model.is_empty()
+
+    let bad_secret = ai_configure("office-ai", "local", "small-model", "super-secret-token", true)
+    let bad_plan = plan(request_with("custom", [], [], bad_secret))
+    let .Ok(bad_plan_value) = bad_plan else { assert false; return }
+    assert !bad_plan_value.ai.enabled
+    assert bad_plan_value.ai.code == "ai_secret_invalid"
+    assert bad_plan_value.ai.errors == ["ai_secret_invalid"]
+    let bad_json = plan_json(request_with("custom", [], [], ai_configure(
+        "office-ai", "local", "small-model", "super-secret-token", true
+    )))
+    let .Ok(bad_text) = bad_json else { assert false; return }
+    assert !bad_text.contains("super-secret-token")
+    assert !bad_text.contains("small-model")
+
+    let ready = plan(request_with("custom", [], [], ai_configure(
+        "office-ai", "local", "small-model", "env:SIP_AI_KEY", true
+    )))
+    let .Ok(ready_plan) = ready else { assert false; return }
+    assert ready_plan.ai.enabled && !ready_plan.ai.skipped
+    assert ready_plan.ai.status == "enabled"
+    assert ready_plan.ai.code == "ai_enabled"
+    assert ready_plan.ai.provider_profile == "office-ai"
+    assert ready_plan.ai.provider == "local"
+    assert ready_plan.ai.model == "small-model"
+    assert ready_plan.ai.secret_ref == "env:[REDACTED]"
+    assert ready_plan.ai.probe_ready
+    assert ready_plan.ai.errors.is_empty()
+    let ready_json = plan_json(request_with("custom", [], [], ai_configure(
+        "office-ai", "local", "small-model", "env:SIP_AI_KEY", true
+    )))
+    let .Ok(ready_text) = ready_json else { assert false; return }
+    assert !ready_text.contains("SIP_AI_KEY")
+
+    let file_ref = evaluate_ai(ai_configure(
+        "office-ai", "local", "small-model", "file:/run/secrets/ai-token", true
+    ))
+    assert file_ref.enabled && file_ref.secret_ref == "file:[REDACTED]"
+
+    // AI is never part of mandatory or default selections.
+    let enterprise = plan(request("enterprise-industrial"))
+    let .Ok(enterprise_plan) = enterprise else { assert false; return }
+    assert !enterprise_plan.ai.enabled
+    assert !enterprise_plan.selected_plugins.contains("sip-knowledge")
+    let .Some(knowledge) = entry_by_id(default_catalog(), "sip-knowledge") else { assert false; return }
+    assert knowledge.status == "in_development" && !knowledge.default_selected
+}
+
+test "trades helper maps simple answers to a toggleable plain-language recommendation" {
+    let answers = TradesAnswers {
+        work_type: "hvac",
+        field_staff: 3,
+        repeat_maintenance: true,
+        onsite_visits: true,
+        parts: true,
+        invoices: true,
+        customer_reminders: true
+    }
+    let rec = recommend_for_trades(answers)
+    assert rec.profile == "hvac-field-service"
+    assert rec.profile_name == "HVAC & Field Service"
+    assert plain_text_clear(rec.summary)
+    assert rec.summary.contains("Every feature can be turned on or off")
+    for id in ["sip-assets", "sip-locations", "sip-parts", "sip-work-orders",
+               "sip-schedules", "sip-inspections", "sip-notifications", "sip-expenses"] {
+        assert rec.recommended_plugins.contains(id)
+    }
+    assert !rec.recommended_plugins.contains("sip-field-service")
+    assert rec.suggested_extras.contains("sip-field-service")
+    let rec_plan = plan(rec.request.clone())
+    let .Ok(plan_value) = rec_plan else { assert false; return }
+    assert plan_value.selected_plugins == rec.recommended_plugins
+    assert !plan_value.ai.enabled
+
+    // Recommendation stays toggleable: turning off a recommended feature works.
+    let toggled_request = request_with(
+        rec.profile.clone(),
+        ["sip-inspections"],
+        rec.request.enable.clone(),
+        ai_skip()
+    )
+    let toggled = plan(toggled_request)
+    let .Ok(toggled_plan) = toggled else { assert false; return }
+    assert !toggled_plan.selected_plugins.contains("sip-inspections")
+
+    let auto_answers = TradesAnswers {
+        work_type: "auto",
+        field_staff: 1,
+        repeat_maintenance: false,
+        onsite_visits: false,
+        parts: true,
+        invoices: false,
+        customer_reminders: false
+    }
+    let auto = recommend_for_trades(auto_answers)
+    assert auto.profile == "automotive-diesel"
+    assert auto.profile_name == "Auto & Diesel Repair"
+    assert !auto.recommended_plugins.contains("sip-schedules")
+    assert !auto.recommended_plugins.contains("sip-expenses")
+    assert auto.request.disable.contains("sip-schedules")
+    assert auto.request.disable.contains("sip-expenses")
+    let auto_plan = recommend_plan(auto_answers)
+    let .Ok(auto_plan_value) = auto_plan else { assert false; return }
+    assert auto_plan_value.profile == "automotive-diesel"
+    assert !auto_plan_value.selected_plugins.contains("sip-schedules")
+    assert !auto_plan_value.selected_plugins.contains("sip-expenses")
+    assert auto_plan_value.selected_plugins.contains("sip-work-orders")
+
+    let lawn = recommend_for_trades(TradesAnswers {
+        work_type: "lawn",
+        field_staff: 2,
+        repeat_maintenance: true,
+        onsite_visits: true,
+        parts: true,
+        invoices: false,
+        customer_reminders: true
+    })
+    assert lawn.profile == "lawn-small-engine"
+    assert lawn.profile_name == "Lawn & Small Engine"
+    assert lawn.recommended_plugins.contains("sip-notifications")
+    assert lawn.recommended_plugins.contains("sip-schedules")
+
+    let other = recommend_for_trades(TradesAnswers {
+        work_type: "something-else",
+        field_staff: 0,
+        repeat_maintenance: false,
+        onsite_visits: false,
+        parts: false,
+        invoices: false,
+        customer_reminders: false
+    })
+    assert other.profile == "small-service-shop"
+    assert other.profile_name == "Small Service Shop"
+    assert other.recommended_plugins.contains("sip-work-orders")
+    assert !other.recommended_plugins.contains("sip-parts")
+    assert other.request.disable.contains("sip-parts")
+}

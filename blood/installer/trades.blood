@@ -1,0 +1,169 @@
+namespace installer
+
+// Trades-first helper. Turns simple owner/receptionist answers into a starting
+// setup and an ordinary SelectionRequest, so every recommended feature remains
+// toggleable and no unavailable feature is ever turned on automatically.
+
+@derive(Eq, std.Json)
+pub struct TradesAnswers {
+    pub work_type: str
+    pub field_staff: u64
+    pub repeat_maintenance: bool
+    pub onsite_visits: bool
+    pub parts: bool
+    pub invoices: bool
+    pub customer_reminders: bool
+}
+
+@derive(Eq, std.Json)
+pub struct TradesRecommendation {
+    pub profile: str
+    pub profile_name: str
+    pub summary: str
+    pub recommended_plugins: Vec<str>
+    pub suggested_extras: Vec<str>
+    pub request: SelectionRequest
+}
+
+priv fn lower_work(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 65 && c <= 90 {
+            bytes.push_byte(c + 32)
+        } else {
+            bytes.push_byte(c)
+        }
+    }
+    bytes.to_str() ?? ""
+}
+
+priv fn profile_for_work(work_type: str) -> str {
+    let work = lower_work(work_type.trim())
+    if work == "hvac" || work == "plumbing" || work == "electrical" ||
+        work == "refrigeration" || work == "field-service" || work == "hvac-field-service" {
+        return "hvac-field-service"
+    }
+    if work == "property" || work == "apartment" || work == "facilities" ||
+        work == "property-maintenance" || work == "landlord" {
+        return "property-maintenance"
+    }
+    if work == "auto" || work == "automotive" || work == "diesel" ||
+        work == "fleet" || work == "automotive-diesel" || work == "auto-repair" {
+        return "automotive-diesel"
+    }
+    if work == "lawn" || work == "landscaping" || work == "small-engine" ||
+        work == "grounds" || work == "lawn-small-engine" {
+        return "lawn-small-engine"
+    }
+    if work == "warehouse" || work == "parts" || work == "inventory" ||
+        work == "parts-room" || work == "rental" || work == "warehouse-inventory" {
+        return "warehouse-inventory"
+    }
+    if work == "industrial" || work == "manufacturing" || work == "plant" ||
+        work == "utility" || work == "enterprise" || work == "enterprise-industrial" {
+        return "enterprise-industrial"
+    }
+    "small-service-shop"
+}
+
+priv fn plain_name_for(cat: Catalog, id: str) -> str {
+    match entry_by_id(cat, id) {
+        .Some(entry) => entry.plain_name,
+        .None => id.clone()
+    }
+}
+
+pub fn recommend_for_trades(answers: TradesAnswers) -> TradesRecommendation {
+    let cat = default_catalog()
+    let profile_id = profile_for_work(answers.work_type)
+    let profile = match profile_by_id(profile_id) {
+        .Some(found) => found,
+        .None => profile_by_id("small-service-shop") ?? Profile {
+            id: "small-service-shop",
+            name: "Small Service Shop",
+            description: "",
+            default_plugins: [],
+            recommended_optional: [],
+            verticals: [],
+            typical_business: ""
+        }
+    }
+
+    let chosen: Vec<str> = []
+    for id in profile.default_plugins {
+        let keep = true
+        if id == "sip-schedules" && !answers.repeat_maintenance { keep = false }
+        if id == "sip-parts" && !answers.parts { keep = false }
+        if id == "sip-expenses" && !answers.invoices { keep = false }
+        if id == "sip-notifications" && !answers.customer_reminders { keep = false }
+        if keep { chosen.push(id.clone()) }
+    }
+    if answers.invoices && !chosen.contains("sip-expenses") {
+        chosen.push("sip-expenses")
+    }
+    if answers.customer_reminders && !chosen.contains("sip-notifications") {
+        chosen.push("sip-notifications")
+    }
+
+    let disable: Vec<str> = []
+    for id in profile.default_plugins {
+        if !chosen.contains(id) { disable.push(id.clone()) }
+    }
+    let enable: Vec<str> = []
+    for id in chosen {
+        if !profile.default_plugins.contains(id) { enable.push(id.clone()) }
+    }
+
+    let suggested: Vec<str> = []
+    if answers.onsite_visits || answers.field_staff >= 2 {
+        for id in ["sip-field-service", "sip-dispatch"] {
+            if !chosen.contains(id) && !suggested.contains(id) { suggested.push(id.clone()) }
+        }
+    }
+    if answers.invoices {
+        for id in ["sip-contracts", "sip-billing"] {
+            if !chosen.contains(id) && !suggested.contains(id) { suggested.push(id.clone()) }
+        }
+    }
+    if profile_id == "warehouse-inventory" {
+        if !chosen.contains("sip-logistics") { suggested.push("sip-logistics") }
+    }
+    if profile_id == "enterprise-industrial" {
+        for id in ["sip-relationships", "sip-infrastructure", "sip-knowledge"] {
+            if !chosen.contains(id) && !suggested.contains(id) { suggested.push(id.clone()) }
+        }
+    }
+
+    let request = SelectionRequest {
+        profile: profile_id.clone(),
+        disable,
+        enable,
+        ai: ai_skip()
+    }
+    let recommended: Vec<str> = match plan(request.clone()) {
+        .Ok(value) => value.selected_plugins,
+        .Err(_) => chosen.clone()
+    }
+    let feature_names: Vec<str> = []
+    for id in recommended {
+        let plain = plain_name_for(cat, id)
+        if !feature_names.contains(plain) {
+            feature_names.push(plain)
+        }
+    }
+    let names_text = std.text.join(feature_names, ", ")
+    let summary = "Start with ${profile.name}. Based on your answers we suggest turning on: ${names_text}. Every feature can be turned on or off now or later, so you can remove anything you do not need."
+    TradesRecommendation {
+        profile: profile_id.clone(),
+        profile_name: profile.name.clone(),
+        summary,
+        recommended_plugins: recommended,
+        suggested_extras: suggested,
+        request
+    }
+}
+
+pub fn recommend_plan(answers: TradesAnswers) -> Result<InstallPlan, PlanError> {
+    plan(recommend_for_trades(answers).request)
+}
