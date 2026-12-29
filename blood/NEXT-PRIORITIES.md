@@ -139,6 +139,19 @@ Priority order for the next wave is: finish host-neutral persistence/event/write
 transport contracts, then land the first service and supply-chain plugins on those
 contracts while preserving the empty-host and read-only profiles.
 
+### Product principle: trades-first plain language
+
+The installer, marketplace catalog and feature descriptions must be understandable to a
+blue-collar worker, shop owner, receptionist or maintenance supervisor without technical
+jargon. Every catalog entry needs plain names, what it helps them do, who it is for, what
+happens when it is turned off and how easy setup is; technical details live behind an
+optional "Details for IT" area. Guided setup asks about the work the business does
+(HVAC, apartment maintenance, lawn equipment, auto/diesel, robotics, medical devices,
+industrial maintenance, warehouse) and recommends tools in everyday language. Default
+business tools are pre-selected but always easy to turn off; core components are
+mandatory and never presented as plugins to toggle. See PR #111 for the catalog/installer
+proposal and the `installer` package work.
+
 ### Core
 1. `storage` — tenant-scoped transactional storage contract, local durable
    adapter, record versions, migration checksum/registry and isolation tests.

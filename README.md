@@ -19,6 +19,25 @@ SIP keeps business features in removable plugins around a small, secure host (`S
 
 The same core works at different scales: a small shop can turn on only assets and work orders; a large operator can add inventory, dispatch, contracts, knowledge retrieval, infrastructure/telemetry and enterprise identity.
 
+## Built for people who turn wrenches
+
+SIP should feel obvious to the people doing the work—not just to IT. Setup is designed around plain questions and trade language: **"What work do you do?"**, **"Who goes out on service calls?"**, **"Do you keep parts on the truck?"** The installer then recommends the right tools in everyday words and lets anyone turn a tool off without losing records.
+
+Examples of the plain-language approach:
+
+| Plain name | What it helps you do |
+| --- | --- |
+| **Jobs & Work Orders** | Track a repair from the first customer call to "job done." |
+| **Who's Free? Dispatch Board** | See at a glance who can take the next call and give them the job. |
+| **Schedules** | Set up repeat maintenance so tune-ups, filter changes and service visits are never missed. |
+| **Inspections** | Give technicians simple checklists on a phone or tablet. |
+| **Parts on the Truck** | Know what parts are in the shop or on the truck before promising a repair. |
+| **Service History** | Look up what was fixed, when, and which parts were used. |
+| **Customer Updates** | Send confirmations, reminders and "we're on the way" messages without extra busywork. |
+| **Invoices & Costs** | Turn completed work into charges, invoices and job-cost records. |
+
+Technical details stay available under an optional **Details for IT** area. A technician, receptionist, shop owner or maintenance supervisor should never need to know what a plugin manifest, capability, permission, outbox or migration is to get their job done. See [PR #111](https://github.com/jesseakc/sip/pull/111) for the trades-first catalog and installer design.
+
 ## Key features
 
 ### Service operations and assets
