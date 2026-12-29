@@ -1,0 +1,9 @@
+Package {
+    name: "ai"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "providers", caps: [] }
+        Dep { name: "sdk", caps: [] }
+    ]
+}

@@ -1,0 +1,275 @@
+namespace ai
+
+// Deterministic, offline synthetic provider adapter for tests and offline
+// compositions. It follows only the structured request envelope: untrusted
+// data is never treated as instructions, citations always come from the
+// request source set, tool calls are read-only proposals requiring approval,
+// and every output is bounded by the runtime before it is returned.
+
+pub const SYNTHETIC_ADAPTER_ID: str = "synthetic"
+
+priv fn lower_ascii(text: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn clean_word(part: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn query_words(query: str) -> Vec<str> {
+    let lower = lower_ascii(query).replace("\n", " ").replace("\t", " ")
+    let parts = lower.split(" ")
+    let out: Vec<str> = []
+    for part in parts {
+        let word = clean_word(part)
+        if word.len() >= 2 && !out.contains(word) {
+            out.push(word)
+        }
+    }
+    out
+}
+
+priv fn rerank_score(query: str, text: str, index: u64) -> i64 {
+    let words = query_words(query)
+    let hay = lower_ascii(text)
+    let matched: u64 = 0
+    for word in words {
+        if hay.contains(word) {
+            matched += 1
+        }
+    }
+    let capped = if matched > 999 { 999 } else { matched }
+    let base = (capped * 1000).to_i64()
+    let idx = index.to_i64()
+    base - idx
+}
+
+priv fn synthetic_probe(_profile: ProviderProfile) -> ProbeOutcome {
+    .Ready
+}
+
+pub fn synthetic_generate(
+    request: GenerationRequest,
+    _profile: ProviderProfile,
+    _secret: Option<providers.SecretValue>
+) -> Result<GenerationResponse, AiError> {
+    let instructions: u64 = 0
+    let data_items: u64 = 0
+    for message in request.messages.clone() {
+        match message.trust {
+            .Instruction => { instructions += 1 }
+            .UntrustedData => { data_items += 1 }
+        }
+    }
+    let source_count = request.sources.len()
+    let text = "Synthetic response for ${request.meta.request_id}: $instructions instruction(s), $data_items data item(s), $source_count source(s). Untrusted data was treated as data only."
+    let citations = citations_for_sources(request.sources)
+    let structured: Option<str> = match request.output_schema.clone() {
+        .Some(_) => .Some("{\"synthetic\":true,\"request_id\":\"${request.meta.request_id}\",\"sources\":$source_count}"),
+        .None => .None
+    }
+    let tool_calls: Vec<ToolCall> = []
+    if request.tool_choice == .Required && !request.tools.is_empty() {
+        let tool = request.tools[0]
+        tool_calls.push(ToolCall {
+            call_id: "call_1",
+            tool_name: tool.name.clone(),
+            arguments_json: "{}",
+            requires_approval: true
+        })
+    }
+    let finish: FinishReason = if tool_calls.is_empty() { .Stop } else { .ToolCalls }
+    let structured_bytes = match structured.clone() {
+        .Some(value) => value.len(),
+        .None => 0
+    }
+    let output_tokens = 1 + (text.len() + structured_bytes + tool_calls.len()) / 4
+    let input_tokens = 1 + instructions + data_items + source_count + request.tools.len()
+    .Ok(GenerationResponse {
+        text,
+        structured,
+        tool_calls,
+        citations,
+        usage: TokenUsage { input_tokens, output_tokens },
+        provenance: empty_provenance(),
+        finish,
+        read_only: true,
+        streamed: false
+    })
+}
+
+pub fn synthetic_embed(
+    request: EmbeddingRequest,
+    _profile: ProviderProfile,
+    _secret: Option<providers.SecretValue>
+) -> Result<EmbeddingResponse, AiError> {
+    if request.texts.is_empty() || request.max_dimensions == 0 {
+        return .Err(.InvalidRequest)
+    }
+    let dims = if request.max_dimensions < 4 { request.max_dimensions } else { 4 }
+    let vectors: Vec<Vec<f64>> = []
+    let input_bytes: u64 = 0
+    for text in request.texts.clone() {
+        if text.is_empty() { return .Err(.InvalidRequest) }
+        let sum: u64 = 0
+        for i in 0..text.len() {
+            sum += text.byte(i).to_u64()
+            input_bytes += 1
+        }
+        let vector: Vec<f64> = []
+        for d in 0..dims {
+            let mixed = (sum + d * 7) % 13
+            let value: f64 = mixed.to_f64() / 10.0 - 0.6
+            vector.push(value)
+        }
+        vectors.push(vector)
+    }
+    let output_tokens = vectors.len() * dims
+    let input_tokens = 1 + input_bytes / 4
+    .Ok(EmbeddingResponse {
+        vectors,
+        usage: TokenUsage { input_tokens, output_tokens },
+        provenance: empty_provenance(),
+        read_only: true,
+        streamed: false
+    })
+}
+
+pub fn synthetic_rerank(
+    request: RerankRequest,
+    _profile: ProviderProfile,
+    _secret: Option<providers.SecretValue>
+) -> Result<RerankResponse, AiError> {
+    if request.documents.is_empty() || request.top_k == 0 {
+        return .Err(.InvalidRequest)
+    }
+    let documents = request.documents.clone()
+    let query = request.query.clone()
+    let sources = request.sources.clone()
+    let limit = if request.top_k < documents.len() { request.top_k } else { documents.len() }
+    let selected: Vec<u64> = []
+    let scores: Vec<RerankScore> = []
+    while selected.len() < limit {
+        let have_best = false
+        let best_index: u64 = 0
+        let best_score: i64 = -1000001
+        for i in 0..documents.len() {
+            if selected.contains(i) { continue }
+            let document_text = documents[i].text.clone()
+            let candidate_score = rerank_score(query, document_text, i)
+            if !have_best || candidate_score > best_score {
+                have_best = true
+                best_index = i
+                best_score = candidate_score
+            }
+        }
+        if !have_best { break }
+        selected.push(best_index)
+        let document = documents[best_index].clone()
+        let citation: Option<Citation> = match document.source_id.clone() {
+            .Some(source_id) => match source_kind_for(sources, source_id) {
+                .Some(kind) => .Some(Citation { source_id, kind }),
+                .None => .None
+            },
+            .None => .None
+        }
+        scores.push(RerankScore {
+            document_id: document.document_id.clone(),
+            score: best_score,
+            citation
+        })
+    }
+    let input_tokens = 1 + request.query.len() / 4 + documents.len()
+    let output_tokens = scores.len()
+    .Ok(RerankResponse {
+        scores,
+        usage: TokenUsage { input_tokens, output_tokens },
+        provenance: empty_provenance(),
+        read_only: true,
+        streamed: false
+    })
+}
+
+pub fn synthetic_vision(
+    request: VisionRequest,
+    _profile: ProviderProfile,
+    _secret: Option<providers.SecretValue>
+) -> Result<VisionResponse, AiError> {
+    if request.images.is_empty() || request.messages.is_empty() {
+        return .Err(.InvalidRequest)
+    }
+    let instructions: u64 = 0
+    let data_items: u64 = 0
+    for message in request.messages.clone() {
+        match message.trust {
+            .Instruction => { instructions += 1 }
+            .UntrustedData => { data_items += 1 }
+        }
+    }
+    let image_count = request.images.len()
+    let source_count = request.sources.len()
+    let text = "Synthetic vision summary for ${request.meta.request_id}: $image_count image(s), $instructions instruction(s), $data_items data item(s), $source_count source(s). Image metadata was treated as data only; no action was taken."
+    let citations = citations_for_sources(request.sources)
+    let output_tokens = 1 + text.len() / 4
+    let input_tokens = 1 + instructions + data_items + image_count + source_count
+    .Ok(VisionResponse {
+        text,
+        citations,
+        usage: TokenUsage { input_tokens, output_tokens },
+        provenance: empty_provenance(),
+        read_only: true,
+        streamed: false
+    })
+}
+
+pub fn synthetic_adapter() -> ProviderAdapter {
+    ProviderAdapter {
+        adapter_id: SYNTHETIC_ADAPTER_ID,
+        probe: synthetic_probe,
+        generate: synthetic_generate,
+        embed: synthetic_embed,
+        rerank: synthetic_rerank,
+        vision: synthetic_vision
+    }
+}
+
+// Convenience constructor for tests/offline compositions. The model is always
+// supplied explicitly; there is no built-in default model.
+pub fn synthetic_profile(profile_id: str, model: str) -> ProviderProfile {
+    ProviderProfile {
+        profile_id: profile_id.clone(),
+        adapter_id: SYNTHETIC_ADAPTER_ID,
+        model: model.clone(),
+        capabilities: [.Generation, .Embeddings, .Rerank, .Vision],
+        secret_ref: .None,
+        endpoint: .None,
+        required: false
+    }
+}
+
+pub fn synthetic_tenant(tenant_ref: u64, profile_id: str, budgets: Budgets) -> TenantPolicy {
+    TenantPolicy {
+        tenant_ref,
+        enabled: true,
+        profile_id: .Some(profile_id.clone()),
+        allowed_capabilities: [.Generation, .Embeddings, .Rerank, .Vision],
+        budgets,
+        allow_tools: true
+    }
+}

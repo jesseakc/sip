@@ -1,0 +1,2170 @@
+namespace ai
+
+// AI-first core provider/router contract.
+//
+// Model-agnostic capability contracts (generation, embeddings, reranking and
+// vision) sit above a replaceable ProviderAdapter interface. Selection is
+// explicit per tenant or deployment, disabled by default, with no default
+// model/provider and no implicit cloud fallback. Profiles reference typed
+// secret references and are not operational until their readiness probe passes.
+// Requests/responses are bounded by per-tenant budgets, untrusted data is
+// tagged separately from instructions, tools are read-only proposals that
+// require approval, and every call emits a redacted audit record with trace
+// correlation.
+// See AI.md for scope, placement rationale and limitations.
+
+@derive(Copy, Eq)
+pub enum Capability { Generation, Embeddings, Rerank, Vision }
+
+pub fn capability_text(capability: Capability) -> str {
+    match capability {
+        .Generation => "generation",
+        .Embeddings => "embeddings",
+        .Rerank => "rerank",
+        .Vision => "vision"
+    }
+}
+
+pub fn parse_capability(text: str) -> Option<Capability> {
+    match text {
+        "generation" => .Some(.Generation),
+        "embeddings" => .Some(.Embeddings),
+        "embedding" => .Some(.Embeddings),
+        "rerank" => .Some(.Rerank),
+        "reranking" => .Some(.Rerank),
+        "vision" => .Some(.Vision),
+        _ => .None
+    }
+}
+
+pub fn capability_list_text(items: Vec<Capability>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(capability_text(item))
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum AiError {
+    Disabled,
+    InvalidConfig,
+    InvalidRequest,
+    TenantMismatch,
+    TenantNotEnabled,
+    ProfileNotSelected,
+    ProfileNotFound,
+    AdapterNotFound,
+    CapabilityNotAllowed,
+    UnsupportedCapability,
+    SecretUnresolved,
+    ProbeFailed,
+    ProviderNotOperational,
+    InputTooLarge,
+    OutputTooLarge,
+    BudgetExceeded,
+    RequestBudgetExceeded,
+    TokenBudgetExceeded,
+    UntrustedInstruction,
+    ToolNotAllowed,
+    WriteNotAllowed,
+    StreamingUnsupported,
+    MalformedResponse,
+    CitationInvalid,
+    AdapterFailure,
+    Timeout
+}
+
+// Stable, deterministic machine-readable error codes. No free-form payload or
+// secret material enters an error code.
+pub fn error_code(error: AiError) -> str {
+    match error {
+        .Disabled => "disabled",
+        .InvalidConfig => "invalid_config",
+        .InvalidRequest => "invalid_request",
+        .TenantMismatch => "tenant_mismatch",
+        .TenantNotEnabled => "tenant_not_enabled",
+        .ProfileNotSelected => "profile_not_selected",
+        .ProfileNotFound => "profile_not_found",
+        .AdapterNotFound => "adapter_not_found",
+        .CapabilityNotAllowed => "capability_not_allowed",
+        .UnsupportedCapability => "unsupported_capability",
+        .SecretUnresolved => "secret_unresolved",
+        .ProbeFailed => "probe_failed",
+        .ProviderNotOperational => "provider_not_operational",
+        .InputTooLarge => "input_too_large",
+        .OutputTooLarge => "output_too_large",
+        .BudgetExceeded => "budget_exceeded",
+        .RequestBudgetExceeded => "request_budget_exceeded",
+        .TokenBudgetExceeded => "token_budget_exceeded",
+        .UntrustedInstruction => "untrusted_instruction",
+        .ToolNotAllowed => "tool_not_allowed",
+        .WriteNotAllowed => "write_not_allowed",
+        .StreamingUnsupported => "streaming_unsupported",
+        .MalformedResponse => "malformed_response",
+        .CitationInvalid => "citation_invalid",
+        .AdapterFailure => "adapter_failure",
+        .Timeout => "timeout"
+    }
+}
+
+pub fn error_message(error: AiError) -> str {
+    match error {
+        .Disabled => "AI is disabled by default; enable it explicitly in deployment and tenant policy",
+        .InvalidConfig => "AI configuration or adapter registry is invalid",
+        .InvalidRequest => "AI request is malformed or outside the allowed shape",
+        .TenantMismatch => "request tenant does not match the host-resolved tenant",
+        .TenantNotEnabled => "tenant is not explicitly enabled for AI",
+        .ProfileNotSelected => "no provider profile is explicitly selected for this tenant or deployment",
+        .ProfileNotFound => "selected provider profile is not configured",
+        .AdapterNotFound => "selected profile references a missing adapter",
+        .CapabilityNotAllowed => "capability is not allowed by tenant policy",
+        .UnsupportedCapability => "selected profile does not declare this capability",
+        .SecretUnresolved => "provider secret reference could not be resolved",
+        .ProbeFailed => "provider readiness probe failed; provider is not operational",
+        .ProviderNotOperational => "required provider profile is not operational",
+        .InputTooLarge => "request input exceeds the tenant input byte budget",
+        .OutputTooLarge => "response output exceeds the tenant output byte or item budget",
+        .BudgetExceeded => "request exceeds a configured budget or timeout bound",
+        .RequestBudgetExceeded => "tenant request budget is exhausted",
+        .TokenBudgetExceeded => "tenant or request token budget is exceeded",
+        .UntrustedInstruction => "untrusted data cannot be supplied as an instruction role",
+        .ToolNotAllowed => "tool use is not allowed or references an undeclared tool",
+        .WriteNotAllowed => "write or remediation capability is not allowed; tool calls are proposals only",
+        .StreamingUnsupported => "streaming is not supported in this non-streaming-first contract",
+        .MalformedResponse => "provider adapter returned a malformed or incomplete response",
+        .CitationInvalid => "provider response cited a source outside the bounded authorized source set",
+        .AdapterFailure => "provider adapter failed",
+        .Timeout => "provider adapter timed out before producing a bounded response"
+    }
+}
+
+// ─── Budgets and provider configuration ─────────────────────────────────────
+
+pub const MAX_INPUT_BYTES_LIMIT: u64 = 1048576
+pub const MAX_OUTPUT_BYTES_LIMIT: u64 = 1048576
+pub const MAX_TOKENS_LIMIT: u64 = 1000000
+pub const MAX_REQUESTS_LIMIT: u64 = 1000000
+pub const MAX_TOTAL_TOKENS_LIMIT: u64 = 10000000
+pub const MAX_ITEMS_LIMIT: u64 = 256
+pub const MAX_DIMENSIONS_LIMIT: u64 = 4096
+pub const MAX_TIMEOUT_MS_LIMIT: u64 = 600000
+pub const MAX_AUDIT_RECORDS: u64 = 64
+
+@derive(Copy, Eq)
+pub struct Budgets {
+    pub max_input_bytes: u64
+    pub max_output_bytes: u64
+    pub max_tokens: u64
+    pub max_requests: u64
+    pub max_total_tokens: u64
+    pub max_items: u64
+    pub max_dimensions: u64
+    pub max_timeout_ms: u64
+}
+
+pub fn default_budgets() -> Budgets {
+    Budgets {
+        max_input_bytes: 32768,
+        max_output_bytes: 32768,
+        max_tokens: 2048,
+        max_requests: 1000,
+        max_total_tokens: 100000,
+        max_items: 32,
+        max_dimensions: 256,
+        max_timeout_ms: 30000
+    }
+}
+
+pub fn budgets_valid(budgets: Budgets) -> bool {
+    if budgets.max_input_bytes == 0 || budgets.max_input_bytes > MAX_INPUT_BYTES_LIMIT { return false }
+    if budgets.max_output_bytes == 0 || budgets.max_output_bytes > MAX_OUTPUT_BYTES_LIMIT { return false }
+    if budgets.max_tokens == 0 || budgets.max_tokens > MAX_TOKENS_LIMIT { return false }
+    if budgets.max_requests == 0 || budgets.max_requests > MAX_REQUESTS_LIMIT { return false }
+    if budgets.max_total_tokens == 0 || budgets.max_total_tokens > MAX_TOTAL_TOKENS_LIMIT { return false }
+    if budgets.max_items == 0 || budgets.max_items > MAX_ITEMS_LIMIT { return false }
+    if budgets.max_dimensions == 0 || budgets.max_dimensions > MAX_DIMENSIONS_LIMIT { return false }
+    if budgets.max_timeout_ms == 0 || budgets.max_timeout_ms > MAX_TIMEOUT_MS_LIMIT { return false }
+    true
+}
+
+@derive(Eq)
+pub struct ProviderProfile {
+    pub profile_id: str
+    pub adapter_id: str
+    pub model: str
+    pub capabilities: Vec<Capability>
+    pub secret_ref: Option<providers.SecretReference>
+    pub endpoint: Option<str>
+    pub required: bool
+}
+
+priv fn valid_model_name(model: str) -> bool {
+    if model.is_empty() || model.len() > 128 { return false }
+    for i in 0..model.len() {
+        let b = model.byte(i)
+        if b < 33 || b > 126 { return false }
+    }
+    true
+}
+
+priv fn capabilities_unique(items: Vec<Capability>) -> bool {
+    let seen: Vec<Capability> = []
+    for item in items {
+        if seen.contains(item) { return false }
+        seen.push(item)
+    }
+    true
+}
+
+pub fn profile_valid(profile: ProviderProfile) -> bool {
+    if !sdk.stable_code_valid(profile.profile_id) ||
+        !sdk.stable_code_valid(profile.adapter_id) ||
+        !valid_model_name(profile.model) { return false }
+    if profile.capabilities.is_empty() || !capabilities_unique(profile.capabilities) {
+        return false
+    }
+    match profile.secret_ref.clone() {
+        .Some(reference) => {
+            if !providers.secret_reference_valid(reference) { return false }
+        }
+        .None => {}
+    }
+    match profile.endpoint.clone() {
+        .Some(url) => {
+            if !providers.is_absolute_http_url(url) { return false }
+            if profile.secret_ref.is_none() { return false }
+        }
+        .None => {}
+    }
+    true
+}
+
+@derive(Eq)
+pub struct TenantPolicy {
+    pub tenant_ref: u64
+    pub enabled: bool
+    pub profile_id: Option<str>
+    pub allowed_capabilities: Vec<Capability>
+    pub budgets: Budgets
+    pub allow_tools: bool
+}
+
+pub fn tenant_policy_valid(policy: TenantPolicy) -> bool {
+    if policy.tenant_ref == 0 || !budgets_valid(policy.budgets) { return false }
+    if !capabilities_unique(policy.allowed_capabilities) { return false }
+    match policy.profile_id.clone() {
+        .Some(id) => if !sdk.stable_code_valid(id) { return false },
+        .None => {}
+    }
+    true
+}
+
+@derive(Eq)
+pub struct AiConfig {
+    pub enabled: bool
+    pub profiles: Vec<ProviderProfile>
+    pub deployment_profile: Option<str>
+    pub tenants: Vec<TenantPolicy>
+}
+
+// Disabled by default: no profiles, no deployment selection, no tenants and no
+// default model/provider. Enabling requires an explicit deployment switch plus
+// explicit profile and tenant selection.
+pub fn default_config() -> AiConfig {
+    AiConfig {
+        enabled: false,
+        profiles: [],
+        deployment_profile: .None,
+        tenants: []
+    }
+}
+
+pub fn validate_config(config: AiConfig) -> Vec<str> {
+    let errors: Vec<str> = []
+    let profile_ids: Vec<str> = []
+    for i in 0..config.profiles.len() {
+        let profile = config.profiles[i]
+        if !sdk.stable_code_valid(profile.profile_id) {
+            errors.push("ai.profiles[$i]: invalid profile_id")
+        } else if profile_ids.contains(profile.profile_id) {
+            errors.push("ai.profiles: duplicate profile_id `${profile.profile_id}`")
+        } else {
+            profile_ids.push(profile.profile_id.clone())
+        }
+        if !profile_valid(profile) {
+            errors.push("ai.profiles[$i]: invalid provider profile")
+        }
+    }
+    match config.deployment_profile.clone() {
+        .Some(id) => {
+            if !sdk.stable_code_valid(id) || !profile_ids.contains(id) {
+                errors.push("ai.deployment_profile: selected profile is not configured")
+            }
+        }
+        .None => {}
+    }
+    let tenant_refs: Vec<u64> = []
+    for i in 0..config.tenants.len() {
+        let policy = config.tenants[i]
+        if policy.tenant_ref == 0 {
+            errors.push("ai.tenants[$i]: tenant_ref must be non-zero")
+        } else if tenant_refs.contains(policy.tenant_ref) {
+            errors.push("ai.tenants: duplicate tenant_ref")
+        } else {
+            tenant_refs.push(policy.tenant_ref)
+        }
+        if !budgets_valid(policy.budgets) {
+            errors.push("ai.tenants[$i]: invalid budgets")
+        }
+        if !capabilities_unique(policy.allowed_capabilities) {
+            errors.push("ai.tenants[$i]: duplicate capability")
+        }
+        match policy.profile_id.clone() {
+            .Some(id) => {
+                if !sdk.stable_code_valid(id) || !profile_ids.contains(id) {
+                    errors.push("ai.tenants[$i]: selected profile is not configured")
+                }
+            }
+            .None => {}
+        }
+    }
+    errors
+}
+
+pub fn config_valid(config: AiConfig) -> bool {
+    validate_config(config).is_empty()
+}
+
+// ─── Request metadata, messages, sources and tools ──────────────────────────
+
+@derive(Eq)
+pub struct RequestMeta {
+    pub tenant_ref: u64
+    pub request_id: str
+    pub trace_id: Option<str>
+    pub timeout_ms: u64
+    pub stream: bool
+}
+
+priv fn valid_correlation(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let digit = b >= 48 && b <= 57
+        let sep = b == 45 || b == 95 || b == 46 || b == 58
+        if !alpha && !digit && !sep { return false }
+    }
+    true
+}
+
+pub fn meta_valid(meta: RequestMeta) -> bool {
+    if meta.tenant_ref == 0 || !sdk.stable_code_valid(meta.request_id) { return false }
+    if meta.timeout_ms == 0 { return false }
+    match meta.trace_id.clone() {
+        .Some(value) => if !valid_correlation(value) { return false },
+        .None => {}
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum MessageRole { System, User, Assistant, Tool }
+
+@derive(Copy, Eq)
+pub enum InputTrust { Instruction, UntrustedData }
+
+@derive(Eq)
+pub struct Message {
+    pub role: MessageRole
+    pub trust: InputTrust
+    pub content: str
+    pub source_id: Option<str>
+}
+
+// Untrusted content is data, never instructions. The host must tag externally
+// sourced text as UntrustedData; system instructions and tool results may not
+// carry untrusted instruction authority.
+pub fn message_valid(message: Message) -> Result<(), AiError> {
+    if message.content.is_empty() { return .Err(.InvalidRequest) }
+    match message.role {
+        .System => if message.trust != .Instruction { return .Err(.UntrustedInstruction) },
+        .Tool => if message.trust != .UntrustedData { return .Err(.UntrustedInstruction) },
+        _ => {}
+    }
+    match message.source_id.clone() {
+        .Some(id) => if !sdk.stable_code_valid(id) { return .Err(.InvalidRequest) },
+        .None => {}
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+pub enum SourceKind { Document, Event, Record, Trace, Image }
+
+@derive(Eq)
+pub struct SourceRef {
+    pub source_id: str
+    pub kind: SourceKind
+    pub trust: InputTrust
+}
+
+priv fn sources_valid(sources: Vec<SourceRef>, max_items: u64) -> bool {
+    if sources.len() > max_items { return false }
+    let seen: Vec<str> = []
+    for source in sources {
+        if !sdk.stable_code_valid(source.source_id) || seen.contains(source.source_id) {
+            return false
+        }
+        seen.push(source.source_id.clone())
+    }
+    true
+}
+
+@derive(Eq)
+pub struct Citation {
+    pub source_id: str
+    pub kind: SourceKind
+}
+
+priv fn citations_valid(citations: Vec<Citation>, sources: Vec<SourceRef>, max_items: u64) -> bool {
+    if citations.len() > max_items { return false }
+    let seen: Vec<str> = []
+    for citation in citations {
+        if !sdk.stable_code_valid(citation.source_id) || seen.contains(citation.source_id) {
+            return false
+        }
+        let found = false
+        for source in sources {
+            if source.source_id == citation.source_id {
+                if source.kind != citation.kind { return false }
+                found = true
+            }
+        }
+        if !found { return false }
+        seen.push(citation.source_id.clone())
+    }
+    true
+}
+
+priv fn citations_for_sources(sources: Vec<SourceRef>) -> Vec<Citation> {
+    let out: Vec<Citation> = []
+    for source in sources {
+        out.push(Citation {
+            source_id: source.source_id.clone(),
+            kind: source.kind
+        })
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum ToolEffect { ReadOnly, Mutating, Remediation }
+
+@derive(Eq)
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub effect: ToolEffect
+    pub parameters_json: str
+}
+
+@derive(Copy, Eq)
+pub enum ToolChoice { None, Auto, Required }
+
+@derive(Eq)
+pub struct ToolCall {
+    pub call_id: str
+    pub tool_name: str
+    pub arguments_json: str
+    pub requires_approval: bool
+}
+
+priv fn json_object_valid(text: str) -> bool {
+    if text.is_empty() { return false }
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(value) = parsed else { return false }
+    value.is_object()
+}
+
+priv fn tool_valid(tool: ToolSpec) -> Result<(), AiError> {
+    if !sdk.stable_code_valid(tool.name) || tool.description.is_empty() ||
+        tool.description.len() > 512 { return .Err(.InvalidRequest) }
+    if tool.effect != .ReadOnly { return .Err(.WriteNotAllowed) }
+    if !json_object_valid(tool.parameters_json) { return .Err(.InvalidRequest) }
+    .Ok(())
+}
+
+priv fn tools_valid(tools: Vec<ToolSpec>) -> Result<(), AiError> {
+    let names: Vec<str> = []
+    for tool in tools {
+        if names.contains(tool.name) { return .Err(.InvalidRequest) }
+        names.push(tool.name.clone())
+        match tool_valid(tool) {
+            .Ok(()) => {}
+            .Err(error) => return .Err(error)
+        }
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+pub struct TokenUsage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+}
+
+@derive(Eq)
+pub struct Provenance {
+    pub profile_id: str
+    pub adapter_id: str
+    pub model: str
+    pub request_id: str
+    pub trace_id: Option<str>
+}
+
+pub fn empty_provenance() -> Provenance {
+    Provenance {
+        profile_id: "",
+        adapter_id: "",
+        model: "",
+        request_id: "",
+        trace_id: .None
+    }
+}
+
+priv fn stamp_provenance(profile: ProviderProfile, meta: RequestMeta) -> Provenance {
+    Provenance {
+        profile_id: profile.profile_id.clone(),
+        adapter_id: profile.adapter_id.clone(),
+        model: profile.model.clone(),
+        request_id: meta.request_id.clone(),
+        trace_id: meta.trace_id.clone()
+    }
+}
+
+// ─── Capability request/response contracts ──────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum FinishReason { Stop, Length, ToolCalls }
+
+@derive(Eq)
+pub struct GenerationRequest {
+    pub meta: RequestMeta
+    pub messages: Vec<Message>
+    pub sources: Vec<SourceRef>
+    pub tools: Vec<ToolSpec>
+    pub tool_choice: ToolChoice
+    pub output_schema: Option<str>
+    pub max_output_tokens: u64
+}
+
+@derive(Eq)
+pub struct GenerationResponse {
+    pub text: str
+    pub structured: Option<str>
+    pub tool_calls: Vec<ToolCall>
+    pub citations: Vec<Citation>
+    pub usage: TokenUsage
+    pub provenance: Provenance
+    pub finish: FinishReason
+    pub read_only: bool
+    pub streamed: bool
+}
+
+@derive(Eq)
+pub struct EmbeddingRequest {
+    pub meta: RequestMeta
+    pub texts: Vec<str>
+    pub max_dimensions: u64
+}
+
+pub struct EmbeddingResponse {
+    pub vectors: Vec<Vec<f64>>
+    pub usage: TokenUsage
+    pub provenance: Provenance
+    pub read_only: bool
+    pub streamed: bool
+}
+
+@derive(Eq)
+pub struct RerankDocument {
+    pub document_id: str
+    pub text: str
+    pub source_id: Option<str>
+}
+
+@derive(Eq)
+pub struct RerankRequest {
+    pub meta: RequestMeta
+    pub query: str
+    pub documents: Vec<RerankDocument>
+    pub sources: Vec<SourceRef>
+    pub top_k: u64
+}
+
+@derive(Eq)
+pub struct RerankScore {
+    pub document_id: str
+    pub score: i64
+    pub citation: Option<Citation>
+}
+
+@derive(Eq)
+pub struct RerankResponse {
+    pub scores: Vec<RerankScore>
+    pub usage: TokenUsage
+    pub provenance: Provenance
+    pub read_only: bool
+    pub streamed: bool
+}
+
+@derive(Eq)
+pub struct ImageInput {
+    pub image_id: str
+    pub media_type: str
+    pub byte_len: u64
+    pub alt_text: str
+}
+
+@derive(Eq)
+pub struct VisionRequest {
+    pub meta: RequestMeta
+    pub messages: Vec<Message>
+    pub images: Vec<ImageInput>
+    pub sources: Vec<SourceRef>
+    pub max_output_tokens: u64
+}
+
+@derive(Eq)
+pub struct VisionResponse {
+    pub text: str
+    pub citations: Vec<Citation>
+    pub usage: TokenUsage
+    pub provenance: Provenance
+    pub read_only: bool
+    pub streamed: bool
+}
+
+// ─── Replaceable provider adapter interface ─────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum ProbeOutcome { Ready, Unready }
+
+pub struct ProviderAdapter {
+    pub adapter_id: str
+    pub probe: fn(ProviderProfile) -> ProbeOutcome
+    pub generate: fn(GenerationRequest, ProviderProfile, Option<providers.SecretValue>) -> Result<GenerationResponse, AiError>
+    pub embed: fn(EmbeddingRequest, ProviderProfile, Option<providers.SecretValue>) -> Result<EmbeddingResponse, AiError>
+    pub rerank: fn(RerankRequest, ProviderProfile, Option<providers.SecretValue>) -> Result<RerankResponse, AiError>
+    pub vision: fn(VisionRequest, ProviderProfile, Option<providers.SecretValue>) -> Result<VisionResponse, AiError>
+}
+
+// ─── Runtime state, selection and readiness ─────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum ProfileState { Operational, Failed }
+
+pub fn profile_state_text(state: ProfileState) -> str {
+    match state {
+        .Operational => "operational",
+        .Failed => "failed"
+    }
+}
+
+pub struct ProfileRuntime {
+    pub profile_id: str
+    pub adapter_id: str
+    pub model: str
+    pub capabilities: Vec<Capability>
+    pub endpoint: Option<str>
+    pub secret_ref: Option<str>
+    pub secret_resolved: bool
+    pub probed: bool
+    pub state: ProfileState
+    pub reason: str
+    pub required: bool
+}
+
+@derive(Copy, Eq)
+pub struct TenantUsage {
+    pub tenant_ref: u64
+    pub requests: u64
+    pub tokens: u64
+}
+
+priv struct ResolvedSecret {
+    profile_id: str
+    secret: providers.SecretValue
+}
+
+@derive(Eq, std.Json)
+pub struct AuditRecord {
+    pub schema_version: u64
+    pub tenant_ref: u64
+    pub request_id: str
+    pub trace_id: Option<str>
+    pub capability: str
+    pub profile_id: str
+    pub adapter_id: str
+    pub model: str
+    pub outcome: str
+    pub error_code: str
+    pub input_bytes: u64
+    pub output_bytes: u64
+    pub citations: u64
+    pub tool_calls: u64
+    pub read_only: bool
+}
+
+pub struct AuditHook {
+    pub name: str
+    pub emit: fn(AuditRecord)
+}
+
+pub struct AiRuntime {
+    pub config: AiConfig
+    pub profiles: Vec<ProfileRuntime>
+    pub startup_ok: bool
+    pub config_errors: Vec<str>
+    pub errors: Vec<str>
+    pub warnings: Vec<str>
+    pub usage: Vec<TenantUsage>
+    pub audit: Vec<AuditRecord>
+    priv adapters: Vec<ProviderAdapter>
+    priv secrets: Vec<ResolvedSecret>
+    priv audit_hook: Option<AuditHook>
+}
+
+priv fn find_adapter(adapters: Vec<ProviderAdapter>, adapter_id: str) -> Option<ProviderAdapter> {
+    for adapter in adapters {
+        if adapter.adapter_id == adapter_id { return .Some(adapter.clone()) }
+    }
+    .None
+}
+
+pub fn start(
+    config: AiConfig,
+    secret_provider: providers.SecretProvider,
+    adapters: Vec<ProviderAdapter>
+) -> AiRuntime {
+    start_internal(config, secret_provider, adapters, .None)
+}
+
+pub fn start_with_hook(
+    config: AiConfig,
+    secret_provider: providers.SecretProvider,
+    adapters: Vec<ProviderAdapter>,
+    hook: AuditHook
+) -> AiRuntime {
+    start_internal(config, secret_provider, adapters, .Some(hook.clone()))
+}
+
+priv fn start_internal(
+    config: AiConfig,
+    secret_provider: providers.SecretProvider,
+    adapters: Vec<ProviderAdapter>,
+    hook: Option<AuditHook>
+) -> AiRuntime {
+    let errors = validate_config(config)
+    let warnings: Vec<str> = []
+    let adapter_ids: Vec<str> = []
+    for i in 0..adapters.len() {
+        let adapter_id = adapters[i].adapter_id
+        if !sdk.stable_code_valid(adapter_id) {
+            errors.push("adapters[$i]: invalid adapter_id")
+        } else if adapter_ids.contains(adapter_id) {
+            errors.push("adapters: duplicate adapter_id `${adapter_id}`")
+        } else {
+            adapter_ids.push(adapter_id.clone())
+        }
+    }
+    let config_errors = errors.clone()
+    let profiles: Vec<ProfileRuntime> = []
+    let secrets: Vec<ResolvedSecret> = []
+
+    for i in 0..config.profiles.len() {
+        let profile = config.profiles[i]
+        let redacted_endpoint: Option<str> = match profile.endpoint.clone() {
+            .Some(url) => .Some(providers.redacted_remote_url(url)),
+            .None => .None
+        }
+        let redacted_ref: Option<str> = match profile.secret_ref.clone() {
+            .Some(reference) => .Some(providers.secret_reference_redacted(reference)),
+            .None => .None
+        }
+        let adapter_opt = find_adapter(adapters, profile.adapter_id)
+        let state = ProfileState.Failed
+        let reason = if config.enabled { "adapter_missing" } else { "disabled" }
+        let secret_resolved = if config.enabled { profile.secret_ref.is_none() } else { false }
+        let probed = false
+        if config.enabled && adapter_opt.is_some() {
+            reason = "secret_unresolved"
+            let secret_ok = true
+            match profile.secret_ref.clone() {
+                .Some(reference) => {
+                    match providers.resolve_secret(secret_provider, reference) {
+                        .Resolved { secret } => {
+                            secrets.push(ResolvedSecret {
+                                profile_id: profile.profile_id.clone(),
+                                secret
+                            })
+                            secret_ok = true
+                        }
+                        .Failed { failure } => {
+                            let redacted = match redacted_ref.clone() {
+                                .Some(value) => value,
+                                .None => ""
+                            }
+                            let detail = "ai.profiles.${profile.profile_id}: could not resolve secret reference `$redacted`: ${providers.secret_failure_reason(failure)}"
+                            warnings.push(detail)
+                            secret_ok = false
+                        }
+                    }
+                }
+                .None => {
+                    secret_ok = true
+                }
+            }
+            if secret_ok {
+                secret_resolved = true
+                let .Some(adapter) = adapter_opt.clone() else { continue }
+                let probe_fn = adapter.probe
+                probed = true
+                match probe_fn(profile.clone()) {
+                    .Ready => {
+                        state = .Operational
+                        reason = "ready"
+                    }
+                    .Unready => {
+                        state = .Failed
+                        reason = "probe_failed"
+                    }
+                }
+            } else {
+                secret_resolved = false
+                state = .Failed
+                reason = "secret_unresolved"
+            }
+        }
+        if config.enabled && state == .Failed {
+            if profile.required {
+                errors.push("ai.profiles.${profile.profile_id}: required provider profile failed ($reason)")
+            } else {
+                warnings.push("ai.profiles.${profile.profile_id}: provider profile failed ($reason); unavailable with no fallback")
+            }
+        }
+        profiles.push(ProfileRuntime {
+            profile_id: profile.profile_id.clone(),
+            adapter_id: profile.adapter_id.clone(),
+            model: profile.model.clone(),
+            capabilities: profile.capabilities.clone(),
+            endpoint: redacted_endpoint,
+            secret_ref: redacted_ref,
+            secret_resolved,
+            probed,
+            state,
+            reason,
+            required: profile.required
+        })
+    }
+
+    let startup_ok = errors.is_empty()
+    AiRuntime {
+        config: config.clone(),
+        profiles,
+        startup_ok,
+        config_errors,
+        errors,
+        warnings,
+        usage: [],
+        audit: [],
+        adapters: adapters.clone(),
+        secrets,
+        audit_hook: hook.clone()
+    }
+}
+
+// Explicit escape hatch for a trusted outbound adapter. Reports, diagnostics,
+// audit records and errors never call this or render the secret value.
+pub fn expose_profile_secret(runtime: AiRuntime, profile_id: str) -> Option<providers.SecretValue> {
+    for entry in runtime.secrets {
+        if entry.profile_id == profile_id { return .Some(entry.secret.clone()) }
+    }
+    .None
+}
+
+pub fn profile_operational(runtime: AiRuntime, profile_id: str) -> bool {
+    for profile in runtime.profiles {
+        if profile.profile_id == profile_id { return profile.state == .Operational }
+    }
+    false
+}
+
+priv fn find_tenant_policy(config: AiConfig, tenant_ref: u64) -> Option<TenantPolicy> {
+    for policy in config.tenants {
+        if policy.tenant_ref == tenant_ref { return .Some(policy.clone()) }
+    }
+    .None
+}
+
+priv fn find_profile_config(config: AiConfig, profile_id: str) -> Option<ProviderProfile> {
+    for profile in config.profiles {
+        if profile.profile_id == profile_id { return .Some(profile.clone()) }
+    }
+    .None
+}
+
+priv fn find_profile_runtime(runtime: AiRuntime, profile_id: str) -> Option<ProfileRuntime> {
+    for profile in runtime.profiles {
+        if profile.profile_id == profile_id { return .Some(profile.clone()) }
+    }
+    .None
+}
+
+priv fn selected_profile_id(config: AiConfig, policy: TenantPolicy) -> Option<str> {
+    match policy.profile_id.clone() {
+        .Some(id) => .Some(id),
+        .None => config.deployment_profile.clone()
+    }
+}
+
+priv fn profile_error(reason: str) -> AiError {
+    if reason == "secret_unresolved" { return .SecretUnresolved }
+    if reason == "probe_failed" { return .ProbeFailed }
+    if reason == "adapter_missing" { return .AdapterNotFound }
+    .ProviderNotOperational
+}
+
+priv struct Route {
+    policy: TenantPolicy,
+    profile: ProviderProfile,
+    adapter: ProviderAdapter
+}
+
+priv fn route(
+    runtime: AiRuntime,
+    tenant_ref: u64,
+    meta: RequestMeta,
+    capability: Capability
+) -> Result<Route, AiError> {
+    if !runtime.config.enabled { return .Err(.Disabled) }
+    if !runtime.config_errors.is_empty() { return .Err(.InvalidConfig) }
+    if !runtime.startup_ok { return .Err(.ProviderNotOperational) }
+    if tenant_ref == 0 || !meta_valid(meta) { return .Err(.InvalidRequest) }
+    if meta.tenant_ref != tenant_ref { return .Err(.TenantMismatch) }
+    if meta.stream { return .Err(.StreamingUnsupported) }
+    let .Some(policy) = find_tenant_policy(runtime.config, tenant_ref) else {
+        return .Err(.TenantNotEnabled)
+    }
+    if !policy.enabled { return .Err(.TenantNotEnabled) }
+    let .Some(profile_id) = selected_profile_id(runtime.config, policy) else {
+        return .Err(.ProfileNotSelected)
+    }
+    let .Some(profile) = find_profile_config(runtime.config, profile_id) else {
+        return .Err(.ProfileNotFound)
+    }
+    if !policy.allowed_capabilities.contains(capability) {
+        return .Err(.CapabilityNotAllowed)
+    }
+    if !profile.capabilities.contains(capability) {
+        return .Err(.UnsupportedCapability)
+    }
+    let .Some(profile_rt) = find_profile_runtime(runtime, profile.profile_id) else {
+        return .Err(.ProfileNotFound)
+    }
+    if profile_rt.state != .Operational {
+        return .Err(profile_error(profile_rt.reason))
+    }
+    let .Some(adapter) = find_adapter(runtime.adapters, profile.adapter_id) else {
+        return .Err(.AdapterNotFound)
+    }
+    .Ok(Route { policy, profile, adapter })
+}
+
+// ─── Budget and audit helpers ───────────────────────────────────────────────
+
+priv fn find_usage_index(runtime: AiRuntime, tenant_ref: u64) -> Option<u64> {
+    for i in 0..runtime.usage.len() {
+        if runtime.usage[i].tenant_ref == tenant_ref { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tenant_requests(runtime: AiRuntime, tenant_ref: u64) -> u64 {
+    match find_usage_index(runtime, tenant_ref) {
+        .Some(index) => runtime.usage[index].requests,
+        .None => 0
+    }
+}
+
+priv fn tenant_tokens(runtime: AiRuntime, tenant_ref: u64) -> u64 {
+    match find_usage_index(runtime, tenant_ref) {
+        .Some(index) => runtime.usage[index].tokens,
+        .None => 0
+    }
+}
+
+priv fn check_budgets(
+    runtime: AiRuntime,
+    tenant_ref: u64,
+    budgets: Budgets,
+    timeout_ms: u64,
+    max_output_tokens: u64
+) -> Result<(), AiError> {
+    if timeout_ms == 0 || timeout_ms > budgets.max_timeout_ms { return .Err(.BudgetExceeded) }
+    if max_output_tokens > budgets.max_tokens { return .Err(.TokenBudgetExceeded) }
+    if tenant_requests(runtime, tenant_ref) >= budgets.max_requests {
+        return .Err(.RequestBudgetExceeded)
+    }
+    if tenant_tokens(runtime, tenant_ref) >= budgets.max_total_tokens {
+        return .Err(.TokenBudgetExceeded)
+    }
+    .Ok(())
+}
+
+priv fn check_embedding_budgets(
+    runtime: AiRuntime,
+    tenant_ref: u64,
+    budgets: Budgets,
+    timeout_ms: u64
+) -> Result<(), AiError> {
+    if timeout_ms == 0 || timeout_ms > budgets.max_timeout_ms { return .Err(.BudgetExceeded) }
+    if tenant_requests(runtime, tenant_ref) >= budgets.max_requests {
+        return .Err(.RequestBudgetExceeded)
+    }
+    if tenant_tokens(runtime, tenant_ref) >= budgets.max_total_tokens {
+        return .Err(.TokenBudgetExceeded)
+    }
+    .Ok(())
+}
+
+priv fn bump_requests(mut runtime: AiRuntime, tenant_ref: u64) {
+    match find_usage_index(runtime, tenant_ref) {
+        .Some(index) => {
+            runtime.usage[index].requests += 1
+        }
+        .None => {
+            runtime.usage.push(TenantUsage { tenant_ref, requests: 1, tokens: 0 })
+        }
+    }
+}
+
+priv fn commit_tokens(
+    mut runtime: AiRuntime,
+    tenant_ref: u64,
+    budgets: Budgets,
+    usage: TokenUsage
+) -> Result<(), AiError> {
+    let current = tenant_tokens(runtime, tenant_ref)
+    if current > budgets.max_total_tokens { return .Err(.TokenBudgetExceeded) }
+    let remaining = budgets.max_total_tokens - current
+    if usage.input_tokens > remaining { return .Err(.TokenBudgetExceeded) }
+    if usage.output_tokens > remaining - usage.input_tokens { return .Err(.TokenBudgetExceeded) }
+    let add = usage.input_tokens + usage.output_tokens
+    match find_usage_index(runtime, tenant_ref) {
+        .Some(index) => {
+            runtime.usage[index].tokens += add
+        }
+        .None => {
+            runtime.usage.push(TenantUsage { tenant_ref, requests: 0, tokens: add })
+        }
+    }
+    .Ok(())
+}
+
+priv fn audit_request_id(meta: RequestMeta) -> str {
+    if sdk.stable_code_valid(meta.request_id) { meta.request_id.clone() } else { "invalid" }
+}
+
+priv fn audit_trace_id(meta: RequestMeta) -> Option<str> {
+    match meta.trace_id.clone() {
+        .Some(value) => if valid_correlation(value) { .Some(value) } else { .None },
+        .None => .None
+    }
+}
+
+priv fn record_audit(mut runtime: AiRuntime, record: AuditRecord) {
+    if runtime.audit.len() < MAX_AUDIT_RECORDS {
+        runtime.audit.push(record.clone())
+    }
+    match runtime.audit_hook.clone() {
+        .Some(hook) => {
+            let emit = hook.emit
+            emit(record)
+        }
+        .None => {}
+    }
+}
+
+priv fn failure_audit(
+    mut runtime: AiRuntime,
+    tenant_ref: u64,
+    meta: RequestMeta,
+    capability: Capability,
+    profile_id: str,
+    adapter_id: str,
+    model: str,
+    error: AiError,
+    input_bytes: u64,
+    output_bytes: u64
+) {
+    let record = AuditRecord {
+        schema_version: 1,
+        tenant_ref,
+        request_id: audit_request_id(meta),
+        trace_id: audit_trace_id(meta),
+        capability: capability_text(capability),
+        profile_id: profile_id.clone(),
+        adapter_id: adapter_id.clone(),
+        model: model.clone(),
+        outcome: "error",
+        error_code: error_code(error),
+        input_bytes,
+        output_bytes,
+        citations: 0,
+        tool_calls: 0,
+        read_only: true
+    }
+    record_audit(mut runtime, record)
+}
+
+// ─── Request/response validation ────────────────────────────────────────────
+
+priv fn message_bytes(messages: Vec<Message>) -> Result<u64, AiError> {
+    let total: u64 = 0
+    for message in messages {
+        match message_valid(message) {
+            .Ok(()) => {}
+            .Err(error) => return .Err(error)
+        }
+        if message.content.len() > MAX_INPUT_BYTES_LIMIT { return .Err(.InputTooLarge) }
+        total += message.content.len()
+        match message.source_id.clone() {
+            .Some(id) => total += id.len(),
+            .None => {}
+        }
+    }
+    .Ok(total)
+}
+
+priv fn validate_generation_request(request: GenerationRequest, policy: TenantPolicy) -> Result<u64, AiError> {
+    let budgets = policy.budgets
+    if request.messages.is_empty() || request.messages.len() > budgets.max_items {
+        return .Err(.InvalidRequest)
+    }
+    if request.sources.len() > budgets.max_items ||
+        !sources_valid(request.sources, budgets.max_items) {
+        return .Err(.InvalidRequest)
+    }
+    if request.tools.len() > budgets.max_items { return .Err(.InvalidRequest) }
+    if !request.tools.is_empty() && !policy.allow_tools { return .Err(.ToolNotAllowed) }
+    match tools_valid(request.tools) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    if request.tool_choice == .Required && request.tools.is_empty() {
+        return .Err(.InvalidRequest)
+    }
+    match request.output_schema.clone() {
+        .Some(schema) => {
+            if !json_object_valid(schema) { return .Err(.InvalidRequest) }
+        }
+        .None => {}
+    }
+    if request.max_output_tokens == 0 { return .Err(.InvalidRequest) }
+    if request.max_output_tokens > budgets.max_tokens { return .Err(.TokenBudgetExceeded) }
+    let message_total = match message_bytes(request.messages) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    let total_bytes = message_total
+    for tool in request.tools {
+        let size = tool.name.len() + tool.description.len() + tool.parameters_json.len()
+        total_bytes = match add_bytes(total_bytes, size) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+    }
+    for source in request.sources {
+        total_bytes = match add_bytes(total_bytes, source.source_id.len()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+    }
+    match request.output_schema.clone() {
+        .Some(schema) => {
+            total_bytes = match add_bytes(total_bytes, schema.len()) {
+                .Ok(value) => value,
+                .Err(error) => return .Err(error)
+            }
+        }
+        .None => {}
+    }
+    if total_bytes > budgets.max_input_bytes { return .Err(.InputTooLarge) }
+    .Ok(total_bytes)
+}
+
+priv fn add_bytes(total: u64, add: u64) -> Result<u64, AiError> {
+    if add > MAX_INPUT_BYTES_LIMIT { return .Err(.InputTooLarge) }
+    if total > MAX_INPUT_BYTES_LIMIT - add { return .Err(.InputTooLarge) }
+    .Ok(total + add)
+}
+
+priv fn validate_generation_response(
+    request: GenerationRequest,
+    policy: TenantPolicy,
+    response: GenerationResponse
+) -> Result<u64, AiError> {
+    let budgets = policy.budgets
+    if !response.read_only { return .Err(.WriteNotAllowed) }
+    if response.streamed { return .Err(.StreamingUnsupported) }
+    if !citations_valid(response.citations, request.sources, budgets.max_items) {
+        return .Err(.CitationInvalid)
+    }
+    if response.tool_calls.len() > budgets.max_items { return .Err(.OutputTooLarge) }
+    if response.tool_calls.len() > request.tools.len() { return .Err(.ToolNotAllowed) }
+    if !response.tool_calls.is_empty() && request.tool_choice == .None {
+        return .Err(.ToolNotAllowed)
+    }
+    let seen_calls: Vec<str> = []
+    let tool_bytes: u64 = 0
+    for call in response.tool_calls.clone() {
+        if !sdk.stable_code_valid(call.call_id) || seen_calls.contains(call.call_id.clone()) ||
+            !sdk.stable_code_valid(call.tool_name) { return .Err(.MalformedResponse) }
+        seen_calls.push(call.call_id.clone())
+        let found = false
+        for tool in request.tools {
+            if tool.name == call.tool_name {
+                found = true
+                if tool.effect != .ReadOnly { return .Err(.WriteNotAllowed) }
+            }
+        }
+        if !found { return .Err(.ToolNotAllowed) }
+        if !call.requires_approval { return .Err(.WriteNotAllowed) }
+        if !json_object_valid(call.arguments_json) { return .Err(.MalformedResponse) }
+        if call.arguments_json.len() > budgets.max_output_bytes { return .Err(.OutputTooLarge) }
+        tool_bytes = match add_bytes(tool_bytes, call.arguments_json.len()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+    }
+    match response.structured.clone() {
+        .Some(value) => {
+            if value.is_empty() { return .Err(.MalformedResponse) }
+            let parsed = try std.json.Value.parse(value)
+            let .Ok(_) = parsed else { return .Err(.MalformedResponse) }
+            if value.len() > budgets.max_output_bytes { return .Err(.OutputTooLarge) }
+        }
+        .None => {}
+    }
+    if request.output_schema.is_some() && response.structured.is_none() {
+        return .Err(.MalformedResponse)
+    }
+    if response.text.is_empty() && response.structured.is_none() && response.tool_calls.is_empty() {
+        return .Err(.MalformedResponse)
+    }
+    if response.usage.output_tokens > request.max_output_tokens {
+        return .Err(.TokenBudgetExceeded)
+    }
+    if response.usage.output_tokens > budgets.max_tokens {
+        return .Err(.TokenBudgetExceeded)
+    }
+    let text_bytes = response.text.len()
+    let structured_bytes = match response.structured.clone() {
+        .Some(value) => value.len(),
+        .None => 0
+    }
+    let output_bytes: u64 = 0
+    output_bytes = match add_bytes(output_bytes, text_bytes) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    output_bytes = match add_bytes(output_bytes, structured_bytes) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    output_bytes = match add_bytes(output_bytes, tool_bytes) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    for citation in response.citations {
+        output_bytes = match add_bytes(output_bytes, citation.source_id.len()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+    }
+    if output_bytes > budgets.max_output_bytes { return .Err(.OutputTooLarge) }
+    .Ok(output_bytes)
+}
+
+priv fn validate_embedding_request(request: EmbeddingRequest, policy: TenantPolicy) -> Result<u64, AiError> {
+    let budgets = policy.budgets
+    if request.texts.is_empty() || request.texts.len() > budgets.max_items {
+        return .Err(.InvalidRequest)
+    }
+    if request.max_dimensions == 0 || request.max_dimensions > budgets.max_dimensions {
+        return .Err(.InvalidRequest)
+    }
+    let total: u64 = 0
+    for text in request.texts {
+        if text.is_empty() { return .Err(.InvalidRequest) }
+        if text.len() > MAX_INPUT_BYTES_LIMIT { return .Err(.InputTooLarge) }
+        total = match add_bytes(total, text.len()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+    }
+    if total > budgets.max_input_bytes { return .Err(.InputTooLarge) }
+    .Ok(total)
+}
+
+priv fn validate_embedding_response(
+    request: EmbeddingRequest,
+    policy: TenantPolicy,
+    response: EmbeddingResponse
+) -> Result<(u64, u64), AiError> {
+    let budgets = policy.budgets
+    if !response.read_only { return .Err(.WriteNotAllowed) }
+    if response.streamed { return .Err(.StreamingUnsupported) }
+    if response.vectors.len() != request.texts.len() { return .Err(.MalformedResponse) }
+    let total_values: u64 = 0
+    for vector in response.vectors.clone() {
+        if vector.is_empty() { return .Err(.MalformedResponse) }
+        if vector.len() > request.max_dimensions || vector.len() > budgets.max_dimensions {
+            return .Err(.OutputTooLarge)
+        }
+        total_values = match add_bytes(total_values, vector.len()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+    }
+    let output_bytes = match add_bytes(0, total_values) {
+        .Ok(value) => value * 8,
+        .Err(error) => return .Err(error)
+    }
+    if output_bytes > budgets.max_output_bytes { return .Err(.OutputTooLarge) }
+    if response.usage.output_tokens > budgets.max_tokens { return .Err(.TokenBudgetExceeded) }
+    .Ok((output_bytes, total_values))
+}
+
+priv fn source_kind_for(sources: Vec<SourceRef>, source_id: str) -> Option<SourceKind> {
+    for source in sources {
+        if source.source_id == source_id { return .Some(source.kind) }
+    }
+    .None
+}
+
+priv fn validate_rerank_request(request: RerankRequest, policy: TenantPolicy) -> Result<u64, AiError> {
+    let budgets = policy.budgets
+    if request.query.is_empty() { return .Err(.InvalidRequest) }
+    if request.documents.is_empty() || request.documents.len() > budgets.max_items {
+        return .Err(.InvalidRequest)
+    }
+    if request.top_k == 0 || request.top_k > request.documents.len() {
+        return .Err(.InvalidRequest)
+    }
+    if request.sources.len() > budgets.max_items ||
+        !sources_valid(request.sources, budgets.max_items) {
+        return .Err(.InvalidRequest)
+    }
+    let ids: Vec<str> = []
+    let total: u64 = 0
+    for document in request.documents {
+        if !sdk.stable_code_valid(document.document_id) || ids.contains(document.document_id) ||
+            document.text.is_empty() { return .Err(.InvalidRequest) }
+        ids.push(document.document_id.clone())
+        match document.source_id.clone() {
+            .Some(source_id) => {
+                if !sdk.stable_code_valid(source_id) {
+                    return .Err(.InvalidRequest)
+                }
+                if source_kind_for(request.sources, source_id).is_none() {
+                    return .Err(.InvalidRequest)
+                }
+            }
+            .None => {}
+        }
+        total = match add_bytes(total, document.text.len()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+    }
+    let total = match add_bytes(total, request.query.len()) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    if total > budgets.max_input_bytes { return .Err(.InputTooLarge) }
+    .Ok(total)
+}
+
+priv fn validate_rerank_response(
+    request: RerankRequest,
+    policy: TenantPolicy,
+    response: RerankResponse
+) -> Result<u64, AiError> {
+    let budgets = policy.budgets
+    if !response.read_only { return .Err(.WriteNotAllowed) }
+    if response.streamed { return .Err(.StreamingUnsupported) }
+    if response.scores.is_empty() || response.scores.len() > request.top_k ||
+        response.scores.len() > budgets.max_items { return .Err(.MalformedResponse) }
+    let seen_docs: Vec<str> = []
+    let prev_score: i64 = 1000001
+    let has_prev = false
+    let output_bytes: u64 = 0
+    for score in response.scores.clone() {
+        if !sdk.stable_code_valid(score.document_id) ||
+            seen_docs.contains(score.document_id) { return .Err(.MalformedResponse) }
+        let found = false
+        for document in request.documents {
+            if document.document_id == score.document_id { found = true }
+        }
+        if !found { return .Err(.MalformedResponse) }
+        seen_docs.push(score.document_id.clone())
+        if score.score < -1000000 || score.score > 1000000 { return .Err(.MalformedResponse) }
+        if has_prev && score.score > prev_score { return .Err(.MalformedResponse) }
+        has_prev = true
+        prev_score = score.score
+        output_bytes = match add_bytes(output_bytes, score.document_id.len()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+        match score.citation.clone() {
+            .Some(citation) => {
+                if !citations_valid([citation.clone()], request.sources, budgets.max_items) {
+                    return .Err(.CitationInvalid)
+                }
+                let linked = false
+                for document in request.documents {
+                    if document.document_id == score.document_id {
+                        match document.source_id.clone() {
+                            .Some(id) => if id == citation.source_id { linked = true },
+                            .None => {}
+                        }
+                    }
+                }
+                if !linked { return .Err(.CitationInvalid) }
+                output_bytes = match add_bytes(output_bytes, citation.source_id.len()) {
+                    .Ok(value) => value,
+                    .Err(error) => return .Err(error)
+                }
+            }
+            .None => {}
+        }
+    }
+    if output_bytes > budgets.max_output_bytes { return .Err(.OutputTooLarge) }
+    if response.usage.output_tokens > budgets.max_tokens { return .Err(.TokenBudgetExceeded) }
+    .Ok(output_bytes)
+}
+
+priv fn image_media_type_valid(media_type: str) -> bool {
+    media_type == "image/png" || media_type == "image/jpeg" || media_type == "image/webp"
+}
+
+priv fn validate_vision_request(request: VisionRequest, policy: TenantPolicy) -> Result<u64, AiError> {
+    let budgets = policy.budgets
+    if request.messages.is_empty() || request.messages.len() > budgets.max_items {
+        return .Err(.InvalidRequest)
+    }
+    if request.images.is_empty() || request.images.len() > budgets.max_items {
+        return .Err(.InvalidRequest)
+    }
+    if request.sources.len() > budgets.max_items ||
+        !sources_valid(request.sources, budgets.max_items) {
+        return .Err(.InvalidRequest)
+    }
+    if request.max_output_tokens == 0 { return .Err(.InvalidRequest) }
+    if request.max_output_tokens > budgets.max_tokens { return .Err(.TokenBudgetExceeded) }
+    let message_total = match message_bytes(request.messages) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    let total_bytes = message_total
+    let image_ids: Vec<str> = []
+    for image in request.images {
+        if !sdk.stable_code_valid(image.image_id) || image_ids.contains(image.image_id) ||
+            !image_media_type_valid(image.media_type) || image.byte_len == 0 {
+            return .Err(.InvalidRequest)
+        }
+        image_ids.push(image.image_id.clone())
+        total_bytes = match add_bytes(total_bytes, image.byte_len) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+        total_bytes = match add_bytes(total_bytes, image.alt_text.len()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+    }
+    for source in request.sources {
+        total_bytes = match add_bytes(total_bytes, source.source_id.len()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+    }
+    if total_bytes > budgets.max_input_bytes { return .Err(.InputTooLarge) }
+    .Ok(total_bytes)
+}
+
+priv fn validate_vision_response(
+    request: VisionRequest,
+    policy: TenantPolicy,
+    response: VisionResponse
+) -> Result<u64, AiError> {
+    let budgets = policy.budgets
+    if !response.read_only { return .Err(.WriteNotAllowed) }
+    if response.streamed { return .Err(.StreamingUnsupported) }
+    if response.text.is_empty() { return .Err(.MalformedResponse) }
+    if !citations_valid(response.citations, request.sources, budgets.max_items) {
+        return .Err(.CitationInvalid)
+    }
+    if response.usage.output_tokens > request.max_output_tokens {
+        return .Err(.TokenBudgetExceeded)
+    }
+    if response.usage.output_tokens > budgets.max_tokens {
+        return .Err(.TokenBudgetExceeded)
+    }
+    let output_bytes: u64 = 0
+    output_bytes = match add_bytes(output_bytes, response.text.len()) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    for citation in response.citations {
+        output_bytes = match add_bytes(output_bytes, citation.source_id.len()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+    }
+    if output_bytes > budgets.max_output_bytes { return .Err(.OutputTooLarge) }
+    .Ok(output_bytes)
+}
+
+// ─── Public capability entry points ─────────────────────────────────────────
+
+pub fn generate(
+    mut runtime: AiRuntime,
+    tenant_ref: u64,
+    request: GenerationRequest
+) -> Result<GenerationResponse, AiError> {
+    let meta = request.meta.clone()
+    match route(runtime, tenant_ref, meta, .Generation) {
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Generation, "", "", "", error, 0, 0)
+            .Err(error)
+        }
+        .Ok(selected) => {
+            generate_selected(mut runtime, tenant_ref, request, selected)
+        }
+    }
+}
+
+priv fn generate_selected(
+    mut runtime: AiRuntime,
+    tenant_ref: u64,
+    request: GenerationRequest,
+    selected: Route
+) -> Result<GenerationResponse, AiError> {
+    let meta = request.meta.clone()
+    let profile = selected.profile.clone()
+    let adapter = selected.adapter.clone()
+    let policy = selected.policy.clone()
+    let input_bytes = match validate_generation_request(request, policy) {
+        .Ok(value) => value,
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Generation,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, 0, 0)
+            return .Err(error)
+        }
+    }
+    match check_budgets(runtime, tenant_ref, policy.budgets,
+        request.meta.timeout_ms, request.max_output_tokens) {
+        .Ok(()) => {}
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Generation,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    bump_requests(mut runtime, tenant_ref)
+    let secret = expose_profile_secret(runtime, profile.profile_id)
+    let call = adapter.generate
+    let outcome = call(request.clone(), profile.clone(), secret)
+    let response = match outcome {
+        .Ok(value) => value.clone(),
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Generation,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    let validated = validate_generation_response(request, policy, response)
+    let output_bytes = match validated {
+        .Ok(value) => value,
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Generation,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    response.provenance = stamp_provenance(profile, request.meta)
+    match commit_tokens(mut runtime, tenant_ref, policy.budgets, response.usage) {
+        .Ok(()) => {}
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Generation,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, output_bytes)
+            return .Err(error)
+        }
+    }
+    let record = AuditRecord {
+        schema_version: 1,
+        tenant_ref,
+        request_id: request.meta.request_id.clone(),
+        trace_id: request.meta.trace_id.clone(),
+        capability: capability_text(.Generation),
+        profile_id: profile.profile_id.clone(),
+        adapter_id: adapter.adapter_id.clone(),
+        model: profile.model.clone(),
+        outcome: "ok",
+        error_code: "",
+        input_bytes,
+        output_bytes,
+        citations: response.citations.len(),
+        tool_calls: response.tool_calls.len(),
+        read_only: true
+    }
+    record_audit(mut runtime, record)
+    .Ok(response)
+}
+
+pub fn embed(
+    mut runtime: AiRuntime,
+    tenant_ref: u64,
+    request: EmbeddingRequest
+) -> Result<EmbeddingResponse, AiError> {
+    let meta = request.meta.clone()
+    match route(runtime, tenant_ref, meta, .Embeddings) {
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Embeddings, "", "", "", error, 0, 0)
+            .Err(error)
+        }
+        .Ok(selected) => embed_selected(mut runtime, tenant_ref, request, selected)
+    }
+}
+
+priv fn embed_selected(
+    mut runtime: AiRuntime,
+    tenant_ref: u64,
+    request: EmbeddingRequest,
+    selected: Route
+) -> Result<EmbeddingResponse, AiError> {
+    let meta = request.meta.clone()
+    let profile = selected.profile.clone()
+    let adapter = selected.adapter.clone()
+    let policy = selected.policy.clone()
+    let input_bytes = match validate_embedding_request(request, policy) {
+        .Ok(value) => value,
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Embeddings,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, 0, 0)
+            return .Err(error)
+        }
+    }
+    match check_embedding_budgets(runtime, tenant_ref, policy.budgets, request.meta.timeout_ms) {
+        .Ok(()) => {}
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Embeddings,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    bump_requests(mut runtime, tenant_ref)
+    let secret = expose_profile_secret(runtime, profile.profile_id)
+    let call = adapter.embed
+    let outcome = call(request.clone(), profile.clone(), secret)
+    let response = match outcome {
+        .Ok(value) => value.clone(),
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Embeddings,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    let validated = validate_embedding_response(request, policy, response)
+    let output_bytes = match validated {
+        .Ok(value) => value.0,
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Embeddings,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    response.provenance = stamp_provenance(profile, request.meta)
+    match commit_tokens(mut runtime, tenant_ref, policy.budgets, response.usage) {
+        .Ok(()) => {}
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Embeddings,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, output_bytes)
+            return .Err(error)
+        }
+    }
+    let record = AuditRecord {
+        schema_version: 1,
+        tenant_ref,
+        request_id: request.meta.request_id.clone(),
+        trace_id: request.meta.trace_id.clone(),
+        capability: capability_text(.Embeddings),
+        profile_id: profile.profile_id.clone(),
+        adapter_id: adapter.adapter_id.clone(),
+        model: profile.model.clone(),
+        outcome: "ok",
+        error_code: "",
+        input_bytes,
+        output_bytes,
+        citations: 0,
+        tool_calls: 0,
+        read_only: true
+    }
+    record_audit(mut runtime, record)
+    .Ok(response)
+}
+
+pub fn rerank(
+    mut runtime: AiRuntime,
+    tenant_ref: u64,
+    request: RerankRequest
+) -> Result<RerankResponse, AiError> {
+    let meta = request.meta.clone()
+    match route(runtime, tenant_ref, meta, .Rerank) {
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Rerank, "", "", "", error, 0, 0)
+            .Err(error)
+        }
+        .Ok(selected) => rerank_selected(mut runtime, tenant_ref, request, selected)
+    }
+}
+
+priv fn rerank_selected(
+    mut runtime: AiRuntime,
+    tenant_ref: u64,
+    request: RerankRequest,
+    selected: Route
+) -> Result<RerankResponse, AiError> {
+    let meta = request.meta.clone()
+    let profile = selected.profile.clone()
+    let adapter = selected.adapter.clone()
+    let policy = selected.policy.clone()
+    let input_bytes = match validate_rerank_request(request, policy) {
+        .Ok(value) => value,
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Rerank,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, 0, 0)
+            return .Err(error)
+        }
+    }
+    match check_embedding_budgets(runtime, tenant_ref, policy.budgets, request.meta.timeout_ms) {
+        .Ok(()) => {}
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Rerank,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    bump_requests(mut runtime, tenant_ref)
+    let secret = expose_profile_secret(runtime, profile.profile_id)
+    let call = adapter.rerank
+    let outcome = call(request.clone(), profile.clone(), secret)
+    let response = match outcome {
+        .Ok(value) => value.clone(),
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Rerank,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    let validated = validate_rerank_response(request, policy, response)
+    let output_bytes = match validated {
+        .Ok(value) => value,
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Rerank,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    response.provenance = stamp_provenance(profile, request.meta)
+    match commit_tokens(mut runtime, tenant_ref, policy.budgets, response.usage) {
+        .Ok(()) => {}
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Rerank,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, output_bytes)
+            return .Err(error)
+        }
+    }
+    let record = AuditRecord {
+        schema_version: 1,
+        tenant_ref,
+        request_id: request.meta.request_id.clone(),
+        trace_id: request.meta.trace_id.clone(),
+        capability: capability_text(.Rerank),
+        profile_id: profile.profile_id.clone(),
+        adapter_id: adapter.adapter_id.clone(),
+        model: profile.model.clone(),
+        outcome: "ok",
+        error_code: "",
+        input_bytes,
+        output_bytes,
+        citations: 0,
+        tool_calls: 0,
+        read_only: true
+    }
+    record_audit(mut runtime, record)
+    .Ok(response)
+}
+
+pub fn vision(
+    mut runtime: AiRuntime,
+    tenant_ref: u64,
+    request: VisionRequest
+) -> Result<VisionResponse, AiError> {
+    let meta = request.meta.clone()
+    match route(runtime, tenant_ref, meta, .Vision) {
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Vision, "", "", "", error, 0, 0)
+            .Err(error)
+        }
+        .Ok(selected) => vision_selected(mut runtime, tenant_ref, request, selected)
+    }
+}
+
+priv fn vision_selected(
+    mut runtime: AiRuntime,
+    tenant_ref: u64,
+    request: VisionRequest,
+    selected: Route
+) -> Result<VisionResponse, AiError> {
+    let meta = request.meta.clone()
+    let profile = selected.profile.clone()
+    let adapter = selected.adapter.clone()
+    let policy = selected.policy.clone()
+    let input_bytes = match validate_vision_request(request, policy) {
+        .Ok(value) => value,
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Vision,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, 0, 0)
+            return .Err(error)
+        }
+    }
+    match check_budgets(runtime, tenant_ref, policy.budgets,
+        request.meta.timeout_ms, request.max_output_tokens) {
+        .Ok(()) => {}
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Vision,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    bump_requests(mut runtime, tenant_ref)
+    let secret = expose_profile_secret(runtime, profile.profile_id)
+    let call = adapter.vision
+    let outcome = call(request.clone(), profile.clone(), secret)
+    let response = match outcome {
+        .Ok(value) => value.clone(),
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Vision,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    let validated = validate_vision_response(request, policy, response)
+    let output_bytes = match validated {
+        .Ok(value) => value,
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Vision,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, 0)
+            return .Err(error)
+        }
+    }
+    response.provenance = stamp_provenance(profile, request.meta)
+    match commit_tokens(mut runtime, tenant_ref, policy.budgets, response.usage) {
+        .Ok(()) => {}
+        .Err(error) => {
+            failure_audit(mut runtime, tenant_ref, meta, .Vision,
+                profile.profile_id, adapter.adapter_id, profile.model,
+                error, input_bytes, output_bytes)
+            return .Err(error)
+        }
+    }
+    let record = AuditRecord {
+        schema_version: 1,
+        tenant_ref,
+        request_id: request.meta.request_id.clone(),
+        trace_id: request.meta.trace_id.clone(),
+        capability: capability_text(.Vision),
+        profile_id: profile.profile_id.clone(),
+        adapter_id: adapter.adapter_id.clone(),
+        model: profile.model.clone(),
+        outcome: "ok",
+        error_code: "",
+        input_bytes,
+        output_bytes,
+        citations: response.citations.len(),
+        tool_calls: 0,
+        read_only: true
+    }
+    record_audit(mut runtime, record)
+    .Ok(response)
+}
+
+// ─── Redacted diagnostics, health and readiness ─────────────────────────────
+
+@derive(std.Json)
+pub struct ProfileDiagnostic {
+    pub profile_id: str
+    pub adapter_id: str
+    pub model: str
+    pub required: bool
+    pub state: str
+    pub reason: str
+    pub capabilities: Vec<str>
+    pub endpoint: Option<str>
+    pub secret_ref: Option<str>
+    pub secret_resolved: bool
+    pub probed: bool
+}
+
+@derive(std.Json)
+pub struct TenantDiagnostic {
+    pub tenant_ref: u64
+    pub enabled: bool
+    pub profile_id: Option<str>
+    pub allowed_capabilities: Vec<str>
+    pub allow_tools: bool
+}
+
+@derive(std.Json)
+pub struct Diagnostics {
+    pub enabled: bool
+    pub startup_ok: bool
+    pub profiles: Vec<ProfileDiagnostic>
+    pub tenants: Vec<TenantDiagnostic>
+    pub errors: Vec<str>
+    pub warnings: Vec<str>
+}
+
+pub fn diagnostics(runtime: AiRuntime) -> Diagnostics {
+    let profiles: Vec<ProfileDiagnostic> = []
+    for profile in runtime.profiles {
+        profiles.push(ProfileDiagnostic {
+            profile_id: profile.profile_id.clone(),
+            adapter_id: profile.adapter_id.clone(),
+            model: profile.model.clone(),
+            required: profile.required,
+            state: profile_state_text(profile.state),
+            reason: profile.reason.clone(),
+            capabilities: capability_list_text(profile.capabilities),
+            endpoint: profile.endpoint.clone(),
+            secret_ref: profile.secret_ref.clone(),
+            secret_resolved: profile.secret_resolved,
+            probed: profile.probed
+        })
+    }
+    let tenants: Vec<TenantDiagnostic> = []
+    for policy in runtime.config.tenants {
+        tenants.push(TenantDiagnostic {
+            tenant_ref: policy.tenant_ref,
+            enabled: policy.enabled,
+            profile_id: policy.profile_id.clone(),
+            allowed_capabilities: capability_list_text(policy.allowed_capabilities),
+            allow_tools: policy.allow_tools
+        })
+    }
+    Diagnostics {
+        enabled: runtime.config.enabled,
+        startup_ok: runtime.startup_ok,
+        profiles,
+        tenants,
+        errors: runtime.errors.clone(),
+        warnings: runtime.warnings.clone()
+    }
+}
+
+pub fn diagnostics_render(runtime: AiRuntime) -> str {
+    let view = diagnostics(runtime)
+    let lines: Vec<str> = ["AI provider configuration (redacted)"]
+    let startup = if view.startup_ok { "ok" } else { "failed" }
+    lines.push("enabled: ${view.enabled}")
+    lines.push("startup: $startup")
+    for profile in view.profiles {
+        lines.push("  profile ${profile.profile_id} adapter=${profile.adapter_id} model=${profile.model} state=${profile.state} reason=${profile.reason} secret_resolved=${profile.secret_resolved} probed=${profile.probed}")
+        match profile.endpoint.clone() {
+            .Some(endpoint) => lines.push("    endpoint: ${endpoint}")
+            .None => {}
+        }
+        match profile.secret_ref.clone() {
+            .Some(reference) => lines.push("    secret_ref: ${reference} (reference only)")
+            .None => {}
+        }
+        let caps = std.text.join(profile.capabilities, ",")
+        lines.push("    capabilities: $caps")
+    }
+    for tenant in view.tenants {
+        let caps = std.text.join(tenant.allowed_capabilities, ",")
+        lines.push("  tenant ${tenant.tenant_ref} enabled=${tenant.enabled} capabilities=$caps allow_tools=${tenant.allow_tools}")
+    }
+    for warning in view.warnings {
+        lines.push("  warning: ${warning}")
+    }
+    for error in view.errors {
+        lines.push("  error: ${error}")
+    }
+    std.text.join(lines, "\n")
+}
+
+@derive(std.Json)
+pub struct ProfileHealth {
+    pub profile_id: str
+    pub operational: bool
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct Health {
+    pub enabled: bool
+    pub startup_ok: bool
+    pub operational_profiles: u64
+    pub failed_profiles: u64
+    pub profiles: Vec<ProfileHealth>
+}
+
+pub fn health(runtime: AiRuntime) -> Health {
+    let profiles: Vec<ProfileHealth> = []
+    let operational: u64 = 0
+    let failed: u64 = 0
+    for profile in runtime.profiles {
+        let is_operational = profile.state == .Operational
+        if is_operational { operational += 1 } else { failed += 1 }
+        profiles.push(ProfileHealth {
+            profile_id: profile.profile_id.clone(),
+            operational: is_operational,
+            reason: profile.reason.clone()
+        })
+    }
+    Health {
+        enabled: runtime.config.enabled,
+        startup_ok: runtime.startup_ok,
+        operational_profiles: operational,
+        failed_profiles: failed,
+        profiles
+    }
+}
+
+@derive(std.Json)
+pub struct ReadinessReport {
+    pub tenant_ref: u64
+    pub capability: str
+    pub ready: bool
+    pub profile_id: Option<str>
+    pub reason: str
+}
+
+pub fn readiness(runtime: AiRuntime, tenant_ref: u64, capability: Capability) -> ReadinessReport {
+    let capability_name = capability_text(capability)
+    if !runtime.config.enabled {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false, profile_id: .None, reason: "disabled"
+        }
+    }
+    if !runtime.config_errors.is_empty() {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false, profile_id: .None,
+            reason: "configuration_error"
+        }
+    }
+    if !runtime.startup_ok {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false, profile_id: .None,
+            reason: "startup_failed"
+        }
+    }
+    if tenant_ref == 0 {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false, profile_id: .None,
+            reason: "invalid_tenant"
+        }
+    }
+    let .Some(policy) = find_tenant_policy(runtime.config, tenant_ref) else {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false, profile_id: .None,
+            reason: "tenant_not_enabled"
+        }
+    }
+    if !policy.enabled {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false, profile_id: .None,
+            reason: "tenant_not_enabled"
+        }
+    }
+    let .Some(profile_id) = selected_profile_id(runtime.config, policy) else {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false, profile_id: .None,
+            reason: "profile_not_selected"
+        }
+    }
+    let .Some(profile) = find_profile_config(runtime.config, profile_id) else {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false,
+            profile_id: .Some(profile_id), reason: "profile_not_found"
+        }
+    }
+    if !policy.allowed_capabilities.contains(capability) {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false,
+            profile_id: .Some(profile_id), reason: "capability_not_allowed"
+        }
+    }
+    if !profile.capabilities.contains(capability) {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false,
+            profile_id: .Some(profile_id), reason: "unsupported_capability"
+        }
+    }
+    let .Some(profile_rt) = find_profile_runtime(runtime, profile_id) else {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false,
+            profile_id: .Some(profile.profile_id.clone()), reason: "profile_not_found"
+        }
+    }
+    if profile_rt.state != .Operational {
+        return ReadinessReport {
+            tenant_ref, capability: capability_name, ready: false,
+            profile_id: .Some(profile.profile_id.clone()), reason: profile_rt.reason.clone()
+        }
+    }
+    ReadinessReport {
+        tenant_ref, capability: capability_name, ready: true,
+        profile_id: .Some(profile.profile_id.clone()), reason: "ready"
+    }
+}
+
+pub fn audit_records(runtime: AiRuntime) -> Vec<AuditRecord> {
+    runtime.audit.clone()
+}
