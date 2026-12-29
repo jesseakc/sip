@@ -1,0 +1,1120 @@
+namespace transport
+
+priv fn test_health() -> sdk.Health { sdk.healthy() }
+priv fn test_error_text(code: sdk.ErrorCode) -> str { sdk.error_text(code) }
+priv fn test_log(sink: sdk.Sink, code: str) -> bool { sdk.emit_log(sink, code) }
+priv fn test_metric(sink: sdk.Sink, code: str, value: u64) -> bool { sdk.emit_metric(sink, code, value) }
+priv fn test_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool { sdk.emit_trace(sink, traceparent, code) }
+priv fn test_audit(sink: sdk.AuditSink, code: str) -> bool { sdk.emit_audit(sink, code) }
+
+priv fn test_telemetry() -> sdk.Telemetry {
+    sdk.Telemetry {
+        interface_version: 1, health: test_health, errors: test_error_text,
+        log: test_log, metric: test_metric, trace: test_trace, audit: test_audit
+    }
+}
+
+priv fn assets_lookup(organization: str, key: str) -> Option<str> {
+    if key != "A1" { return .None }
+    if organization == "north" {
+        return .Some("{\"id\":\"A1\",\"name\":\"North pump\",\"organization\":\"north\"}")
+    }
+    if organization == "south" {
+        return .Some("{\"id\":\"A1\",\"name\":\"South fan\",\"organization\":\"south\"}")
+    }
+    .None
+}
+
+priv fn locations_lookup(organization: str, key: str) -> Option<str> {
+    if key != "L1" { return .None }
+    if organization == "north" { return .Some("{\"id\":\"L1\",\"name\":\"North Depot\"}") }
+    if organization == "south" { return .Some("{\"id\":\"L1\",\"name\":\"South Depot\"}") }
+    .None
+}
+
+priv fn parts_lookup(organization: str, key: str) -> Option<str> {
+    if key != "P1" { return .None }
+    if organization == "north" { return .Some("{\"id\":\"P1\",\"name\":\"North seal\"}") }
+    if organization == "south" { return .Some("{\"id\":\"P1\",\"name\":\"South bearing\"}") }
+    .None
+}
+
+priv fn orders_lookup(organization: str, key: str) -> Option<str> {
+    if key != "W1" { return .None }
+    if organization == "north" {
+        return .Some("{\"data\":{\"id\":\"W1\",\"status\":\"IN_PROGRESS\"}}")
+    }
+    if organization == "south" {
+        return .Some("{\"data\":{\"id\":\"W1\",\"status\":\"ON_HOLD\"}}")
+    }
+    .None
+}
+
+priv fn bad_json_lookup(_organization: str, _key: str) -> Option<str> {
+    .Some("secret-marker-not-json")
+}
+
+priv fn trap_lookup(_organization: str, _key: str) -> Option<str> {
+    assert false
+    .Some("{\"trap\":true}")
+}
+
+priv fn loaded(binding: sdk.Binding) -> kernel.Installation {
+    kernel.Installation {
+        binding: binding.clone(), discovered: .Some(binding.expected.clone()), healthy: true
+    }
+}
+
+priv fn binding(
+    id: str, permission: str, capability: str, dependencies: Vec<str>,
+    lookup: fn(str, str) -> Option<str>
+) -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: id.clone(), version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: [permission.clone()], capabilities: [capability.clone()],
+            dependencies: dependencies.clone()
+        },
+        lookup,
+        telemetry: .Some(test_telemetry())
+    }
+}
+
+priv fn full_host() -> kernel.Host {
+    kernel.Host {
+        installed: [
+            loaded(binding("sip-assets", "asset:read", "sip_assets_get", [], assets_lookup)),
+            loaded(binding("sip-locations", "asset:read", "sip_locations_get", [], locations_lookup)),
+            loaded(binding("sip-parts", "part:read", "sip_parts_get", [], parts_lookup)),
+            loaded(binding(
+                "sip-work-orders", "work_order:read", "sip_work_orders_get",
+                ["sip-assets"], orders_lookup
+            ))
+        ],
+        enabled: ["sip-assets", "sip-locations", "sip-parts", "sip-work-orders"]
+    }
+}
+
+priv fn bad_host() -> kernel.Host {
+    kernel.Host {
+        installed: [
+            loaded(binding("sip-bad", "asset:read", "sip_bad_get", [], bad_json_lookup))
+        ],
+        enabled: ["sip-bad"]
+    }
+}
+
+priv fn trap_host() -> kernel.Host {
+    kernel.Host {
+        installed: [
+            loaded(binding("trap", "trap:read", "trap_get", [], trap_lookup))
+        ],
+        enabled: ["trap"]
+    }
+}
+
+priv fn policy(organization: str) -> kernel.Policy {
+    kernel.Policy {
+        organization: organization.clone(),
+        enabled: ["sip-assets", "sip-locations", "sip-parts", "sip-work-orders", "sip-bad", "trap"]
+    }
+}
+
+priv fn policies() -> Vec<kernel.Policy> {
+    [policy("north"), policy("south")]
+}
+
+priv fn directory() -> identity.Directory {
+    identity.Directory {
+        accounts: [
+            identity.Account { id: "alice", actor_ref: 1, active: true, auth_epoch: 1 },
+            identity.Account { id: "bob", actor_ref: 2, active: true, auth_epoch: 1 },
+            identity.Account { id: "vera", actor_ref: 3, active: true, auth_epoch: 1 },
+            identity.Account { id: "aud", actor_ref: 4, active: true, auth_epoch: 1 }
+        ],
+        memberships: [
+            identity.Membership { actor: "alice", organization: "north", tenant_ref: 1, role: .Admin, active: true },
+            identity.Membership { actor: "bob", organization: "south", tenant_ref: 2, role: .Manager, active: true },
+            identity.Membership { actor: "vera", organization: "north", tenant_ref: 1, role: .Viewer, active: true },
+            identity.Membership { actor: "aud", organization: "north", tenant_ref: 1, role: .Auditor, active: true }
+        ],
+        tokens: [
+            identity.Token { value: "tok-north-admin", actor: "alice", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            identity.Token { value: "tok-north-viewer", actor: "vera", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            identity.Token { value: "tok-north-auditor", actor: "aud", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            identity.Token { value: "tok-south-manager", actor: "bob", organization: "south", purpose: .Access, epoch: 1, revoked: false },
+            identity.Token { value: "tok-north-refresh", actor: "alice", organization: "north", purpose: .Refresh, epoch: 1, revoked: false },
+            identity.Token { value: "tok-north-revoked", actor: "alice", organization: "north", purpose: .Access, epoch: 1, revoked: true },
+            identity.Token { value: "tok-north-stale", actor: "alice", organization: "north", purpose: .Access, epoch: 0, revoked: false },
+            identity.Token { value: "tok-foreign", actor: "bob", organization: "north", purpose: .Access, epoch: 1, revoked: false }
+        ],
+        allowed_origins: ["https://console.sip.example"],
+        trusted_proxies: ["10.0.0.9"],
+        require_https: true,
+        bootstrap_token: "bootstrap-secret-synthetic",
+        bootstrapped: false
+    }
+}
+
+priv fn open(config: Config, mutation: Option<MutationBinding>) -> Option<Gateway> {
+    new(config, full_host(), policies(), default_identity(directory()), mutation)
+}
+
+priv fn open_with_host(
+    config: Config, host: kernel.Host, identity_binding: IdentityBinding
+) -> Option<Gateway> {
+    new(config, host, policies(), identity_binding, .None)
+}
+
+priv fn mutations() -> Option<MutationBinding> {
+    .Some(MutationBinding { apply: mutation_apply })
+}
+
+priv fn mutation_apply(context: MutationContext) -> MutationOutcome {
+    if context.payload == "conflict" { return .Conflict }
+    if context.payload == "invalid" { return .InvalidInput }
+    if context.payload == "unavailable" { return .Unavailable }
+    .Applied {
+        revision: context.session.tenant_ref * 1000 + context.expected_version
+    }
+}
+
+priv fn mutation_trap(_context: MutationContext) -> MutationOutcome {
+    assert false
+    .Applied { revision: 0 }
+}
+
+priv fn custom_verify(input: AuthInput, _directory: identity.Directory) -> AuthResult {
+    if input.token != "custom-token" { return .Denied }
+    .Authenticated {
+        session: kernel.Session {
+            organization: "north", actor: "custom-actor", active: true,
+            epoch: 1, current_epoch: 1, permissions: ["asset:read"],
+            membership_active: true, revoked: false, purpose: "access",
+            tenant_ref: 1, actor_ref: 77
+        }
+    }
+}
+
+priv fn base_request(
+    token: str, method: Method, path: str, query: str
+) -> Request {
+    let headers: Vec<Header> = [
+        Header { name: "Authorization", value: "Bearer $token" },
+        Header { name: "Origin", value: "https://console.sip.example" }
+    ]
+    Request {
+        method,
+        path: path.clone(),
+        query: query.clone(),
+        headers,
+        body: "",
+        request_id: "req-test",
+        traceparent: .None,
+        origin: "https://console.sip.example",
+        remote: "10.0.0.5",
+        tls: true,
+        forwarded_proto: "",
+        received_at_ms: 100
+    }
+}
+
+priv fn post_request(token: str, body: str) -> Request {
+    let request = base_request(token, .Post, "/v1/mutations", "")
+    request.body = body.clone()
+    request.headers.push(Header { name: "Content-Type", value: "application/json" })
+    request
+}
+
+priv fn mutation_body(
+    capability: str, key: str, expected: u64, idem: str, payload: str
+) -> str {
+    "{\"capability\":\"$capability\",\"key\":\"$key\",\"expected_version\":$expected,\"idempotency_key\":\"$idem\",\"payload\":\"$payload\"}"
+}
+
+priv fn resp_header(response: Response, wanted: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(wanted)
+    for header in response.headers {
+        if std.text.ascii_lower_str(header.name) == lower {
+            return .Some(header.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_header(response: Response, wanted: str) -> bool {
+    resp_header(response, wanted).is_some()
+}
+
+priv fn headers_safe(response: Response) -> bool {
+    for header in response.headers {
+        if !valid_header_name(header.name) || !valid_header_value(header.value) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn response_has_marker(response: Response, marker: str) -> bool {
+    if response.body.contains(marker) { return true }
+    for header in response.headers {
+        if header.name.contains(marker) || header.value.contains(marker) {
+            return true
+        }
+    }
+    false
+}
+
+test "config fails closed in production and accepts explicit secure defaults" {
+    let base = default_config()
+    assert config_valid(base)
+    assert config_valid(Config {
+        environment: .Production, require_https: true,
+        allowed_origins: ["https://console.sip.example"],
+        trusted_proxies: ["10.0.0.9"],
+        bootstrap_mode: false, test_mode: false,
+        max_body_bytes: 1024, max_header_count: 16, max_header_bytes: 1024,
+        max_target_bytes: 512, max_response_bytes: 1024,
+        max_page_size: 10, max_cursor_len: 32,
+        rate_limit_window_ms: 1000, rate_limit_actor: 5, rate_limit_tenant: 10,
+        max_rate_buckets: 16, max_log_entries: 16
+    })
+    let bootstrap_prod = base.clone()
+    bootstrap_prod.environment = .Production
+    bootstrap_prod.bootstrap_mode = true
+    assert !config_valid(bootstrap_prod)
+    let test_prod = base.clone()
+    test_prod.environment = .Production
+    test_prod.test_mode = true
+    assert !config_valid(test_prod)
+    let http_prod = base.clone()
+    http_prod.environment = .Production
+    http_prod.require_https = false
+    assert !config_valid(http_prod)
+    let wildcard = base.clone()
+    wildcard.allowed_origins = ["*"]
+    assert !config_valid(wildcard)
+    let empty_origins = base.clone()
+    empty_origins.allowed_origins = []
+    assert !config_valid(empty_origins)
+    let http_origin_prod = base.clone()
+    http_origin_prod.environment = .Production
+    http_origin_prod.allowed_origins = ["http://console.sip.example"]
+    assert !config_valid(http_origin_prod)
+    let duplicate_origin = base.clone()
+    duplicate_origin.allowed_origins = [
+        "https://console.sip.example", "https://console.sip.example"
+    ]
+    assert !config_valid(duplicate_origin)
+    let bad_proxy = base.clone()
+    bad_proxy.trusted_proxies = ["10.0.0.9 bad"]
+    assert !config_valid(bad_proxy)
+    assert !origin_valid("https://evil.example/path", true)
+    assert !origin_valid("https://console.sip.example\r\nX: y", true)
+}
+
+test "health and discovery routes are deterministic and bounded" {
+    let .Some(gateway) = open(default_config(), .None) else { assert false; return }
+    let health = base_request("tok-north-admin", .Get, "/v1/health", "")
+    let first = gateway.handle(health)
+    let second = gateway.handle(health)
+    assert first.status == 200 && second.status == 200
+    assert first.body == second.body
+    assert first.body == "{\"schema_version\":1,\"status\":\"healthy\",\"ready\":true}"
+    assert first.request_id == "req-test"
+    assert first.traceparent.is_none()
+    assert headers_safe(first)
+    assert resp_header(first, "x-content-type-options") == .Some("nosniff")
+    assert resp_header(first, "cache-control") == .Some("no-store")
+    assert resp_header(first, "content-type") == .Some("application/json")
+    assert has_header(first, "strict-transport-security")
+    assert resp_header(first, "access-control-allow-origin") ==
+        .Some("https://console.sip.example")
+
+    let discovery = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities", "")
+    )
+    assert discovery.status == 200
+    assert discovery.body == "{\"schema_version\":1,\"capabilities\":[\"sip_assets_get\",\"sip_locations_get\",\"sip_parts_get\",\"sip_work_orders_get\"],\"next_cursor\":null,\"has_more\":false}"
+
+    let query_health = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/health", "unexpected=1")
+    )
+    assert query_health.status == 400
+    assert query_health.body.contains("\"code\":\"invalid_request\"")
+    let wrong_method = gateway.handle(
+        base_request("tok-north-admin", .Post, "/v1/health", "")
+    )
+    assert wrong_method.status == 405
+    assert resp_header(wrong_method, "allow") == .Some("GET, OPTIONS")
+
+    let missing = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", "key=A9")
+    )
+    assert missing.status == 404
+    assert missing.body == "{\"schema_version\":1,\"error\":{\"code\":\"not_found\",\"message\":\"not found\"},\"request_id\":\"req-test\"}"
+}
+
+test "read route preserves flat and data shapes and rejects malformed input" {
+    let .Some(gateway) = open(default_config(), .None) else { assert false; return }
+    let asset = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", "key=A1")
+    )
+    assert asset.status == 200
+    assert asset.body == "{\"id\":\"A1\",\"name\":\"North pump\",\"organization\":\"north\"}"
+    assert resp_header(asset, "content-type") == .Some("application/json")
+    let order = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/sip_work_orders_get", "key=W1")
+    )
+    assert order.status == 200
+    assert order.body == "{\"data\":{\"id\":\"W1\",\"status\":\"IN_PROGRESS\"}}"
+
+    let duplicate = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", "key=A1&key=A2")
+    )
+    assert duplicate.status == 400
+    let unknown = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", "key=A1&organization=south")
+    )
+    assert unknown.status == 400
+    let missing_key = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", "")
+    )
+    assert missing_key.status == 400
+    let malformed_escape = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", "key=%ZZ")
+    )
+    assert malformed_escape.status == 400
+    let bad_capability = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/bad$$cap", "key=A1")
+    )
+    assert bad_capability.status == 400
+    let unknown_route = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v2/capabilities", "")
+    )
+    assert unknown_route.status == 404
+    let encoded_path = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/%2e%2e", "key=A1")
+    )
+    assert encoded_path.status == 400
+    let read_with_body = base_request(
+        "tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", "key=A1"
+    )
+    read_with_body.body = "{\"marker\":\"body-not-allowed\"}"
+    let with_body = gateway.handle(read_with_body)
+    assert with_body.status == 400
+    assert !with_body.body.contains("body-not-allowed")
+    let wrong_method = gateway.handle(
+        base_request("tok-north-admin", .Post, "/v1/capabilities/sip_assets_get", "key=A1")
+    )
+    assert wrong_method.status == 405
+    assert resp_header(wrong_method, "allow") == .Some("GET, OPTIONS")
+}
+
+test "auth revocation wrong purpose and tenant isolation fail closed" {
+    let .Some(gateway) = open(default_config(), .None) else { assert false; return }
+    let north = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", "key=A1")
+    )
+    assert north.status == 200 && north.body.contains("\"organization\":\"north\"")
+    let south = gateway.handle(
+        base_request("tok-south-manager", .Get, "/v1/capabilities/sip_assets_get", "key=A1")
+    )
+    assert south.status == 200 && south.body.contains("\"organization\":\"south\"")
+    let order = gateway.handle(
+        base_request("tok-south-manager", .Get, "/v1/capabilities/sip_work_orders_get", "key=W1")
+    )
+    assert order.status == 200 && order.body.contains("ON_HOLD")
+
+    // Caller-supplied authority headers never select the tenant.
+    let with_headers = base_request(
+        "tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", "key=A1"
+    )
+    with_headers.headers.push(Header { name: "X-Organization", value: "south" })
+    with_headers.headers.push(Header { name: "X-Actor", value: "bob" })
+    let ignored = gateway.handle(with_headers)
+    assert ignored.status == 200 && ignored.body.contains("\"organization\":\"north\"")
+
+    let refresh = gateway.handle(
+        base_request("tok-north-refresh", .Get, "/v1/capabilities", "")
+    )
+    assert refresh.status == 401
+    let stale = gateway.handle(
+        base_request("tok-north-stale", .Get, "/v1/capabilities", "")
+    )
+    assert stale.status == 401
+    let revoked = gateway.handle(
+        base_request("tok-north-revoked", .Get, "/v1/capabilities", "")
+    )
+    assert revoked.status == 401
+    let foreign = gateway.handle(
+        base_request("tok-foreign", .Get, "/v1/capabilities", "")
+    )
+    assert foreign.status == 401
+    let unknown = gateway.handle(
+        base_request("tok-unknown", .Get, "/v1/capabilities", "")
+    )
+    assert unknown.status == 401
+
+    // Discovery lists parts for an admin, then revocation removes access to everything.
+    let before = gateway.handle(
+        base_request("tok-north-viewer", .Get, "/v1/capabilities", "")
+    )
+    assert before.status == 200 && before.body.contains("sip_parts_get")
+    assert gateway.revoke_token("tok-north-viewer")
+    let after = gateway.handle(
+        base_request("tok-north-viewer", .Get, "/v1/capabilities", "")
+    )
+    assert after.status == 401
+    let after_read = gateway.handle(
+        base_request("tok-north-viewer", .Get, "/v1/capabilities/sip_assets_get", "key=A1")
+    )
+    assert after_read.status == 401
+
+    let .Some(trap_gateway) = open_with_host(
+        default_config(), trap_host(), default_identity(directory())
+    ) else { assert false; return }
+    let aud_discovery = trap_gateway.handle(
+        base_request("tok-north-auditor", .Get, "/v1/capabilities", "")
+    )
+    assert aud_discovery.status == 200
+    assert aud_discovery.body == "{\"schema_version\":1,\"capabilities\":[],\"next_cursor\":null,\"has_more\":false}"
+    let aud_direct = trap_gateway.handle(
+        base_request("tok-north-auditor", .Get, "/v1/capabilities/trap_get", "key=K1")
+    )
+    assert aud_direct.status == 404
+
+    // Replaceable identity callback supplies host context without directory state.
+    let custom = IdentityBinding { directory: directory(), verify: custom_verify }
+    let .Some(custom_gateway) = open_with_host(default_config(), full_host(), custom) else {
+        assert false
+        return
+    }
+    let custom_read = custom_gateway.handle(
+        base_request("custom-token", .Get, "/v1/capabilities/sip_assets_get", "key=A1")
+    )
+    assert custom_read.status == 200
+    assert custom_read.body.contains("\"organization\":\"north\"")
+    let custom_headers = base_request(
+        "custom-token", .Get, "/v1/capabilities/sip_assets_get", "key=A1"
+    )
+    custom_headers.headers.push(Header { name: "X-Organization", value: "south" })
+    let custom_ignored = custom_gateway.handle(custom_headers)
+    assert custom_ignored.status == 200 && custom_ignored.body.contains("\"organization\":\"north\"")
+}
+
+test "origin CORS preflight proxy trust and HTTPS fail closed" {
+    let .Some(gateway) = open(default_config(), .None) else { assert false; return }
+    let missing_origin = base_request("tok-north-admin", .Get, "/v1/health", "")
+    missing_origin.origin = ""
+    missing_origin.headers = [Header { name: "Authorization", value: "Bearer tok-north-admin" }]
+    let no_origin = gateway.handle(missing_origin)
+    assert no_origin.status == 403
+    assert !has_header(no_origin, "access-control-allow-origin")
+    assert no_origin.body == "{\"schema_version\":1,\"error\":{\"code\":\"forbidden\",\"message\":\"forbidden\"},\"request_id\":\"req-test\"}"
+
+    let evil = base_request("tok-north-admin", .Get, "/v1/health", "")
+    evil.origin = "https://evil.example"
+    let evil_resp = gateway.handle(evil)
+    assert evil_resp.status == 403
+    assert !has_header(evil_resp, "access-control-allow-origin")
+
+    let wildcard = base_request("tok-north-admin", .Get, "/v1/health", "")
+    wildcard.origin = "*"
+    assert gateway.handle(wildcard).status == 403
+
+    let no_tls = base_request("tok-north-admin", .Get, "/v1/health", "")
+    no_tls.tls = false
+    let no_tls_resp = gateway.handle(no_tls)
+    assert no_tls_resp.status == 403
+    assert no_tls_resp.body == no_origin.body
+
+    let untrusted = base_request("tok-north-admin", .Get, "/v1/health", "")
+    untrusted.tls = false
+    untrusted.forwarded_proto = "https"
+    let untrusted_resp = gateway.handle(untrusted)
+    assert untrusted_resp.status == 403
+    assert untrusted_resp.body == no_origin.body
+
+    let trusted = base_request("tok-north-admin", .Get, "/v1/health", "")
+    trusted.tls = false
+    trusted.remote = "10.0.0.9"
+    trusted.forwarded_proto = "https"
+    let trusted_resp = gateway.handle(trusted)
+    assert trusted_resp.status == 200
+    assert has_header(trusted_resp, "strict-transport-security")
+
+    let downgraded = base_request("tok-north-admin", .Get, "/v1/health", "")
+    downgraded.tls = false
+    downgraded.remote = "10.0.0.9"
+    downgraded.forwarded_proto = "http"
+    assert gateway.handle(downgraded).status == 403
+
+    let bogus_proto = base_request("tok-north-admin", .Get, "/v1/health", "")
+    bogus_proto.tls = false
+    bogus_proto.remote = "10.0.0.9"
+    bogus_proto.forwarded_proto = "ftp"
+    assert gateway.handle(bogus_proto).status == 403
+
+    let missing_remote = base_request("tok-north-admin", .Get, "/v1/health", "")
+    missing_remote.remote = ""
+    assert gateway.handle(missing_remote).status == 403
+
+    // Preflight is unauthenticated but requires a valid origin and allowlisted request.
+    let preflight = Request {
+        method: .Options, path: "/v1/health", query: "",
+        headers: [
+            Header { name: "Origin", value: "https://console.sip.example" },
+            Header { name: "Access-Control-Request-Method", value: "GET" },
+            Header { name: "Access-Control-Request-Headers", value: "authorization, content-type" }
+        ],
+        body: "", request_id: "preflight-1", traceparent: .None,
+        origin: "https://console.sip.example", remote: "10.0.0.5", tls: true,
+        forwarded_proto: "", received_at_ms: 100
+    }
+    let preflight_resp = gateway.handle(preflight)
+    assert preflight_resp.status == 204 && preflight_resp.body == ""
+    assert resp_header(preflight_resp, "access-control-allow-origin") ==
+        .Some("https://console.sip.example")
+    assert resp_header(preflight_resp, "access-control-allow-methods") ==
+        .Some("GET, POST")
+    assert resp_header(preflight_resp, "access-control-allow-headers") ==
+        .Some("Authorization, Content-Type, X-Request-ID, traceparent")
+    assert resp_header(preflight_resp, "access-control-max-age") == .Some("600")
+    assert headers_safe(preflight_resp)
+
+    let bad_method = Request {
+        method: .Options, path: "/v1/health", query: "",
+        headers: [
+            Header { name: "Origin", value: "https://console.sip.example" },
+            Header { name: "Access-Control-Request-Method", value: "DELETE" }
+        ],
+        body: "", request_id: "preflight-2", traceparent: .None,
+        origin: "https://console.sip.example", remote: "10.0.0.5", tls: true,
+        forwarded_proto: "", received_at_ms: 100
+    }
+    assert gateway.handle(bad_method).status == 403
+
+    let bad_header = Request {
+        method: .Options, path: "/v1/health", query: "",
+        headers: [
+            Header { name: "Origin", value: "https://console.sip.example" },
+            Header { name: "Access-Control-Request-Method", value: "GET" },
+            Header { name: "Access-Control-Request-Headers", value: "authorization, x-evil" }
+        ],
+        body: "", request_id: "preflight-3", traceparent: .None,
+        origin: "https://console.sip.example", remote: "10.0.0.5", tls: true,
+        forwarded_proto: "", received_at_ms: 100
+    }
+    assert gateway.handle(bad_header).status == 403
+
+    let preflight_evil = Request {
+        method: .Options, path: "/v1/health", query: "",
+        headers: [
+            Header { name: "Origin", value: "https://evil.example" },
+            Header { name: "Access-Control-Request-Method", value: "GET" }
+        ],
+        body: "", request_id: "preflight-4", traceparent: .None,
+        origin: "https://evil.example", remote: "10.0.0.5", tls: true,
+        forwarded_proto: "", received_at_ms: 100
+    }
+    assert gateway.handle(preflight_evil).status == 403
+
+    let preflight_unknown = Request {
+        method: .Options, path: "/v1/nope", query: "",
+        headers: [
+            Header { name: "Origin", value: "https://console.sip.example" },
+            Header { name: "Access-Control-Request-Method", value: "GET" }
+        ],
+        body: "", request_id: "preflight-5", traceparent: .None,
+        origin: "https://console.sip.example", remote: "10.0.0.5", tls: true,
+        forwarded_proto: "", received_at_ms: 100
+    }
+    assert gateway.handle(preflight_unknown).status == 404
+}
+
+test "header injection request id and trace propagation are escaped and bounded" {
+    let .Some(gateway) = open(default_config(), .None) else { assert false; return }
+    let valid_trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let request = base_request("tok-north-admin", .Get, "/v1/health", "")
+    request.traceparent = .Some(valid_trace.clone())
+    let response = gateway.handle(request)
+    assert response.status == 200
+    assert response.traceparent == .Some(valid_trace.clone())
+    assert resp_header(response, "traceparent") == .Some(valid_trace.clone())
+    assert headers_safe(response)
+
+    let higher_version = base_request("tok-north-admin", .Get, "/v1/health", "")
+    higher_version.traceparent = .Some(
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"
+    )
+    let normalized = gateway.handle(higher_version)
+    assert normalized.status == 200
+    assert normalized.traceparent == .Some(valid_trace.clone())
+    assert resp_header(normalized, "traceparent") == .Some(valid_trace.clone())
+
+    let bad_trace = base_request("tok-north-admin", .Get, "/v1/health", "")
+    bad_trace.traceparent = .Some("00-bad-trace\r\nX-Injected: yes")
+    let bad_trace_resp = gateway.handle(bad_trace)
+    assert bad_trace_resp.status == 200
+    assert bad_trace_resp.traceparent.is_none()
+    assert !has_header(bad_trace_resp, "traceparent")
+    assert !response_has_marker(bad_trace_resp, "X-Injected")
+    assert headers_safe(bad_trace_resp)
+
+    let injected_id = base_request("tok-north-admin", .Get, "/v1/health", "")
+    injected_id.request_id = "req-good\r\nX-Injected: yes"
+    let injected_resp = gateway.handle(injected_id)
+    assert injected_resp.status == 400
+    assert injected_resp.request_id != "req-good\r\nX-Injected: yes"
+    assert !response_has_marker(injected_resp, "X-Injected")
+    assert !injected_resp.body.contains("req-good")
+    assert headers_safe(injected_resp)
+
+    let injected_origin = base_request("tok-north-admin", .Get, "/v1/health", "")
+    injected_origin.origin = "https://console.sip.example\r\nX-Injected: yes"
+    injected_origin.headers = [
+        Header { name: "Authorization", value: "Bearer tok-north-admin" },
+        Header { name: "Origin", value: "https://console.sip.example\r\nX-Injected: yes" }
+    ]
+    let origin_resp = gateway.handle(injected_origin)
+    assert origin_resp.status == 400
+    assert !response_has_marker(origin_resp, "X-Injected")
+    assert headers_safe(origin_resp)
+
+    let duplicate = base_request("tok-north-admin", .Get, "/v1/health", "")
+    duplicate.headers.push(Header { name: "authorization", value: "Bearer tok-unknown" })
+    let duplicate_resp = gateway.handle(duplicate)
+    assert duplicate_resp.status == 400
+
+    let bad_header_name = base_request("tok-north-admin", .Get, "/v1/health", "")
+    bad_header_name.headers.push(Header { name: "Bad Name", value: "x" })
+    assert gateway.handle(bad_header_name).status == 400
+}
+
+test "limits malformed JSON and mutation contract fail closed and redact input" {
+    let config = default_config()
+    config.max_body_bytes = 128
+    config.max_header_count = 4
+    config.max_header_bytes = 512
+    config.max_target_bytes = 160
+    config.max_log_entries = 3
+    let .Some(gateway) = open(config, mutations()) else { assert false; return }
+    let marker = "secret-marker-xyz"
+
+    let valid = post_request(
+        "tok-north-admin",
+        mutation_body("sip_assets_get", "A1", 2, "idem-1", "normal")
+    )
+    let applied = gateway.handle(valid)
+    assert applied.status == 200
+    assert applied.body == "{\"schema_version\":1,\"status\":\"applied\",\"revision\":1002}"
+    assert !applied.body.contains(marker)
+
+    let south = post_request(
+        "tok-south-manager",
+        mutation_body("sip_assets_get", "A1", 2, "idem-2", "normal")
+    )
+    let south_applied = gateway.handle(south)
+    assert south_applied.status == 200
+    assert south_applied.body == "{\"schema_version\":1,\"status\":\"applied\",\"revision\":2002}"
+
+    let conflict = post_request(
+        "tok-north-admin",
+        mutation_body("sip_assets_get", "A1", 1, "idem-3", "conflict")
+    )
+    assert gateway.handle(conflict).status == 409
+    let invalid = post_request(
+        "tok-north-admin",
+        mutation_body("sip_assets_get", "A1", 1, "idem-4", "invalid")
+    )
+    assert gateway.handle(invalid).status == 400
+    let unavailable = post_request(
+        "tok-north-admin",
+        mutation_body("sip_assets_get", "A1", 1, "idem-5", "unavailable")
+    )
+    assert gateway.handle(unavailable).status == 404
+
+    let malformed = post_request("tok-north-admin", "{\"capability\":\"x\"")
+    let malformed_resp = gateway.handle(malformed)
+    assert malformed_resp.status == 400
+    assert !malformed_resp.body.contains("capability")
+
+    let duplicate_field = post_request(
+        "tok-north-admin",
+        "{\"capability\":\"a\",\"capability\":\"b\",\"key\":\"A1\",\"expected_version\":1,\"idempotency_key\":\"k\",\"payload\":\"p\"}"
+    )
+    assert gateway.handle(duplicate_field).status == 400
+
+    let authority_field = post_request(
+        "tok-north-admin",
+        "{\"capability\":\"sip_assets_get\",\"key\":\"A1\",\"expected_version\":1,\"idempotency_key\":\"k\",\"payload\":\"p\",\"organization\":\"south\"}"
+    )
+    let authority_resp = gateway.handle(authority_field)
+    assert authority_resp.status == 400
+
+    let wrong_type = post_request(
+        "tok-north-admin",
+        "{\"capability\":\"sip_assets_get\",\"key\":\"A1\",\"expected_version\":\"1\",\"idempotency_key\":\"k\",\"payload\":\"p\"}"
+    )
+    assert gateway.handle(wrong_type).status == 400
+
+    let wrong_content_type = post_request(
+        "tok-north-admin",
+        mutation_body("sip_assets_get", "A1", 1, "idem-6", "normal")
+    )
+    let kept = wrong_content_type.headers.slice(0, wrong_content_type.headers.len() - 1)
+    wrong_content_type.headers = kept
+    wrong_content_type.headers.push(Header { name: "Content-Type", value: "text/plain" })
+    assert gateway.handle(wrong_content_type).status == 415
+
+    let oversized = post_request("tok-north-admin", mutation_body(
+        "sip_assets_get", "A1", 1, "idem-7", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ))
+    let oversized_resp = gateway.handle(oversized)
+    assert oversized_resp.status == 413
+    assert !oversized_resp.body.contains("aaaa")
+
+    let marker_request = post_request(
+        "tok-north-admin",
+        mutation_body("sip_assets_get", "A1", 1, "idem-8", marker)
+    )
+    let marker_resp = gateway.handle(marker_request)
+    assert marker_resp.status == 200
+    assert !response_has_marker(marker_resp, marker)
+
+    let .Some(no_mutation) = open(default_config(), .None) else { assert false; return }
+    let no_callback = no_mutation.handle(post_request(
+        "tok-north-admin",
+        mutation_body("sip_assets_get", "A1", 1, "idem-9", "normal")
+    ))
+    assert no_callback.status == 404
+
+    // The mutation callback is never reached for denied or malformed requests.
+    let .Some(trapped) = open(default_config(), .Some(
+        MutationBinding { apply: mutation_trap }
+    )) else { assert false; return }
+    let unauthorized = trapped.handle(post_request(
+        "tok-north-revoked",
+        mutation_body("sip_assets_get", "A1", 1, "idem-10", "normal")
+    ))
+    assert unauthorized.status == 401
+    let bad_body = trapped.handle(post_request("tok-north-admin", "{"))
+    assert bad_body.status == 400
+
+    let too_many_headers = base_request("tok-north-admin", .Get, "/v1/health", "")
+    too_many_headers.headers.push(Header { name: "X-1", value: "1" })
+    too_many_headers.headers.push(Header { name: "X-2", value: "2" })
+    too_many_headers.headers.push(Header { name: "X-3", value: "3" })
+    assert gateway.handle(too_many_headers).status == 431
+
+    let long_target = base_request(
+        "tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", ""
+    )
+    let query_parts = "key="
+    let repeat = "a"
+    for _ in 0..150 { query_parts.push(repeat) }
+    long_target.query = query_parts
+    assert gateway.handle(long_target).status == 414
+
+    let bad_host_gateway = open_with_host(
+        default_config(), bad_host(), default_identity(directory())
+    )
+    let .Some(bad_gateway) = bad_host_gateway else { assert false; return }
+    let bad_json = bad_gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/sip_bad_get", "key=K1")
+    )
+    assert bad_json.status == 500
+    assert !bad_json.body.contains("secret-marker-not-json")
+}
+
+test "pagination envelope cursor bounds and discovery filtering" {
+    let config = default_config()
+    config.max_page_size = 2
+    config.max_cursor_len = 16
+    let .Some(gateway) = open(config, .None) else { assert false; return }
+    let first = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities", "limit=2")
+    )
+    assert first.status == 200
+    assert first.body == "{\"schema_version\":1,\"capabilities\":[\"sip_assets_get\",\"sip_locations_get\"],\"next_cursor\":\"c1:2\",\"has_more\":true}"
+    let second = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities", "limit=2&cursor=c1:2")
+    )
+    assert second.status == 200
+    assert second.body == "{\"schema_version\":1,\"capabilities\":[\"sip_parts_get\",\"sip_work_orders_get\"],\"next_cursor\":null,\"has_more\":false}"
+
+    let bound = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities", "limit=3")
+    )
+    assert bound.status == 400
+    let cursor_too_far = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities", "cursor=c1:99")
+    )
+    assert cursor_too_far.status == 400
+    let cursor_malformed = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities", "cursor=c1:02")
+    )
+    assert cursor_malformed.status == 400
+    let cursor_long = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities", "cursor=c1:12345678901234567")
+    )
+    assert cursor_long.status == 400
+    let duplicate_limit = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities", "limit=2&limit=2")
+    )
+    assert duplicate_limit.status == 400
+    let wrong_prefix = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities", "cursor=x1:2")
+    )
+    assert wrong_prefix.status == 400
+
+    // Auditor discovery hides the capability lacking part:read. With a page
+    // size of two, the first page is assets+locations and the second has only
+    // work orders; parts never appear.
+    let auditor_page_one = gateway.handle(
+        base_request("tok-north-auditor", .Get, "/v1/capabilities", "")
+    )
+    assert auditor_page_one.status == 200
+    assert auditor_page_one.body == "{\"schema_version\":1,\"capabilities\":[\"sip_assets_get\",\"sip_locations_get\"],\"next_cursor\":\"c1:2\",\"has_more\":true}"
+    let auditor_page_two = gateway.handle(
+        base_request("tok-north-auditor", .Get, "/v1/capabilities", "cursor=c1:2")
+    )
+    assert auditor_page_two.status == 200
+    assert auditor_page_two.body == "{\"schema_version\":1,\"capabilities\":[\"sip_work_orders_get\"],\"next_cursor\":null,\"has_more\":false}"
+    assert !auditor_page_one.body.contains("sip_parts_get")
+    assert !auditor_page_two.body.contains("sip_parts_get")
+}
+
+test "rate limits are per actor and tenant with bounded state and Retry-After" {
+    let config = default_config()
+    config.rate_limit_window_ms = 1000
+    config.rate_limit_actor = 2
+    config.rate_limit_tenant = 100
+    config.max_rate_buckets = 6
+    let .Some(gateway) = open(config, .None) else { assert false; return }
+    let first = base_request("tok-north-admin", .Get, "/v1/health", "")
+    first.received_at_ms = 100
+    assert gateway.handle(first).status == 200
+    let second = base_request("tok-north-admin", .Get, "/v1/health", "")
+    second.received_at_ms = 200
+    assert gateway.handle(second).status == 200
+    let limited = base_request("tok-north-admin", .Get, "/v1/health", "")
+    limited.received_at_ms = 300
+    let limited_resp = gateway.handle(limited)
+    assert limited_resp.status == 429
+    assert resp_header(limited_resp, "retry-after") == .Some("1")
+    assert limited_resp.body.contains("\"code\":\"rate_limited\"")
+    assert !limited_resp.body.contains("tok-north-admin")
+    let reset = base_request("tok-north-admin", .Get, "/v1/health", "")
+    reset.received_at_ms = 1200
+    assert gateway.handle(reset).status == 200
+
+    let tenant_config = default_config()
+    tenant_config.rate_limit_window_ms = 1000
+    tenant_config.rate_limit_actor = 100
+    tenant_config.rate_limit_tenant = 1
+    let .Some(tenant_gateway) = open(tenant_config, .None) else { assert false; return }
+    let admin_first = base_request("tok-north-admin", .Get, "/v1/health", "")
+    admin_first.received_at_ms = 500
+    assert tenant_gateway.handle(admin_first).status == 200
+    let viewer_second = base_request("tok-north-viewer", .Get, "/v1/health", "")
+    viewer_second.received_at_ms = 500
+    let tenant_limited = tenant_gateway.handle(viewer_second)
+    assert tenant_limited.status == 429
+    assert resp_header(tenant_limited, "retry-after") == .Some("1")
+
+    // Bounded bucket state survives many distinct actors/tenants without growth.
+    let bound_config = default_config()
+    bound_config.rate_limit_window_ms = 1000
+    bound_config.rate_limit_actor = 100
+    bound_config.rate_limit_tenant = 100
+    bound_config.max_rate_buckets = 4
+    let .Some(bounded) = open(bound_config, .None) else { assert false; return }
+    for i in 0..20 {
+        let request = base_request("tok-north-admin", .Get, "/v1/health", "")
+        request.received_at_ms = 100 + i * 10
+        assert bounded.handle(request).status == 200
+        if bounded.rate_bucket_count() > 4 {
+            assert false
+        }
+    }
+    let south_request = base_request("tok-south-manager", .Get, "/v1/health", "")
+    south_request.received_at_ms = 500
+    assert bounded.handle(south_request).status == 200
+    assert bounded.rate_bucket_count() <= 4
+}
+
+test "public refusals collapse and logs are bounded and redacted" {
+    let config = default_config()
+    config.max_log_entries = 5
+    let .Some(gateway) = open(config, mutations()) else { assert false; return }
+
+    // 401 collapses missing, unknown and revoked credentials.
+    let missing_auth = Request {
+        method: .Get, path: "/v1/capabilities", query: "",
+        headers: [Header { name: "Origin", value: "https://console.sip.example" }],
+        body: "", request_id: "same-401", traceparent: .None,
+        origin: "https://console.sip.example", remote: "10.0.0.5", tls: true,
+        forwarded_proto: "", received_at_ms: 100
+    }
+    let missing_resp = gateway.handle(missing_auth)
+    let unknown_req = base_request("tok-unknown", .Get, "/v1/capabilities", "")
+    unknown_req.request_id = "same-401"
+    let unknown_resp = gateway.handle(unknown_req)
+    let revoked_req = base_request("tok-north-revoked", .Get, "/v1/capabilities", "")
+    revoked_req.request_id = "same-401"
+    let revoked_resp = gateway.handle(revoked_req)
+    assert missing_resp.status == 401 && unknown_resp.status == 401 && revoked_resp.status == 401
+    assert missing_resp.body == unknown_resp.body
+    assert unknown_resp.body == revoked_resp.body
+
+    // 403 collapses missing origin, insecure transport and untrusted proxy.
+    let missing_origin = base_request("tok-north-admin", .Get, "/v1/health", "")
+    missing_origin.origin = ""
+    let missing_origin_resp = gateway.handle(missing_origin)
+    let insecure = base_request("tok-north-admin", .Get, "/v1/health", "")
+    insecure.tls = false
+    let insecure_resp = gateway.handle(insecure)
+    let untrusted = base_request("tok-north-admin", .Get, "/v1/health", "")
+    untrusted.tls = false
+    untrusted.forwarded_proto = "https"
+    let untrusted_resp = gateway.handle(untrusted)
+    assert missing_origin_resp.status == 403
+    assert insecure_resp.status == 403
+    assert untrusted_resp.status == 403
+    assert missing_origin_resp.body == insecure_resp.body
+    assert insecure_resp.body == untrusted_resp.body
+
+    // Kernel Missing and hidden/Denied both become the same 404 response.
+    let missing_record = gateway.handle(
+        base_request("tok-north-admin", .Get, "/v1/capabilities/sip_assets_get", "key=A9")
+    )
+    let hidden = gateway.handle(
+        base_request("tok-north-auditor", .Get, "/v1/capabilities/sip_parts_get", "key=P1")
+    )
+    assert missing_record.status == 404 && hidden.status == 404
+    assert missing_record.status == hidden.status
+    assert missing_record.body == hidden.body
+    assert !hidden.body.contains("denied") && !hidden.body.contains("part:read")
+    assert !hidden.body.contains("A9") && !hidden.body.contains("P1")
+
+    // Inputs and credentials never enter response bodies or redacted logs.
+    let marker = "marker-sensitive-123"
+    let marker_request = base_request(marker, .Get, "/v1/capabilities/sip_assets_get", "key=$marker")
+    let _ = gateway.handle(marker_request)
+    for entry in Gateway.logs(gateway) {
+        let encoded = std.json.encode(entry.clone())
+        assert !encoded.contains(marker)
+        assert !encoded.contains("tok-north-admin")
+        assert !encoded.contains("A1")
+        assert !encoded.contains("part:read")
+        assert entry.code != "denied" && entry.code != "stale_session"
+    }
+    let l = Gateway.logs(gateway)
+    assert l.len() <= 5
+
+    // Simple bounded-log check after more requests than the bound.
+    for i in 0..10 {
+        let request = base_request("tok-north-admin", .Get, "/v1/health", "")
+        request.request_id = "log-$i"
+        assert gateway.handle(request).status == 200
+    }
+    assert Gateway.logs(gateway).len() == 5
+}
+
+test "loopback adapter parses wire targets and enforces ingress boundaries" {
+    let .Some(gateway) = open(default_config(), .None) else { assert false; return }
+    let loopback = Loopback.new(gateway)
+    let trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let wire = WireRequest {
+        method: .Get, target: "/v1/health",
+        headers: [
+            Header { name: "Authorization", value: "Bearer tok-north-admin" },
+            Header { name: "Origin", value: "https://console.sip.example" },
+            Header { name: "X-Request-ID", value: "wire-1" },
+            Header { name: "Traceparent", value: trace.clone() }
+        ],
+        body: "", remote: "10.0.0.5", tls: true, received_at_ms: 100
+    }
+    let ok = loopback.handle(wire)
+    assert ok.status == 200
+    assert ok.request_id == "wire-1"
+    assert ok.traceparent == .Some(trace.clone())
+    assert resp_header(ok, "traceparent") == .Some(trace.clone())
+
+    let proxied = WireRequest {
+        method: .Get, target: "/v1/health",
+        headers: [
+            Header { name: "Authorization", value: "Bearer tok-north-admin" },
+            Header { name: "Origin", value: "https://console.sip.example" },
+            Header { name: "X-Forwarded-Proto", value: "https" }
+        ],
+        body: "", remote: "10.0.0.9", tls: false, received_at_ms: 100
+    }
+    assert loopback.handle(proxied).status == 200
+
+    let untrusted_proxy = WireRequest {
+        method: .Get, target: "/v1/health",
+        headers: [
+            Header { name: "Authorization", value: "Bearer tok-north-admin" },
+            Header { name: "Origin", value: "https://console.sip.example" },
+            Header { name: "X-Forwarded-Proto", value: "https" }
+        ],
+        body: "", remote: "10.0.0.5", tls: false, received_at_ms: 100
+    }
+    assert loopback.handle(untrusted_proxy).status == 403
+
+    let bad_target = WireRequest {
+        method: .Get, target: "https://evil.example/v1/health",
+        headers: [
+            Header { name: "Authorization", value: "Bearer tok-north-admin" },
+            Header { name: "Origin", value: "https://console.sip.example" }
+        ],
+        body: "", remote: "10.0.0.5", tls: true, received_at_ms: 100
+    }
+    assert loopback.handle(bad_target).status == 400
+
+    let missing_origin = WireRequest {
+        method: .Get, target: "/v1/health",
+        headers: [Header { name: "Authorization", value: "Bearer tok-north-admin" }],
+        body: "", remote: "10.0.0.5", tls: true, received_at_ms: 100
+    }
+    assert loopback.handle(missing_origin).status == 403
+
+    let duplicate_query = WireRequest {
+        method: .Get, target: "/v1/capabilities/sip_assets_get?key=A1&key=A2",
+        headers: [
+            Header { name: "Authorization", value: "Bearer tok-north-admin" },
+            Header { name: "Origin", value: "https://console.sip.example" }
+        ],
+        body: "", remote: "10.0.0.5", tls: true, received_at_ms: 100
+    }
+    assert loopback.handle(duplicate_query).status == 400
+
+    let injected_header = WireRequest {
+        method: .Get, target: "/v1/health",
+        headers: [
+            Header { name: "Authorization", value: "Bearer tok-north-admin" },
+            Header { name: "Origin", value: "https://console.sip.example" },
+            Header { name: "X-Request-ID", value: "ok\r\nX-Injected: yes" }
+        ],
+        body: "", remote: "10.0.0.5", tls: true, received_at_ms: 100
+    }
+    let injected_resp = loopback.handle(injected_header)
+    assert injected_resp.status == 400
+    assert !response_has_marker(injected_resp, "X-Injected")
+    assert headers_safe(injected_resp)
+
+    let read_wire = WireRequest {
+        method: .Get, target: "/v1/capabilities/sip_assets_get?key=A1",
+        headers: [
+            Header { name: "Authorization", value: "Bearer tok-north-admin" },
+            Header { name: "Origin", value: "https://console.sip.example" }
+        ],
+        body: "", remote: "10.0.0.5", tls: true, received_at_ms: 100
+    }
+    let read = loopback.handle(read_wire)
+    assert read.status == 200 && read.body.contains("\"organization\":\"north\"")
+}

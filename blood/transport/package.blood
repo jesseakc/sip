@@ -1,0 +1,10 @@
+Package {
+    name: "transport"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "sdk", caps: [] }
+        Dep { name: "kernel", caps: [] }
+        Dep { name: "identity", caps: [] }
+    ]
+}
