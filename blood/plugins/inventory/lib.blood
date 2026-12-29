@@ -1,0 +1,1774 @@
+namespace inventory
+
+// SIP Inventory domain foundation. Pure Blood: no filesystem, database, clock or
+// network access. Every state transition is explicit and validated before commit.
+
+pub const MAX_TEXT: u64 = 128
+pub const MAX_PRODUCTS: u64 = 128
+pub const MAX_VARIANTS: u64 = 32
+pub const MAX_PACKS: u64 = 16
+pub const MAX_LOCATIONS: u64 = 256
+pub const MAX_LOTS: u64 = 256
+pub const MAX_LEDGER_ENTRIES: u64 = 256
+pub const MAX_IDEMPOTENCY_KEYS: u64 = 256
+pub const MAX_BALANCES: u64 = 256
+pub const MAX_SERIALS: u64 = 256
+pub const MAX_REPLACEMENTS: u64 = 64
+pub const QTY_SCALE: i64 = 1_000_000
+pub const MAX_QTY_MICROS: i64 = 1_000_000_000_000_000
+
+@derive(Copy, Eq)
+pub enum InventoryError {
+    EmptyQuantity,
+    InvalidQuantity,
+    TooManyDecimals,
+    QuantityOverflow,
+    InexactConversion,
+    UnknownUnit,
+    InvalidConversion,
+    InvalidIdentifier,
+    InvalidSku,
+    InvalidGtin,
+    InvalidName,
+    InvalidPack,
+    DuplicatePack,
+    PackCycle,
+    DuplicateProduct,
+    DuplicateSku,
+    DuplicateGtin,
+    DuplicateVariant,
+    UnknownProduct,
+    ProductLimit,
+    VariantLimit,
+    UnknownLocation,
+    DuplicateLocation,
+    InvalidParent,
+    ParentCycle,
+    LocationLimit,
+    TenantMismatch,
+    UnknownLot,
+    DuplicateLot,
+    LotLimit,
+    LotRequired,
+    RecallBlocked,
+    LotExpired,
+    InvalidExpiry,
+    InvalidMovement,
+    ZeroQuantity,
+    InsufficientStock,
+    OverReserve,
+    ReservationExceeded,
+    NegativeStockDenied,
+    InsufficientTransit,
+    InvalidTransfer,
+    InvalidConditionTransition,
+    UnexpectedSerials,
+    SerialsRequired,
+    UnknownSerial,
+    DuplicateSerial,
+    SerialLimit,
+    SerialStateConflict,
+    InvalidReplacement,
+    ReplacementLimit,
+    IdempotencyConflict,
+    LedgerLimit,
+    IdempotencyLimit,
+    BalanceLimit
+}
+
+pub fn error_code(error: InventoryError) -> str {
+    match error {
+        .EmptyQuantity => "empty_quantity",
+        .InvalidQuantity => "invalid_quantity",
+        .TooManyDecimals => "too_many_decimals",
+        .QuantityOverflow => "quantity_overflow",
+        .InexactConversion => "inexact_conversion",
+        .UnknownUnit => "unknown_unit",
+        .InvalidConversion => "invalid_conversion",
+        .InvalidIdentifier => "invalid_identifier",
+        .InvalidSku => "invalid_sku",
+        .InvalidGtin => "invalid_gtin",
+        .InvalidName => "invalid_name",
+        .InvalidPack => "invalid_pack",
+        .DuplicatePack => "duplicate_pack",
+        .PackCycle => "pack_cycle",
+        .DuplicateProduct => "duplicate_product",
+        .DuplicateSku => "duplicate_sku",
+        .DuplicateGtin => "duplicate_gtin",
+        .DuplicateVariant => "duplicate_variant",
+        .UnknownProduct => "unknown_product",
+        .ProductLimit => "product_limit",
+        .VariantLimit => "variant_limit",
+        .UnknownLocation => "unknown_location",
+        .DuplicateLocation => "duplicate_location",
+        .InvalidParent => "invalid_parent",
+        .ParentCycle => "parent_cycle",
+        .LocationLimit => "location_limit",
+        .TenantMismatch => "tenant_mismatch",
+        .UnknownLot => "unknown_lot",
+        .DuplicateLot => "duplicate_lot",
+        .LotLimit => "lot_limit",
+        .LotRequired => "lot_required",
+        .RecallBlocked => "recall_blocked",
+        .LotExpired => "lot_expired",
+        .InvalidExpiry => "invalid_expiry",
+        .InvalidMovement => "invalid_movement",
+        .ZeroQuantity => "zero_quantity",
+        .InsufficientStock => "insufficient_stock",
+        .OverReserve => "over_reserve",
+        .ReservationExceeded => "reservation_exceeded",
+        .NegativeStockDenied => "negative_stock_denied",
+        .InsufficientTransit => "insufficient_transit",
+        .InvalidTransfer => "invalid_transfer",
+        .InvalidConditionTransition => "invalid_condition_transition",
+        .UnexpectedSerials => "unexpected_serials",
+        .SerialsRequired => "serials_required",
+        .UnknownSerial => "unknown_serial",
+        .DuplicateSerial => "duplicate_serial",
+        .SerialLimit => "serial_limit",
+        .SerialStateConflict => "serial_state_conflict",
+        .InvalidReplacement => "invalid_replacement",
+        .ReplacementLimit => "replacement_limit",
+        .IdempotencyConflict => "idempotency_conflict",
+        .LedgerLimit => "ledger_limit",
+        .IdempotencyLimit => "idempotency_limit",
+        .BalanceLimit => "balance_limit"
+    }
+}
+
+// Exact decimal quantities: signed integer micro-units, never floating point.
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Qty {
+    pub micros: i64
+}
+
+pub fn qty_zero() -> Qty { Qty { micros: 0 } }
+pub fn qty_one() -> Qty { Qty { micros: QTY_SCALE } }
+
+pub fn qty_from_int(value: i64) -> Result<Qty, InventoryError> {
+    if value > 1_000_000_000 || value < -1_000_000_000 { return .Err(.QuantityOverflow) }
+    .Ok(Qty { micros: value * QTY_SCALE })
+}
+
+pub fn qty_add(a: Qty, b: Qty) -> Result<Qty, InventoryError> {
+    if b.micros > 0 && a.micros > MAX_QTY_MICROS - b.micros { return .Err(.QuantityOverflow) }
+    if b.micros < 0 && a.micros < -MAX_QTY_MICROS - b.micros { return .Err(.QuantityOverflow) }
+    .Ok(Qty { micros: a.micros + b.micros })
+}
+
+pub fn qty_sub(a: Qty, b: Qty) -> Result<Qty, InventoryError> {
+    if b.micros == -MAX_QTY_MICROS {
+        if a.micros > 0 { return .Err(.QuantityOverflow) }
+        .Ok(Qty { micros: a.micros + MAX_QTY_MICROS })
+    } else {
+        qty_add(a, Qty { micros: -b.micros })
+    }
+}
+
+pub fn qty_neg(a: Qty) -> Result<Qty, InventoryError> {
+    if a.micros == -MAX_QTY_MICROS { return .Err(.QuantityOverflow) }
+    .Ok(Qty { micros: -a.micros })
+}
+
+pub fn qty_compare(a: Qty, b: Qty) -> Ordering {
+    if a.micros < b.micros { .Less } else if a.micros > b.micros { .Greater } else { .Equal }
+}
+
+pub fn qty_parse(text: str) -> Result<Qty, InventoryError> {
+    let len = text.len()
+    if len == 0 { return .Err(.EmptyQuantity) }
+    if len > 40 { return .Err(.QuantityOverflow) }
+    let i: u64 = 0
+    let negative = false
+    if text.byte(0) == '-' {
+        negative = true
+        i = 1
+        if len == 1 { return .Err(.InvalidQuantity) }
+    }
+    let int_part: i64 = 0
+    let frac_part: i64 = 0
+    let frac_digits: u64 = 0
+    let seen_dot = false
+    let digits: u64 = 0
+    while i < len {
+        let b = text.byte(i)
+        if b == '.' {
+            if seen_dot { return .Err(.InvalidQuantity) }
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            digits += 1
+            let d: i64 = (b - '0').to_i64()
+            if seen_dot {
+                if frac_digits == 6 { return .Err(.TooManyDecimals) }
+                frac_digits += 1
+                frac_part = frac_part * 10 + d
+            } else {
+                if int_part > 1_000_000_000 { return .Err(.QuantityOverflow) }
+                int_part = int_part * 10 + d
+                if int_part > 1_000_000_000 { return .Err(.QuantityOverflow) }
+            }
+        } else {
+            return .Err(.InvalidQuantity)
+        }
+        i += 1
+    }
+    if digits == 0 { return .Err(.InvalidQuantity) }
+    let frac_scaled = frac_part
+    while frac_digits < 6 {
+        frac_scaled *= 10
+        frac_digits += 1
+    }
+    let magnitude = int_part * QTY_SCALE + frac_scaled
+    if magnitude > MAX_QTY_MICROS { return .Err(.QuantityOverflow) }
+    if negative && magnitude > 0 { .Ok(Qty { micros: -magnitude }) } else { .Ok(Qty { micros: magnitude }) }
+}
+
+priv fn digit_text(d: u64) -> str {
+    match d {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        _ => "9"
+    }
+}
+
+pub fn qty_format(value: Qty) -> str {
+    let negative = value.micros < 0
+    let magnitude: i64 = if negative { -value.micros } else { value.micros }
+    let whole = magnitude / QTY_SCALE
+    let frac = magnitude % QTY_SCALE
+    let out = ""
+    if negative { out.push("-") }
+    std.text.push_i64(mut out, whole)
+    if frac > 0 {
+        let digits = ""
+        let rem = frac
+        let divisor: i64 = 100_000
+        for _ in 0..6 {
+            let d = rem / divisor
+            rem %= divisor
+            divisor /= 10
+            digits.push(digit_text(d.to_u64()))
+        }
+        let keep: u64 = 6
+        while keep > 0 && digits.byte(keep - 1) == '0' { keep -= 1 }
+        out.push(".")
+        out.push(digits[0..keep])
+    }
+    out
+}
+
+// Shared identifier and text validation. Ids are immutable after insertion.
+pub fn valid_id(value: str) -> bool {
+    if value.len() == 0 || value.len() > 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn valid_text(value: str) -> bool {
+    if value.trim().is_empty() || value != value.trim() || value.len() > MAX_TEXT { return false }
+    true
+}
+
+pub fn valid_sku(value: str) -> bool {
+    if value.len() == 0 || value.len() > 64 { return false }
+    let alnum = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit = b >= '0' && b <= '9'
+        if letter || digit { alnum = true }
+        let ok = letter || digit || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    alnum
+}
+
+// GS1 modulo-10 check digit for GTIN-8, UPC-A/GTIN-12, EAN-13/GTIN-13 and GTIN-14.
+pub fn valid_gtin(value: str) -> bool {
+    let len = value.len()
+    if len != 8 && len != 12 && len != 13 && len != 14 { return false }
+    let sum: u64 = 0
+    let weight: u64 = 3
+    let i = len
+    while i > 0 {
+        i -= 1
+        let b = value.byte(i)
+        if b < '0' || b > '9' { return false }
+        if i + 1 < len {
+            sum += (b - '0').to_u64() * weight
+            weight = if weight == 3 { 1 } else { 3 }
+        }
+    }
+    let check = (10 - (sum % 10)) % 10
+    let last = value.byte(len - 1)
+    check == (last - '0').to_u64()
+}
+
+pub fn valid_expiry(value: str) -> bool {
+    if value.len() != 10 { return false }
+    for i in 0..10 {
+        let b = value.byte(i)
+        if i == 4 || i == 7 {
+            if b != '-' { return false }
+        } else if b < '0' || b > '9' {
+            return false
+        }
+    }
+    let month = (value.byte(5) - '0').to_u64() * 10 + (value.byte(6) - '0').to_u64()
+    let day = (value.byte(8) - '0').to_u64() * 10 + (value.byte(9) - '0').to_u64()
+    month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+@derive(Copy, Eq)
+pub enum TrackingMode { Untracked, Lot, Serial }
+
+pub fn tracking_mode_wire(mode: TrackingMode) -> str {
+    match mode {
+        .Untracked => "untracked",
+        .Lot => "lot",
+        .Serial => "serial"
+    }
+}
+
+@derive(Eq)
+pub struct PackConversion {
+    pub from_unit: str
+    pub to_unit: str
+    pub factor: Qty
+}
+
+@derive(Eq)
+pub struct Variant {
+    pub id: str
+    pub sku: str
+    pub gtin: Option<str>
+    pub name: str
+}
+
+@derive(Eq)
+pub struct Product {
+    pub id: str
+    pub tenant: str
+    pub sku: str
+    pub gtin: Option<str>
+    pub name: str
+    pub category: str
+    pub base_unit: str
+    pub tracking: TrackingMode
+    pub variants: Vec<Variant>,
+    pub packs: Vec<PackConversion>
+}
+
+priv fn pack_reachable(packs: Vec<PackConversion>, start: str, target: str) -> bool {
+    let seen: Vec<str> = []
+    let frontier: Vec<str> = [start.clone()]
+    let head: u64 = 0
+    while head < frontier.len() {
+        let unit = frontier[head].clone()
+        head += 1
+        if seen.contains(unit) { continue }
+        if unit == target { return true }
+        seen.push(unit.clone())
+        for pack in packs {
+            if pack.from_unit == unit {
+                frontier.push(pack.to_unit.clone())
+            }
+        }
+    }
+    false
+}
+
+pub fn packs_valid(base_unit: str, packs: Vec<PackConversion>) -> Result<(), InventoryError> {
+    if !valid_sku(base_unit) { return .Err(.InvalidConversion) }
+    if packs.len() > MAX_PACKS { return .Err(.InvalidPack) }
+    for i in 0..packs.len() {
+        let pack = packs[i]
+        if !valid_sku(pack.from_unit) || !valid_sku(pack.to_unit) ||
+            pack.from_unit == pack.to_unit || pack.factor.micros <= 0 ||
+            pack.factor.micros > MAX_QTY_MICROS {
+            return .Err(.InvalidPack)
+        }
+        for j in 0..i {
+            let prior = packs[j]
+            if prior.from_unit == pack.from_unit && prior.to_unit == pack.to_unit {
+                return .Err(.DuplicatePack)
+            }
+        }
+        if pack_reachable(packs, pack.to_unit, pack.from_unit) {
+            return .Err(.PackCycle)
+        }
+    }
+    .Ok(())
+}
+
+pub fn product_validate(product: Product) -> Result<(), InventoryError> {
+    if !valid_id(product.id) || !valid_text(product.tenant) { return .Err(.InvalidIdentifier) }
+    if !valid_sku(product.sku) { return .Err(.InvalidSku) }
+    if product.gtin is .Some(code) && !valid_gtin(code) { return .Err(.InvalidGtin) }
+    if !valid_text(product.name) { return .Err(.InvalidName) }
+    if product.category.len() > MAX_TEXT { return .Err(.InvalidName) }
+    if !valid_sku(product.base_unit) { return .Err(.InvalidConversion) }
+    if product.variants.len() > MAX_VARIANTS { return .Err(.VariantLimit) }
+    for i in 0..product.variants.len() {
+        let variant = product.variants[i]
+        if !valid_id(variant.id) || !valid_text(variant.name) { return .Err(.InvalidIdentifier) }
+        if !valid_sku(variant.sku) { return .Err(.InvalidSku) }
+        if variant.sku == product.sku { return .Err(.DuplicateSku) }
+        if variant.gtin is .Some(code) && !valid_gtin(code) { return .Err(.InvalidGtin) }
+        for j in 0..i {
+            let prior = product.variants[j]
+            if prior.id == variant.id { return .Err(.DuplicateVariant) }
+            if prior.sku == variant.sku { return .Err(.DuplicateSku) }
+            if prior.gtin is .Some(code) && variant.gtin is .Some(other) && code == other {
+                return .Err(.DuplicateGtin)
+            }
+        }
+        if product.gtin is .Some(code) && variant.gtin is .Some(other) && code == other {
+            return .Err(.DuplicateGtin)
+        }
+    }
+    packs_valid(product.base_unit, product.packs)
+}
+
+priv fn catalog_conflict(products: Vec<Product>, product: Product) -> Option<InventoryError> {
+    for existing in products {
+        if existing.id == product.id { return .Some(.DuplicateProduct) }
+        if existing.sku == product.sku { return .Some(.DuplicateSku) }
+        if existing.gtin is .Some(code) && product.gtin is .Some(other) && code == other {
+            return .Some(.DuplicateGtin)
+        }
+        for variant in product.variants {
+            if existing.sku == variant.sku { return .Some(.DuplicateSku) }
+            if existing.gtin is .Some(code) && variant.gtin is .Some(other) && code == other {
+                return .Some(.DuplicateGtin)
+            }
+            for prior in existing.variants {
+                if prior.id == variant.id { return .Some(.DuplicateVariant) }
+                if prior.sku == variant.sku { return .Some(.DuplicateSku) }
+                if prior.gtin is .Some(code) && variant.gtin is .Some(other) && code == other {
+                    return .Some(.DuplicateGtin)
+                }
+            }
+        }
+        for other in existing.variants {
+            if other.sku == product.sku { return .Some(.DuplicateSku) }
+            if other.gtin is .Some(code) && product.gtin is .Some(other_gtin) && code == other_gtin {
+                return .Some(.DuplicateGtin)
+            }
+        }
+    }
+    .None
+}
+
+pub fn product_index(products: Vec<Product>, product_id: str) -> Option<u64> {
+    for i in 0..products.len() {
+        if products[i].id == product_id { return .Some(i) }
+    }
+    .None
+}
+
+// Locations form a strict hierarchy. Mobile units and vessels may be roots or
+// attached to a site. Parent references are validated for both kind and cycles.
+@derive(Copy, Eq, std.Json)
+pub enum LocationKind { Site, Zone, Aisle, Rack, Shelf, Bin, Mobile, Vessel }
+
+pub fn location_kind_wire(kind: LocationKind) -> str {
+    match kind {
+        .Site => "SITE",
+        .Zone => "ZONE",
+        .Aisle => "AISLE",
+        .Rack => "RACK",
+        .Shelf => "SHELF",
+        .Bin => "BIN",
+        .Mobile => "MOBILE",
+        .Vessel => "VESSEL"
+    }
+}
+
+pub fn location_kind_parse(text: str) -> Option<LocationKind> {
+    match text {
+        "SITE" => .Some(.Site),
+        "ZONE" => .Some(.Zone),
+        "AISLE" => .Some(.Aisle),
+        "RACK" => .Some(.Rack),
+        "SHELF" => .Some(.Shelf),
+        "BIN" => .Some(.Bin),
+        "MOBILE" => .Some(.Mobile),
+        "VESSEL" => .Some(.Vessel),
+        _ => .None
+    }
+}
+
+@derive(Eq)
+pub struct Location {
+    pub id: str
+    pub tenant: str
+    pub code: str
+    pub name: str
+    pub kind: LocationKind
+    pub parent_id: Option<str>
+    pub facility_type: str
+}
+
+priv fn location_index(locations: Vec<Location>, id: str) -> Option<u64> {
+    for i in 0..locations.len() {
+        if locations[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parent_kind_valid(kind: LocationKind, parent: Option<LocationKind>) -> bool {
+    match kind {
+        .Site => parent.is_none(),
+        .Zone => match parent {
+            .Some(p) => p == .Site,
+            .None => false
+        },
+        .Aisle => match parent {
+            .Some(p) => p == .Zone,
+            .None => false
+        },
+        .Rack => match parent {
+            .Some(p) => p == .Aisle,
+            .None => false
+        },
+        .Shelf => match parent {
+            .Some(p) => p == .Rack,
+            .None => false
+        },
+        .Bin => match parent {
+            .Some(p) => p == .Shelf,
+            .None => false
+        },
+        .Mobile => match parent {
+            .Some(p) => p == .Site,
+            .None => true
+        },
+        .Vessel => match parent {
+            .Some(p) => p == .Site,
+            .None => true
+        }
+    }
+}
+
+// Validates the complete parent graph, including cycles, even for data supplied
+// directly rather than through add_location.
+pub fn locations_valid(locations: Vec<Location>) -> Result<(), InventoryError> {
+    if locations.len() > MAX_LOCATIONS { return .Err(.LocationLimit) }
+    let ids: Vec<str> = []
+    let codes: Vec<str> = []
+    for i in 0..locations.len() {
+        let loc = locations[i]
+        if !valid_id(loc.id) || !valid_text(loc.tenant) { return .Err(.InvalidIdentifier) }
+        if !valid_sku(loc.code) || !valid_text(loc.name) { return .Err(.InvalidName) }
+        if loc.facility_type.len() > MAX_TEXT { return .Err(.InvalidName) }
+        if ids.contains(loc.id) { return .Err(.DuplicateLocation) }
+        if codes.contains(loc.code) { return .Err(.DuplicateLocation) }
+        ids.push(loc.id.clone())
+        codes.push(loc.code.clone())
+        let parent_kind: Option<LocationKind> = .None
+        if loc.parent_id is .Some(parent_id) {
+            if parent_id == loc.id { return .Err(.ParentCycle) }
+            let .Some(parent_index) = location_index(locations, parent_id) else {
+                return .Err(.InvalidParent)
+            }
+            let parent = locations[parent_index]
+            if parent.tenant != loc.tenant { return .Err(.TenantMismatch) }
+            parent_kind = .Some(parent.kind)
+            let seen: Vec<str> = [loc.id.clone()]
+            let cursor = parent_id.clone()
+            let steps: u64 = 0
+            let ended = false
+            while !ended {
+                if seen.contains(cursor) { return .Err(.ParentCycle) }
+                seen.push(cursor.clone())
+                let .Some(ancestor_index) = location_index(locations, cursor) else {
+                    return .Err(.InvalidParent)
+                }
+                match locations[ancestor_index].parent_id {
+                    .Some(next) => {
+                        cursor = next.clone()
+                        steps += 1
+                        if steps > locations.len() { return .Err(.ParentCycle) }
+                    }
+                    .None => ended = true
+                }
+            }
+        }
+        if !parent_kind_valid(loc.kind, parent_kind) { return .Err(.InvalidParent) }
+    }
+    .Ok(())
+}
+@derive(Eq)
+pub struct Lot {
+    pub tenant: str
+    pub product_id: str
+    pub code: str
+    pub expires_on: Option<str>
+    pub received_at: u64
+    pub supplier: Option<str>
+    pub recalled: bool
+}
+
+priv fn lot_index(lots: Vec<Lot>, product_id: str, code: str) -> Option<u64> {
+    for i in 0..lots.len() {
+        if lots[i].product_id == product_id && lots[i].code == code { return .Some(i) }
+    }
+    .None
+}
+
+pub fn lot_lookup(inv: Inventory, product_id: str, code: str) -> Option<Lot> {
+    let .Some(index) = lot_index(inv.lots, product_id, code) else { return .None }
+    .Some(inv.lots[index].clone())
+}
+
+@derive(Eq)
+pub struct Inventory {
+    pub organization: str
+    pub products: Vec<Product>,
+    pub locations: Vec<Location>,
+    pub lots: Vec<Lot>,
+    pub ledger: Vec<Movement>,
+    pub balances: Vec<Balance>,
+    pub idempotency: Vec<IdempotencyRecord>,
+    pub serials: Vec<SerializedUnit>,
+    pub replacements: Vec<ReplacementLink>
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Condition { Sellable, Damaged, Quarantined }
+
+pub fn condition_wire(condition: Condition) -> str {
+    match condition {
+        .Sellable => "SELLABLE",
+        .Damaged => "DAMAGED",
+        .Quarantined => "QUARANTINED"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MovementKind {
+    Receive, Transfer, Reserve, Release, Pick, Adjust, Consume, Return, Quarantine, Dispose
+}
+
+pub fn movement_kind_wire(kind: MovementKind) -> str {
+    match kind {
+        .Receive => "receive",
+        .Transfer => "transfer",
+        .Reserve => "reserve",
+        .Release => "release",
+        .Pick => "pick",
+        .Adjust => "adjust",
+        .Consume => "consume",
+        .Return => "return",
+        .Quarantine => "quarantine",
+        .Dispose => "dispose"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SerialStatus { InStock, InTransit, Issued, Deployed, Consumed, Disposed }
+
+pub fn serial_status_wire(status: SerialStatus) -> str {
+    match status {
+        .InStock => "in_stock",
+        .InTransit => "in_transit",
+        .Issued => "issued",
+        .Deployed => "deployed",
+        .Consumed => "consumed",
+        .Disposed => "disposed"
+    }
+}
+
+@derive(Eq)
+pub struct ReplacementSpec {
+    pub old_serial: str
+    pub new_serial: str
+    pub asset_id: str
+    pub work_order_id: str
+}
+
+@derive(Eq)
+pub struct MovementRequest {
+    pub kind: MovementKind
+    pub product_id: str
+    pub location_id: str
+    pub from_location_id: str = ""
+    pub quantity: Qty
+    pub lot: str = ""
+    pub condition: Condition = .Sellable
+    pub owner: str = ""
+    pub actor: str
+    pub timestamp: str
+    pub reason: str
+    pub source: str
+    pub correlation_id: str
+    pub idempotency_key: str
+    pub adjust_add: bool = true
+    pub transit: bool = false
+    pub serials: Vec<str> = []
+    pub replacement: Option<ReplacementSpec> = .None
+}
+
+@derive(Eq)
+pub struct BalanceEffect {
+    pub product_id: str
+    pub location_id: str
+    pub lot: str
+    pub condition: Condition
+    pub owner: str
+    pub on_hand_delta: Qty
+    pub reserved_delta: Qty
+    pub in_transit_delta: Qty
+}
+
+@derive(Eq)
+pub struct StockKey {
+    pub tenant: str
+    pub product_id: str
+    pub location_id: str
+    pub lot: str
+    pub condition: Condition
+    pub owner: str
+}
+
+@derive(Eq)
+pub struct Balance {
+    pub key: StockKey
+    pub on_hand: Qty
+    pub reserved: Qty
+    pub available: Qty
+    pub in_transit: Qty
+}
+
+@derive(Eq)
+pub struct SerializedUnit {
+    pub tenant: str
+    pub serial: str
+    pub product_id: str
+    pub lot: str
+    pub location_id: str
+    pub condition: Condition
+    pub owner: str
+    pub status: SerialStatus
+    pub asset_id: Option<str>
+    pub work_order_id: Option<str>
+}
+
+@derive(Eq)
+pub struct ReplacementLink {
+    pub tenant: str
+    pub product_id: str
+    pub old_serial: str
+    pub new_serial: str
+    pub asset_id: str
+    pub work_order_id: str
+    pub movement_sequence: u64
+    pub timestamp: str
+    pub correlation_id: str
+}
+
+@derive(Eq)
+pub struct Movement {
+    pub sequence: u64
+    pub tenant: str
+    pub kind: MovementKind
+    pub product_id: str
+    pub location_id: str
+    pub from_location_id: Option<str>
+    pub quantity: Qty
+    pub lot: str
+    pub condition: Condition
+    pub owner: str
+    pub actor: str
+    pub timestamp: str
+    pub reason: str
+    pub source: str
+    pub correlation_id: str
+    pub idempotency_key: str
+    pub transit: bool
+    pub adjust_add: bool
+    pub effects: Vec<BalanceEffect>
+    pub serials: Vec<str>
+    pub replacement: Option<ReplacementLink>
+}
+
+@derive(Eq)
+pub struct IdempotencyRecord {
+    pub key: str
+    pub request: MovementRequest
+    pub sequence: u64
+}
+
+@derive(Copy, Eq)
+pub struct MovementPolicy {
+    pub allow_negative_stock: bool
+}
+
+@derive(Eq)
+pub struct Posting {
+    pub movement: Movement
+    pub duplicate: bool
+}
+
+pub fn Inventory.new(organization: str) -> Inventory {
+    Inventory {
+        organization: organization.clone(),
+        products: [], locations: [], lots: [], ledger: [], balances: [],
+        idempotency: [], serials: [], replacements: []
+    }
+}
+
+pub fn Inventory.add_product(mut inv: Inventory, product: Product) -> Result<(), InventoryError> {
+    if product.tenant != inv.organization { return .Err(.TenantMismatch) }
+    product_validate(product)?
+    if inv.products.len() >= MAX_PRODUCTS { return .Err(.ProductLimit) }
+    let conflict = catalog_conflict(inv.products, product)
+    if conflict is .Some(_) {
+        let .Some(error) = conflict else { return .Err(.DuplicateProduct) }
+        return .Err(error)
+    }
+    inv.products.push(product.clone())
+    .Ok(())
+}
+
+pub fn product_lookup(inv: Inventory, product_id: str) -> Option<Product> {
+    let .Some(index) = product_index(inv.products, product_id) else { return .None }
+    .Some(inv.products[index].clone())
+}
+
+pub fn Inventory.add_location(mut inv: Inventory, location: Location) -> Result<(), InventoryError> {
+    if location.tenant != inv.organization { return .Err(.TenantMismatch) }
+    if inv.locations.len() >= MAX_LOCATIONS { return .Err(.LocationLimit) }
+    let proposed = inv.locations.clone()
+    proposed.push(location.clone())
+    locations_valid(proposed)?
+    inv.locations.push(location.clone())
+    .Ok(())
+}
+
+pub fn location_lookup(inv: Inventory, location_id: str) -> Option<Location> {
+    let .Some(index) = location_index(inv.locations, location_id) else { return .None }
+    .Some(inv.locations[index].clone())
+}
+
+pub fn Inventory.add_lot(mut inv: Inventory, lot: Lot) -> Result<(), InventoryError> {
+    if lot.tenant != inv.organization { return .Err(.TenantMismatch) }
+    if inv.lots.len() >= MAX_LOTS { return .Err(.LotLimit) }
+    if product_index(inv.products, lot.product_id).is_none() { return .Err(.UnknownProduct) }
+    if !valid_sku(lot.code) { return .Err(.InvalidIdentifier) }
+    if lot.expires_on is .Some(expiry) && !valid_expiry(expiry) { return .Err(.InvalidExpiry) }
+    if lot_index(inv.lots, lot.product_id, lot.code).is_some() { return .Err(.DuplicateLot) }
+    inv.lots.push(lot.clone())
+    .Ok(())
+}
+
+pub fn Inventory.recall_lot(mut inv: Inventory, product_id: str, code: str) -> Result<(), InventoryError> {
+    let .Some(index) = lot_index(inv.lots, product_id, code) else { return .Err(.UnknownLot) }
+    inv.lots[index].recalled = true
+    .Ok(())
+}
+
+pub fn Inventory.register_serial(mut inv: Inventory, unit: SerializedUnit) -> Result<(), InventoryError> {
+    if unit.tenant != inv.organization { return .Err(.TenantMismatch) }
+    if !valid_sku(unit.serial) { return .Err(.InvalidIdentifier) }
+    if product_index(inv.products, unit.product_id).is_none() { return .Err(.UnknownProduct) }
+    if location_index(inv.locations, unit.location_id).is_none() { return .Err(.UnknownLocation) }
+    if inv.serials.len() >= MAX_SERIALS { return .Err(.SerialLimit) }
+    for existing in inv.serials {
+        if existing.serial == unit.serial { return .Err(.DuplicateSerial) }
+    }
+    inv.serials.push(unit.clone())
+    .Ok(())
+}
+
+priv fn gcd_pos(a_in: i64, b_in: i64) -> i64 {
+    let a = a_in
+    let b = b_in
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    a
+}
+
+priv fn qty_mul_checked(a: Qty, b: Qty) -> Result<Qty, InventoryError> {
+    if a.micros == 0 || b.micros == 0 { return .Ok(qty_zero()) }
+    let negative = (a.micros < 0) != (b.micros < 0)
+    let a_abs: i64 = if a.micros < 0 { -a.micros } else { a.micros }
+    let b_abs: i64 = if b.micros < 0 { -b.micros } else { b.micros }
+    let divisor = gcd_pos(QTY_SCALE, b_abs)
+    let b_reduced = b_abs / divisor
+    let denom = QTY_SCALE / divisor
+    if a_abs % denom != 0 { return .Err(.InexactConversion) }
+    let a_reduced = a_abs / denom
+    if a_reduced > MAX_QTY_MICROS / b_reduced { return .Err(.QuantityOverflow) }
+    let magnitude = a_reduced * b_reduced
+    if magnitude > MAX_QTY_MICROS { return .Err(.QuantityOverflow) }
+    if negative { .Ok(Qty { micros: -magnitude }) } else { .Ok(Qty { micros: magnitude }) }
+}
+
+priv fn qty_div_checked(a: Qty, b: Qty) -> Result<Qty, InventoryError> {
+    if b.micros == 0 { return .Err(.InvalidConversion) }
+    if a.micros == 0 { return .Ok(qty_zero()) }
+    let negative = (a.micros < 0) != (b.micros < 0)
+    let a_abs: i64 = if a.micros < 0 { -a.micros } else { a.micros }
+    let b_abs: i64 = if b.micros < 0 { -b.micros } else { b.micros }
+    let divisor = gcd_pos(a_abs, b_abs)
+    let a_reduced = a_abs / divisor
+    let b_reduced = b_abs / divisor
+    if QTY_SCALE % b_reduced != 0 { return .Err(.InexactConversion) }
+    let factor = QTY_SCALE / b_reduced
+    if a_reduced > MAX_QTY_MICROS / factor { return .Err(.QuantityOverflow) }
+    let magnitude = a_reduced * factor
+    if magnitude > MAX_QTY_MICROS { return .Err(.QuantityOverflow) }
+    if negative { .Ok(Qty { micros: -magnitude }) } else { .Ok(Qty { micros: magnitude }) }
+}
+
+priv fn conversion_reachable(packs: Vec<PackConversion>, start: str, target: str) -> bool {
+    let seen: Vec<str> = []
+    let frontier: Vec<str> = [start.clone()]
+    let head: u64 = 0
+    while head < frontier.len() {
+        let unit = frontier[head].clone()
+        head += 1
+        if seen.contains(unit) { continue }
+        if unit == target { return true }
+        seen.push(unit.clone())
+        for pack in packs {
+            if pack.from_unit == unit { frontier.push(pack.to_unit.clone()) }
+            if pack.to_unit == unit { frontier.push(pack.from_unit.clone()) }
+        }
+    }
+    false
+}
+
+// Exact pack conversion over explicit conversion edges. Inexact or overflowing
+// results are rejected instead of rounded. Cycles are rejected by packs_valid.
+pub fn qty_convert(value: Qty, from_unit: str, to_unit: str, packs: Vec<PackConversion>) -> Result<Qty, InventoryError> {
+    packs_valid(from_unit, packs)?
+    if from_unit == to_unit { return .Ok(value) }
+    if !conversion_reachable(packs, from_unit, to_unit) {
+        return .Err(.UnknownUnit)
+    }
+    let units: Vec<str> = [from_unit.clone()]
+    let amounts: Vec<Qty> = [value]
+    let visited: Vec<str> = []
+    let head: u64 = 0
+    let saw_inexact = false
+    let saw_overflow = false
+    while head < units.len() {
+        let unit = units[head].clone()
+        let amount = amounts[head]
+        head += 1
+        if unit == to_unit { return .Ok(amount) }
+        if visited.contains(unit) { continue }
+        visited.push(unit.clone())
+        for pack in packs {
+            let direction: i64 = if pack.from_unit == unit {
+                1
+            } else if pack.to_unit == unit {
+                -1
+            } else {
+                0
+            }
+            if direction == 0 { continue }
+            let step = if direction == 1 {
+                qty_mul_checked(amount, pack.factor)
+            } else {
+                qty_div_checked(amount, pack.factor)
+            }
+            match step {
+                .Ok(next) => {
+                    let target = if direction == 1 { pack.to_unit.clone() } else { pack.from_unit.clone() }
+                    if !visited.contains(target) {
+                        units.push(target)
+                        amounts.push(next)
+                    }
+                }
+                .Err(.InexactConversion) => saw_inexact = true,
+                .Err(.QuantityOverflow) => saw_overflow = true,
+                .Err(error) => return .Err(error)
+            }
+        }
+    }
+    if saw_overflow { return .Err(.QuantityOverflow) }
+    if saw_inexact { return .Err(.InexactConversion) }
+    .Err(.UnknownUnit)
+}
+priv fn stock_key(tenant: str, product_id: str, condition: Condition, location_id: str, lot: str, owner: str) -> StockKey {
+    StockKey {
+        tenant: tenant.clone(), product_id: product_id.clone(), location_id: location_id.clone(),
+        lot: lot.clone(), condition, owner: owner.clone()
+    }
+}
+
+priv fn zero_balance(key: StockKey) -> Balance {
+    Balance {
+        key: key.clone(), on_hand: qty_zero(), reserved: qty_zero(), available: qty_zero(), in_transit: qty_zero()
+    }
+}
+
+priv fn balance_index(balances: Vec<Balance>, key: StockKey) -> Option<u64> {
+    for i in 0..balances.len() {
+        if balances[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn balance_for(inv: Inventory, key: StockKey) -> Balance {
+    let .Some(index) = balance_index(inv.balances, key) else { return zero_balance(key) }
+    inv.balances[index].clone()
+}
+
+pub fn balance_lookup(inv: Inventory, product_id: str, location_id: str, lot: str, condition: Condition, owner: str) -> Option<Balance> {
+    let effective_owner = if owner.is_empty() { inv.organization.clone() } else { owner.clone() }
+    let key = stock_key(inv.organization, product_id, condition, location_id, lot, effective_owner)
+    let .Some(index) = balance_index(inv.balances, key) else { return .None }
+    .Some(inv.balances[index].clone())
+}
+
+priv fn make_effect(product_id: str, location_id: str, lot: str, condition: Condition, owner: str, on_hand: Qty, reserved: Qty, in_transit: Qty) -> BalanceEffect {
+    BalanceEffect {
+        product_id: product_id.clone(), location_id: location_id.clone(), lot: lot.clone(),
+        condition, owner: owner.clone(), on_hand_delta: on_hand,
+        reserved_delta: reserved, in_transit_delta: in_transit
+    }
+}
+
+priv fn apply_effect(mut balances: Vec<Balance>, tenant: str, effect: BalanceEffect) -> Result<(), InventoryError> {
+    let key = stock_key(tenant, effect.product_id, effect.condition, effect.location_id, effect.lot, effect.owner)
+    let idx: u64 = match balance_index(balances, key) {
+        .Some(index) => index,
+        .None => {
+            balances.push(zero_balance(key))
+            balances.len() - 1
+        }
+    }
+    let current = balances[idx].clone()
+    let on_hand = qty_add(current.on_hand, effect.on_hand_delta)?
+    let reserved = qty_add(current.reserved, effect.reserved_delta)?
+    let available = qty_sub(on_hand, reserved)?
+    let in_transit = qty_add(current.in_transit, effect.in_transit_delta)?
+    balances[idx] = Balance {
+        key: current.key.clone(), on_hand, reserved, available, in_transit
+    }
+    .Ok(())
+}
+
+pub fn project_balances(tenant: str, ledger: Vec<Movement>) -> Result<Vec<Balance>, InventoryError> {
+    let balances: Vec<Balance> = []
+    for movement in ledger {
+        if movement.tenant != tenant { continue }
+        for effect in movement.effects {
+            apply_effect(mut balances, tenant, effect)?
+        }
+    }
+    .Ok(balances)
+}
+
+priv fn movement_fields_valid(request: MovementRequest) -> bool {
+    valid_text(request.product_id) && valid_text(request.location_id) &&
+        (request.from_location_id.is_empty() || valid_text(request.from_location_id)) &&
+        (request.lot.is_empty() || valid_sku(request.lot)) &&
+        (request.owner.is_empty() || valid_text(request.owner)) &&
+        valid_text(request.actor) && valid_text(request.timestamp) &&
+        valid_text(request.reason) && valid_text(request.source) &&
+        valid_text(request.correlation_id) && valid_text(request.idempotency_key)
+}
+
+priv fn recall_blocks(kind: MovementKind) -> bool {
+    match kind {
+        .Receive => true,
+        .Transfer => true,
+        .Reserve => true,
+        .Pick => true,
+        .Adjust => true,
+        .Consume => true,
+        .Return => true,
+        .Release => false,
+        .Quarantine => false,
+        .Dispose => false
+    }
+}
+
+priv fn whole_count(quantity: Qty) -> Option<u64> {
+    if quantity.micros <= 0 || quantity.micros % QTY_SCALE != 0 { return .None }
+    .Some((quantity.micros / QTY_SCALE).to_u64())
+}
+
+priv fn serial_index(serials: Vec<SerializedUnit>, serial: str) -> Option<u64> {
+    for i in 0..serials.len() {
+        if serials[i].serial == serial { return .Some(i) }
+    }
+    .None
+}
+
+priv fn required_serials_count(request: MovementRequest, product: Product) -> Result<u64, InventoryError> {
+    if product.tracking != .Serial {
+        if !request.serials.is_empty() { return .Err(.UnexpectedSerials) }
+        if request.replacement is .Some(_) { return .Err(.InvalidReplacement) }
+        return .Ok(0)
+    }
+    if request.replacement is .Some(_) && request.kind != .Pick && request.kind != .Consume {
+        return .Err(.InvalidReplacement)
+    }
+    if request.kind is .Reserve | .Release {
+        if !request.serials.is_empty() { return .Err(.UnexpectedSerials) }
+        return .Ok(0)
+    }
+    if request.kind == .Adjust { return .Err(.SerialStateConflict) }
+    let .Some(count) = whole_count(request.quantity) else { return .Err(.SerialsRequired) }
+    if count != request.serials.len() { return .Err(.SerialsRequired) }
+    for i in 0..request.serials.len() {
+        let serial = request.serials[i]
+        if !valid_sku(serial) { return .Err(.InvalidIdentifier) }
+        for j in 0..i {
+            if request.serials[j] == serial { return .Err(.DuplicateSerial) }
+        }
+    }
+    .Ok(count)
+}
+
+priv fn replacement_valid(inv: Inventory, request: MovementRequest, product: Product) -> Result<(), InventoryError> {
+    let .Some(spec) = request.replacement else { return .Ok(()) }
+    if product.tracking != .Serial { return .Err(.InvalidReplacement) }
+    if request.kind != .Pick && request.kind != .Consume { return .Err(.InvalidReplacement) }
+    if request.quantity.micros != QTY_SCALE { return .Err(.InvalidReplacement) }
+    if request.serials.len() != 1 || request.serials[0] != spec.new_serial { return .Err(.InvalidReplacement) }
+    if !valid_sku(spec.old_serial) || !valid_sku(spec.new_serial) ||
+        spec.old_serial == spec.new_serial || !valid_text(spec.asset_id) ||
+        !valid_text(spec.work_order_id) {
+        return .Err(.InvalidReplacement)
+    }
+    let .Some(old_index) = serial_index(inv.serials, spec.old_serial) else { return .Err(.InvalidReplacement) }
+    let old = inv.serials[old_index]
+    if old.tenant != inv.organization || old.product_id != product.id || old.status != .Deployed {
+        return .Err(.InvalidReplacement)
+    }
+    let asset_matches = match old.asset_id {
+        .Some(asset) => asset == spec.asset_id,
+        .None => false
+    }
+    if !asset_matches { return .Err(.InvalidReplacement) }
+    .Ok(())
+}
+
+priv fn apply_serial_rules(mut serials: Vec<SerializedUnit>, request: MovementRequest, product: Product, owner: str) -> Result<(), InventoryError> {
+    if product.tracking != .Serial { return .Ok(()) }
+    let tenant = product.tenant.clone()
+    match request.kind {
+        .Receive => {
+            for serial in request.serials {
+                let existing = serial_index(serials, serial)
+                if request.transit {
+                    let .Some(idx) = existing else { return .Err(.UnknownSerial) }
+                    let current = serials[idx].clone()
+                    if current.status != .InTransit || current.product_id != product.id ||
+                        current.location_id != request.location_id || current.tenant != tenant {
+                        return .Err(.SerialStateConflict)
+                    }
+                    serials[idx] = SerializedUnit {
+                        tenant: tenant.clone(), serial: serial.clone(), product_id: product.id.clone(),
+                        lot: request.lot.clone(), location_id: request.location_id.clone(),
+                        condition: request.condition, owner: owner.clone(), status: .InStock,
+                        asset_id: .None, work_order_id: .None
+                    }
+                } else {
+                    if existing.is_some() { return .Err(.DuplicateSerial) }
+                    if serials.len() >= MAX_SERIALS { return .Err(.SerialLimit) }
+                    serials.push(SerializedUnit {
+                        tenant: tenant.clone(), serial: serial.clone(), product_id: product.id.clone(),
+                        lot: request.lot.clone(), location_id: request.location_id.clone(),
+                        condition: request.condition, owner: owner.clone(), status: .InStock,
+                        asset_id: .None, work_order_id: .None
+                    })
+                }
+            }
+        }
+        .Transfer => {
+            for serial in request.serials {
+                let .Some(idx) = serial_index(serials, serial) else { return .Err(.UnknownSerial) }
+                let current = serials[idx].clone()
+                if current.tenant != tenant || current.product_id != product.id ||
+                    current.status != .InStock || current.location_id != request.from_location_id ||
+                    current.lot != request.lot || current.condition != request.condition ||
+                    current.owner != owner {
+                    return .Err(.SerialStateConflict)
+                }
+                let status: SerialStatus = if request.transit { .InTransit } else { .InStock }
+                serials[idx] = SerializedUnit {
+                    tenant: current.tenant.clone(), serial: current.serial.clone(),
+                    product_id: current.product_id.clone(), lot: current.lot.clone(),
+                    location_id: request.location_id.clone(), condition: current.condition,
+                    owner: current.owner.clone(), status,
+                    asset_id: current.asset_id.clone(), work_order_id: current.work_order_id.clone()
+                }
+            }
+        }
+        .Pick => {
+            for serial in request.serials {
+                let .Some(idx) = serial_index(serials, serial) else { return .Err(.UnknownSerial) }
+                let current = serials[idx].clone()
+                if current.tenant != tenant || current.product_id != product.id ||
+                    current.status != .InStock || current.location_id != request.location_id ||
+                    current.lot != request.lot || current.condition != request.condition ||
+                    current.owner != owner {
+                    return .Err(.SerialStateConflict)
+                }
+                let next_status: SerialStatus = .Issued
+                let asset: Option<str> = .None
+                let work_order: Option<str> = .None
+                if request.replacement is .Some(_) {
+                    let .Some(spec) = request.replacement else { return .Err(.InvalidReplacement) }
+                    next_status = .Deployed
+                    asset = .Some(spec.asset_id.clone())
+                    work_order = .Some(spec.work_order_id.clone())
+                    let .Some(old_idx) = serial_index(serials, spec.old_serial) else {
+                        return .Err(.InvalidReplacement)
+                    }
+                    let old = serials[old_idx].clone()
+                    let asset_ok = match old.asset_id {
+                        .Some(value) => value == spec.asset_id,
+                        .None => false
+                    }
+                    if old.status != .Deployed || !asset_ok { return .Err(.InvalidReplacement) }
+                    serials[old_idx] = SerializedUnit {
+                        tenant: old.tenant.clone(), serial: old.serial.clone(),
+                        product_id: old.product_id.clone(), lot: old.lot.clone(),
+                        location_id: old.location_id.clone(), condition: old.condition,
+                        owner: old.owner.clone(), status: .Consumed,
+                        asset_id: old.asset_id.clone(), work_order_id: .Some(spec.work_order_id.clone())
+                    }
+                }
+                serials[idx] = SerializedUnit {
+                    tenant: current.tenant.clone(), serial: current.serial.clone(),
+                    product_id: current.product_id.clone(), lot: current.lot.clone(),
+                    location_id: current.location_id.clone(), condition: current.condition,
+                    owner: current.owner.clone(), status: next_status,
+                    asset_id: asset, work_order_id: work_order
+                }
+            }
+        }
+        .Consume => {
+            for serial in request.serials {
+                let .Some(idx) = serial_index(serials, serial) else { return .Err(.UnknownSerial) }
+                let current = serials[idx].clone()
+                if current.tenant != tenant || current.product_id != product.id ||
+                    current.status != .InStock || current.location_id != request.location_id ||
+                    current.lot != request.lot || current.condition != request.condition ||
+                    current.owner != owner {
+                    return .Err(.SerialStateConflict)
+                }
+                let next_status: SerialStatus = .Consumed
+                let asset: Option<str> = .None
+                let work_order: Option<str> = .None
+                if request.replacement is .Some(_) {
+                    let .Some(spec) = request.replacement else { return .Err(.InvalidReplacement) }
+                    next_status = .Deployed
+                    asset = .Some(spec.asset_id.clone())
+                    work_order = .Some(spec.work_order_id.clone())
+                    let .Some(old_idx) = serial_index(serials, spec.old_serial) else {
+                        return .Err(.InvalidReplacement)
+                    }
+                    let old = serials[old_idx].clone()
+                    let asset_ok = match old.asset_id {
+                        .Some(value) => value == spec.asset_id,
+                        .None => false
+                    }
+                    if old.status != .Deployed || !asset_ok { return .Err(.InvalidReplacement) }
+                    serials[old_idx] = SerializedUnit {
+                        tenant: old.tenant.clone(), serial: old.serial.clone(),
+                        product_id: old.product_id.clone(), lot: old.lot.clone(),
+                        location_id: old.location_id.clone(), condition: old.condition,
+                        owner: old.owner.clone(), status: .Consumed,
+                        asset_id: old.asset_id.clone(), work_order_id: .Some(spec.work_order_id.clone())
+                    }
+                }
+                serials[idx] = SerializedUnit {
+                    tenant: current.tenant.clone(), serial: current.serial.clone(),
+                    product_id: current.product_id.clone(), lot: current.lot.clone(),
+                    location_id: current.location_id.clone(), condition: current.condition,
+                    owner: current.owner.clone(), status: next_status,
+                    asset_id: asset, work_order_id: work_order
+                }
+            }
+        }
+        .Return => {
+            for serial in request.serials {
+                let .Some(idx) = serial_index(serials, serial) else { return .Err(.UnknownSerial) }
+                let current = serials[idx].clone()
+                if current.tenant != tenant || current.product_id != product.id {
+                    return .Err(.SerialStateConflict)
+                }
+                let returnable = current.status is .Consumed | .Issued | .Deployed
+                if !returnable { return .Err(.SerialStateConflict) }
+                serials[idx] = SerializedUnit {
+                    tenant: current.tenant.clone(), serial: current.serial.clone(),
+                    product_id: current.product_id.clone(), lot: request.lot.clone(),
+                    location_id: request.location_id.clone(), condition: request.condition,
+                    owner: owner.clone(), status: .InStock, asset_id: .None, work_order_id: .None
+                }
+            }
+        }
+        .Quarantine => {
+            for serial in request.serials {
+                let .Some(idx) = serial_index(serials, serial) else { return .Err(.UnknownSerial) }
+                let current = serials[idx].clone()
+                if current.tenant != tenant || current.product_id != product.id ||
+                    current.status != .InStock || current.location_id != request.location_id ||
+                    current.lot != request.lot || current.condition != request.condition ||
+                    current.owner != owner {
+                    return .Err(.SerialStateConflict)
+                }
+                serials[idx] = SerializedUnit {
+                    tenant: current.tenant.clone(), serial: current.serial.clone(),
+                    product_id: current.product_id.clone(), lot: current.lot.clone(),
+                    location_id: current.location_id.clone(), condition: .Quarantined,
+                    owner: current.owner.clone(), status: current.status,
+                    asset_id: current.asset_id.clone(), work_order_id: current.work_order_id.clone()
+                }
+            }
+        }
+        .Dispose => {
+            for serial in request.serials {
+                let .Some(idx) = serial_index(serials, serial) else { return .Err(.UnknownSerial) }
+                let current = serials[idx].clone()
+                if current.tenant != tenant || current.product_id != product.id ||
+                    current.status != .InStock || current.location_id != request.location_id ||
+                    current.lot != request.lot || current.condition != request.condition ||
+                    current.owner != owner {
+                    return .Err(.SerialStateConflict)
+                }
+                serials[idx] = SerializedUnit {
+                    tenant: current.tenant.clone(), serial: current.serial.clone(),
+                    product_id: current.product_id.clone(), lot: current.lot.clone(),
+                    location_id: current.location_id.clone(), condition: current.condition,
+                    owner: current.owner.clone(), status: .Disposed,
+                    asset_id: current.asset_id.clone(), work_order_id: current.work_order_id.clone()
+                }
+            }
+        }
+        .Reserve | .Release | .Adjust => {}
+    }
+    .Ok(())
+}
+
+pub fn Inventory.post_movement(mut inv: Inventory, request: MovementRequest) -> Result<Posting, InventoryError> {
+    inv.post_movement_with_policy(request, MovementPolicy { allow_negative_stock: false })
+}
+
+pub fn Inventory.post_movement_with_policy(mut inv: Inventory, request: MovementRequest, policy: MovementPolicy) -> Result<Posting, InventoryError> {
+    for record in inv.idempotency {
+        if record.key == request.idempotency_key {
+            if record.request != request { return .Err(.IdempotencyConflict) }
+            let sequence = record.sequence
+            for movement in inv.ledger {
+                if movement.sequence == sequence {
+                    return .Ok(Posting { movement: movement.clone(), duplicate: true })
+                }
+            }
+            return .Err(.InvalidMovement)
+        }
+    }
+    if !movement_fields_valid(request) { return .Err(.InvalidMovement) }
+    if request.quantity.micros == 0 { return .Err(.ZeroQuantity) }
+    if request.quantity.micros < 0 { return .Err(.InvalidQuantity) }
+    if inv.ledger.len() >= MAX_LEDGER_ENTRIES { return .Err(.LedgerLimit) }
+    if inv.idempotency.len() >= MAX_IDEMPOTENCY_KEYS { return .Err(.IdempotencyLimit) }
+    if request.replacement is .Some(_) && inv.replacements.len() >= MAX_REPLACEMENTS {
+        return .Err(.ReplacementLimit)
+    }
+    let .Some(product_index) = product_index(inv.products, request.product_id) else {
+        return .Err(.UnknownProduct)
+    }
+    let product = inv.products[product_index].clone()
+    required_serials_count(request, product)?
+    replacement_valid(inv, request, product)?
+    let owner = if request.owner.is_empty() { inv.organization.clone() } else { request.owner.clone() }
+    if !request.lot.is_empty() {
+        let .Some(lot_idx) = lot_index(inv.lots, request.product_id, request.lot) else {
+            return .Err(.UnknownLot)
+        }
+        let lot = inv.lots[lot_idx].clone()
+        if lot.tenant != inv.organization { return .Err(.TenantMismatch) }
+        if lot.recalled && recall_blocks(request.kind) { return .Err(.RecallBlocked) }
+    } else if product.tracking == .Lot {
+        return .Err(.LotRequired)
+    }
+    if location_index(inv.locations, request.location_id).is_none() { return .Err(.UnknownLocation) }
+    if !request.from_location_id.is_empty() && location_index(inv.locations, request.from_location_id).is_none() {
+        return .Err(.UnknownLocation)
+    }
+
+    let q = request.quantity
+    let nq = qty_neg(q)?
+    let zero = qty_zero()
+    let effects: Vec<BalanceEffect> = []
+    match request.kind {
+        .Receive => {
+            let key = stock_key(inv.organization, request.product_id, request.condition, request.location_id, request.lot, owner)
+            if request.transit {
+                let bal = balance_for(inv, key)
+                if bal.in_transit.micros < q.micros { return .Err(.InsufficientTransit) }
+                effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, q, zero, nq))
+            } else {
+                effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, q, zero, zero))
+            }
+        }
+        .Transfer => {
+            if request.from_location_id.is_empty() || request.location_id == request.from_location_id {
+                return .Err(.InvalidTransfer)
+            }
+            let from_key = stock_key(inv.organization, request.product_id, request.condition, request.from_location_id, request.lot, owner)
+            let from_bal = balance_for(inv, from_key)
+            if !policy.allow_negative_stock && from_bal.available.micros < q.micros {
+                return .Err(.InsufficientStock)
+            }
+            effects.push(make_effect(request.product_id, request.from_location_id, request.lot, request.condition, owner, nq, zero, zero))
+            if request.transit {
+                effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, zero, zero, q))
+            } else {
+                effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, q, zero, zero))
+            }
+        }
+        .Reserve => {
+            let key = stock_key(inv.organization, request.product_id, request.condition, request.location_id, request.lot, owner)
+            let bal = balance_for(inv, key)
+            if bal.available.micros < q.micros { return .Err(.OverReserve) }
+            effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, zero, q, zero))
+        }
+        .Release => {
+            let key = stock_key(inv.organization, request.product_id, request.condition, request.location_id, request.lot, owner)
+            let bal = balance_for(inv, key)
+            if bal.reserved.micros < q.micros { return .Err(.ReservationExceeded) }
+            effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, zero, nq, zero))
+        }
+        .Pick => {
+            let key = stock_key(inv.organization, request.product_id, request.condition, request.location_id, request.lot, owner)
+            let bal = balance_for(inv, key)
+            if bal.reserved.micros < q.micros { return .Err(.ReservationExceeded) }
+            if !policy.allow_negative_stock && bal.on_hand.micros < q.micros {
+                return .Err(.InsufficientStock)
+            }
+            effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, nq, nq, zero))
+        }
+        .Adjust => {
+            let key = stock_key(inv.organization, request.product_id, request.condition, request.location_id, request.lot, owner)
+            let bal = balance_for(inv, key)
+            if request.adjust_add {
+                effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, q, zero, zero))
+            } else {
+                if !policy.allow_negative_stock && bal.available.micros < q.micros {
+                    return .Err(.InsufficientStock)
+                }
+                effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, nq, zero, zero))
+            }
+        }
+        .Consume => {
+            let key = stock_key(inv.organization, request.product_id, request.condition, request.location_id, request.lot, owner)
+            let bal = balance_for(inv, key)
+            if !policy.allow_negative_stock && bal.available.micros < q.micros {
+                return .Err(.InsufficientStock)
+            }
+            effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, nq, zero, zero))
+        }
+        .Return => {
+            effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, q, zero, zero))
+        }
+        .Quarantine => {
+            if request.condition == .Quarantined { return .Err(.InvalidConditionTransition) }
+            let key = stock_key(inv.organization, request.product_id, request.condition, request.location_id, request.lot, owner)
+            let bal = balance_for(inv, key)
+            if bal.available.micros < q.micros { return .Err(.InsufficientStock) }
+            effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, nq, zero, zero))
+            effects.push(make_effect(request.product_id, request.location_id, request.lot, .Quarantined, owner, q, zero, zero))
+        }
+        .Dispose => {
+            let key = stock_key(inv.organization, request.product_id, request.condition, request.location_id, request.lot, owner)
+            let bal = balance_for(inv, key)
+            if bal.available.micros < q.micros { return .Err(.InsufficientStock) }
+            effects.push(make_effect(request.product_id, request.location_id, request.lot, request.condition, owner, nq, zero, zero))
+        }
+    }
+
+    let new_serials = inv.serials.clone()
+    apply_serial_rules(mut new_serials, request, product, owner)?
+
+    let new_balances = inv.balances.clone()
+    for i in 0..effects.len() {
+        apply_effect(mut new_balances, inv.organization, effects[i])?
+    }
+    if new_balances.len() > MAX_BALANCES { return .Err(.BalanceLimit) }
+
+    let sequence = inv.ledger.len() + 1
+    let link: Option<ReplacementLink> = match request.replacement {
+        .Some(spec) => .Some(ReplacementLink {
+            tenant: inv.organization.clone(), product_id: product.id.clone(),
+            old_serial: spec.old_serial.clone(), new_serial: spec.new_serial.clone(),
+            asset_id: spec.asset_id.clone(), work_order_id: spec.work_order_id.clone(),
+            movement_sequence: sequence, timestamp: request.timestamp.clone(),
+            correlation_id: request.correlation_id.clone()
+        }),
+        .None => .None
+    }
+    let from_location: Option<str> = if request.from_location_id.is_empty() {
+        .None
+    } else {
+        .Some(request.from_location_id.clone())
+    }
+    let movement = Movement {
+        sequence, tenant: inv.organization.clone(), kind: request.kind,
+        product_id: request.product_id.clone(), location_id: request.location_id.clone(),
+        from_location_id: from_location, quantity: request.quantity, lot: request.lot.clone(),
+        condition: request.condition, owner: owner.clone(), actor: request.actor.clone(),
+        timestamp: request.timestamp.clone(), reason: request.reason.clone(),
+        source: request.source.clone(), correlation_id: request.correlation_id.clone(),
+        idempotency_key: request.idempotency_key.clone(), transit: request.transit,
+        adjust_add: request.adjust_add, effects: effects.clone(), serials: request.serials.clone(),
+        replacement: link.clone()
+    }
+    inv.balances = new_balances
+    inv.serials = new_serials
+    inv.ledger.push(movement.clone())
+    match link {
+        .Some(value) => inv.replacements.push(value),
+        .None => {}
+    }
+    inv.idempotency.push(IdempotencyRecord {
+        key: request.idempotency_key.clone(), request: request.clone(), sequence
+    })
+    .Ok(Posting { movement, duplicate: false })
+}
+
+@derive(Copy, Eq)
+pub enum PickPolicy { Fifo, Fefo }
+
+@derive(Eq)
+pub struct PickCandidate {
+    pub product_id: str
+    pub location_id: str
+    pub lot: str
+    pub expires_on: Option<str>
+    pub received_at: u64
+    pub available: Qty
+    pub owner: str
+    pub condition: Condition
+}
+
+priv fn compare_text(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_expiry(a: Option<str>, b: Option<str>) -> Ordering {
+    match a {
+        .Some(left) => match b {
+            .Some(right) => compare_text(left, right),
+            .None => .Less
+        },
+        .None => match b {
+            .Some(_) => .Greater,
+            .None => .Equal
+        }
+    }
+}
+
+priv fn compare_candidates(a: PickCandidate, b: PickCandidate, policy: PickPolicy) -> Ordering {
+    if policy == .Fefo {
+        let expiry = compare_expiry(a.expires_on, b.expires_on)
+        if expiry != .Equal { return expiry }
+    }
+    let received = compare_u64(a.received_at, b.received_at)
+    if received != .Equal { return received }
+    let lot = compare_text(a.lot, b.lot)
+    if lot != .Equal { return lot }
+    compare_text(a.location_id, b.location_id)
+}
+
+priv fn candidate_lot_meta(inv: Inventory, product_id: str, lot_code: str, as_of: str) -> Option<(Option<str>, u64)> {
+    if lot_code.is_empty() { return .Some((.None, 0)) }
+    let .Some(lot) = lot_lookup(inv, product_id, lot_code) else { return .None }
+    if lot.recalled { return .None }
+    if lot.expires_on is .Some(expiry) && !as_of.is_empty() && expiry < as_of { return .None }
+    .Some((lot.expires_on.clone(), lot.received_at))
+}
+
+// Returns eligible balance candidates ordered by FIFO or FEFO. Recalled lots are
+// always excluded. When as_of is a non-empty ISO date, expired lots are excluded.
+pub fn pick_order(inv: Inventory, product_id: str, location_id: str, condition: Condition, owner: str, policy: PickPolicy, as_of: str) -> Vec<PickCandidate> {
+    let effective_owner = if owner.is_empty() { inv.organization.clone() } else { owner.clone() }
+    let candidates: Vec<PickCandidate> = []
+    for balance in inv.balances {
+        if balance.key.tenant != inv.organization || balance.key.product_id != product_id ||
+            balance.key.location_id != location_id || balance.key.condition != condition ||
+            balance.key.owner != effective_owner || balance.available.micros <= 0 {
+            continue
+        }
+        let .Some(meta) = candidate_lot_meta(inv, product_id, balance.key.lot, as_of) else {
+            continue
+        }
+        candidates.push(PickCandidate {
+            product_id: balance.key.product_id.clone(), location_id: balance.key.location_id.clone(),
+            lot: balance.key.lot.clone(), expires_on: meta.0, received_at: meta.1,
+            available: balance.available, owner: balance.key.owner.clone(), condition
+        })
+    }
+    candidates.sort_by { a, b => compare_candidates(a, b, policy) }
+    candidates
+}
+
+// Synthetic read-only fixture for sip_inventory_get. The composite key is
+// "<product_id>@<location_id>"; north and south reuse the same key with
+// deterministic, organization-specific records.
+@derive(std.Json)
+priv struct FixtureProduct {
+    id: str
+    sku: str
+    gtin: str
+    name: str
+    category: str
+    base_unit: str
+}
+
+@derive(std.Json)
+priv struct FixtureLocation {
+    id: str
+    code: str
+    name: str
+    kind: str
+}
+
+@derive(std.Json)
+priv struct FixtureLot {
+    code: str
+    expires_on: str
+    condition: str
+    owner: str
+}
+
+@derive(std.Json)
+priv struct FixtureBalance {
+    on_hand: str
+    reserved: str
+    available: str
+    in_transit: str
+}
+
+@derive(std.Json)
+priv struct InventorySnapshot {
+    schema_version: u64
+    product: FixtureProduct
+    location: FixtureLocation
+    lot: FixtureLot
+    balance: FixtureBalance
+}
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-inventory", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["inventory:read"], capabilities: ["sip_inventory_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+pub fn find(organization: str, key: str) -> Option<str> {
+    if key != "P1@L1" { return .None }
+    let snapshot = match organization {
+        "north" => InventorySnapshot {
+            schema_version: 1,
+            product: FixtureProduct {
+                id: "P1", sku: "NTH-OATS-500", gtin: "4006381333931",
+                name: "North rolled oats 500g", category: "grocery",
+                base_unit: "EA"
+            },
+            location: FixtureLocation {
+                id: "L1", code: "BIN-N1", name: "North Depot Bin N1",
+                kind: "BIN"
+            },
+            lot: FixtureLot {
+                code: "LOT-N1", expires_on: "2026-09-30",
+                condition: "SELLABLE", owner: "north"
+            },
+            balance: FixtureBalance {
+                on_hand: "24", reserved: "4", available: "20",
+                in_transit: "6"
+            }
+        },
+        "south" => InventorySnapshot {
+            schema_version: 1,
+            product: FixtureProduct {
+                id: "P1", sku: "STH-OATS-500", gtin: "036000291452",
+                name: "South rolled oats 500g", category: "grocery",
+                base_unit: "EA"
+            },
+            location: FixtureLocation {
+                id: "L1", code: "BIN-S2", name: "South Depot Bin S2",
+                kind: "BIN"
+            },
+            lot: FixtureLot {
+                code: "LOT-S1", expires_on: "2026-10-15",
+                condition: "SELLABLE", owner: "south"
+            },
+            balance: FixtureBalance {
+                on_hand: "18.5", reserved: "0", available: "18.5",
+                in_transit: "0"
+            }
+        },
+        _ => { return .None }
+    }
+    .Some(std.json.encode(snapshot))
+}
