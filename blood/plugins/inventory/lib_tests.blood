@@ -1,0 +1,596 @@
+namespace inventory
+
+priv fn amount(text: str) -> Qty {
+    match qty_parse(text) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            qty_zero()
+        }
+    }
+}
+
+priv fn qty_error(text: str) -> InventoryError {
+    match qty_parse(text) {
+        .Ok(_) => {
+            assert false
+            .InvalidQuantity
+        }
+        .Err(error) => error
+    }
+}
+
+priv fn loc(tenant: str, id: str, kind: LocationKind, parent: Option<str>, facility: str) -> Location {
+    Location {
+        id: id.clone(), tenant: tenant.clone(), code: id.clone(), name: "Synthetic $id",
+        kind, parent_id: parent.clone(), facility_type: facility.clone()
+    }
+}
+
+priv fn item(org: str, id: str, sku: str, tracking: TrackingMode) -> Product {
+    Product {
+        id: id.clone(), tenant: org.clone(), sku: sku.clone(), gtin: .None, name: "Synthetic $id",
+        category: "grocery", base_unit: "EA", tracking,
+        variants: [], packs: []
+    }
+}
+
+priv fn seed_warehouse(mut inv: Inventory) -> Result<(), InventoryError> {
+    let org = inv.organization.clone()
+    inv.add_location(loc(org, "SITE", .Site, .None, "warehouse"))?
+    inv.add_location(loc(org, "ZONE", .Zone, .Some("SITE"), "warehouse"))?
+    inv.add_location(loc(org, "AISLE", .Aisle, .Some("ZONE"), "warehouse"))?
+    inv.add_location(loc(org, "RACK", .Rack, .Some("AISLE"), "warehouse"))?
+    inv.add_location(loc(org, "SHELF", .Shelf, .Some("RACK"), "warehouse"))?
+    inv.add_location(loc(org, "BIN-A", .Bin, .Some("SHELF"), "warehouse"))?
+    inv.add_location(loc(org, "BIN-B", .Bin, .Some("SHELF"), "warehouse"))?
+    inv.add_location(loc(org, "VAN-1", .Mobile, .Some("SITE"), "field-service"))?
+    inv.add_location(loc(org, "BARGE-1", .Vessel, .None, "marine"))?
+    .Ok(())
+}
+
+priv fn move_req(kind: MovementKind, product_id: str, location_id: str, quantity: Qty, key: str) -> MovementRequest {
+    MovementRequest {
+        kind, product_id: product_id.clone(), location_id: location_id.clone(), quantity,
+        actor: "tech-1", timestamp: "2026-12-28T09:00:00Z",
+        reason: "synthetic movement", source: "native-test",
+        correlation_id: "corr-1", idempotency_key: key.clone()
+    }
+}
+
+priv fn add_product_error(inv: Inventory, product: Product) -> InventoryError {
+    let copy = inv.clone()
+    match copy.add_product(product) {
+        .Ok(_) => .InvalidMovement,
+        .Err(error) => error
+    }
+}
+
+priv fn add_location_error(inv: Inventory, location: Location) -> InventoryError {
+    let copy = inv.clone()
+    match copy.add_location(location) {
+        .Ok(_) => .InvalidMovement,
+        .Err(error) => error
+    }
+}
+
+test "decimal quantities are exact and reject malformed or overflowing input" {
+    assert amount("12").micros == 12_000_000
+    assert amount("0.000001").micros == 1
+    assert amount("-2.5").micros == -2_500_000
+    assert qty_format(amount("12")) == "12"
+    assert qty_format(amount("48.50")) == "48.5"
+    assert qty_format(amount("0.125000")) == "0.125"
+    assert qty_format(amount("0.000001")) == "0.000001"
+    assert qty_format(amount("-2.500000")) == "-2.5"
+    // 0.1 + 0.2 is exactly 0.3, never a binary floating approximation.
+    let .Ok(sum) = qty_add(amount("0.1"), amount("0.2")) else { assert false; return }
+    assert qty_format(sum) == "0.3"
+    let .Ok(difference) = qty_sub(amount("1"), amount("0.000001")) else { assert false; return }
+    assert qty_format(difference) == "0.999999"
+    assert qty_error("") == .EmptyQuantity
+    assert qty_error("1.1234567") == .TooManyDecimals
+    assert qty_error("1..2") == .InvalidQuantity
+    assert qty_error("abc") == .InvalidQuantity
+    assert qty_error(".") == .InvalidQuantity
+    assert qty_error("-") == .InvalidQuantity
+    assert qty_error("1000000001") == .QuantityOverflow
+    let maybe_sum = qty_add(amount("1000000000"), amount("1"))
+    match maybe_sum {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .QuantityOverflow
+    }
+}
+
+test "pack conversions are exact and reject invalid edges units and inexact results" {
+    let packs: Vec<PackConversion> = [
+        PackConversion { from_unit: "CASE", to_unit: "EA", factor: amount("12") },
+        PackConversion { from_unit: "PALLET", to_unit: "CASE", factor: amount("48") }
+    ]
+    let .Ok(base) = qty_convert(amount("2"), "CASE", "EA", packs) else { assert false; return }
+    assert qty_format(base) == "24"
+    let .Ok(pallet) = qty_convert(amount("1"), "PALLET", "EA", packs) else { assert false; return }
+    assert qty_format(pallet) == "576"
+    let .Ok(cases) = qty_convert(amount("576"), "EA", "PALLET", packs) else { assert false; return }
+    assert qty_format(cases) == "1"
+    let .Ok(half) = qty_convert(amount("6"), "EA", "CASE", packs) else { assert false; return }
+    assert qty_format(half) == "0.5"
+    assert qty_convert(amount("1"), "EA", "CASE", packs) == .Err(.InexactConversion)
+    assert qty_convert(amount("1"), "CASE", "KG", packs) == .Err(.UnknownUnit)
+    let zero_factor: Vec<PackConversion> = [PackConversion { from_unit: "CASE", to_unit: "EA", factor: qty_zero() }]
+    assert qty_convert(amount("1"), "CASE", "EA", zero_factor) == .Err(.InvalidPack)
+    let cyclic: Vec<PackConversion> = [
+        PackConversion { from_unit: "CASE", to_unit: "EA", factor: amount("12") },
+        PackConversion { from_unit: "EA", to_unit: "CASE", factor: amount("0.083333") }
+    ]
+    assert qty_convert(amount("1"), "CASE", "EA", cyclic) == .Err(.PackCycle)
+    let duplicate: Vec<PackConversion> = [
+        PackConversion { from_unit: "CASE", to_unit: "EA", factor: amount("12") },
+        PackConversion { from_unit: "CASE", to_unit: "EA", factor: amount("24") }
+    ]
+    assert qty_convert(amount("1"), "CASE", "EA", duplicate) == .Err(.DuplicatePack)
+    // Fractional pack math stays scaled: 0.5 CASE + 0.25 CASE = 0.75 CASE.
+    let .Ok(fraction) = qty_convert(amount("0.5"), "CASE", "EA", packs) else { assert false; return }
+    assert qty_format(fraction) == "6"
+    assert qty_format(amount("0.040000")) == "0.04"
+}
+
+test "product catalog validates identifiers skus gtins variants and immutable insertion" {
+    let inv = Inventory.new("north")
+    let p = item("north", "P1", "OATS-500", .Lot)
+    p.gtin = .Some("4006381333931")
+    p.variants = [
+        Variant { id: "V1", sku: "OATS-500-V1", gtin: .Some("036000291452"), name: "Family size" }
+    ]
+    p.packs = [
+        PackConversion { from_unit: "CASE", to_unit: "EA", factor: amount("12") }
+    ]
+    let .Ok(()) = inv.add_product(p) else { assert false; return }
+    assert product_lookup(inv, "P1") is .Some
+    assert product_lookup(inv, "P9").is_none()
+    // Duplicate identifiers and identifiers reused across variants are rejected.
+    let dup_id = p.clone()
+    dup_id.sku = "OTHER-1"
+    assert add_product_error(inv, dup_id) == .DuplicateProduct
+    let dup_sku = p.clone()
+    dup_sku.id = "P2"
+    dup_sku.gtin = .None
+    assert add_product_error(inv, dup_sku) == .DuplicateSku
+    let dup_gtin = p.clone()
+    dup_gtin.id = "P3"
+    dup_gtin.sku = "OTHER-3"
+    assert add_product_error(inv, dup_gtin) == .DuplicateGtin
+    let bad_gtin = p.clone()
+    bad_gtin.id = "P4"
+    bad_gtin.sku = "OTHER-4"
+    bad_gtin.gtin = .Some("4006381333930")
+    assert add_product_error(inv, bad_gtin) == .InvalidGtin
+    let bad_sku = p.clone()
+    bad_sku.id = "P5"
+    bad_sku.sku = "bad sku"
+    assert add_product_error(inv, bad_sku) == .InvalidSku
+    let bad_variant = p.clone()
+    bad_variant.id = "P6"
+    bad_variant.sku = "OTHER-6"
+    bad_variant.gtin = .None
+    bad_variant.variants = [
+        Variant { id: "V2", sku: "OATS-500-V2", gtin: .None, name: "Duplicate variant" },
+        Variant { id: "V2", sku: "OATS-500-V3", gtin: .None, name: "Duplicate variant" }
+    ]
+    assert add_product_error(inv, bad_variant) == .DuplicateVariant
+    let wrong_tenant = p
+    wrong_tenant.id = "P7"
+    wrong_tenant.tenant = "south"
+    wrong_tenant.sku = "OTHER-7"
+    wrong_tenant.gtin = .None
+    assert add_product_error(inv, wrong_tenant) == .TenantMismatch
+}
+
+test "hierarchical locations accept sites mobile vessels and reject invalid parents and cycles" {
+    let inv = Inventory.new("north")
+    let .Ok(()) = seed_warehouse(mut inv) else { assert false; return }
+    assert inv.locations.len() == 9
+    assert location_lookup(inv, "BIN-A") is .Some
+    assert location_lookup(inv, "VAN-1") is .Some
+    assert location_lookup(inv, "BARGE-1") is .Some
+    let bad_zone = inv.clone()
+    let .Err(error1) = bad_zone.add_location(loc("north", "ZONE-2", .Zone, .None, "warehouse")) else { assert false; return }
+    assert error1 == .InvalidParent
+    let bad_bin = inv.clone()
+    let .Err(error2) = bad_bin.add_location(loc("north", "BIN-2", .Bin, .Some("SITE"), "warehouse")) else { assert false; return }
+    assert error2 == .InvalidParent
+    let missing_parent = inv.clone()
+    let .Err(error3) = missing_parent.add_location(loc("north", "ZONE-3", .Zone, .Some("GHOST"), "warehouse")) else { assert false; return }
+    assert error3 == .InvalidParent
+    let duplicate = inv.clone()
+    let .Err(error4) = duplicate.add_location(loc("north", "BIN-A", .Bin, .Some("SHELF"), "warehouse")) else { assert false; return }
+    assert error4 == .DuplicateLocation
+    let wrong_tenant = inv.clone()
+    let .Err(error5) = wrong_tenant.add_location(loc("south", "BIN-S", .Bin, .Some("SHELF"), "warehouse")) else { assert false; return }
+    assert error5 == .TenantMismatch
+    let cyclic: Vec<Location> = [
+        loc("north", "ZA", .Zone, .Some("ZB"), "warehouse"),
+        loc("north", "ZB", .Zone, .Some("ZA"), "warehouse")
+    ]
+    assert locations_valid(cyclic) == .Err(.ParentCycle)
+    let self_parent: Vec<Location> = [
+        loc("north", "LOOP", .Site, .Some("LOOP"), "warehouse")
+    ]
+    assert locations_valid(self_parent) == .Err(.ParentCycle)
+}
+
+test "grocery fefo fifo and recall filtering exclude expired and recalled lots" {
+    let inv = Inventory.new("north")
+    let .Ok(()) = seed_warehouse(mut inv) else { assert false; return }
+    let .Ok(()) = inv.add_product(item("north", "P-MILK", "MILK-1L", .Lot)) else { assert false; return }
+    let lots = [
+        Lot { tenant: "north", product_id: "P-MILK", code: "LOT-EXP", expires_on: .Some("2026-12-01"), received_at: 10, supplier: .None, recalled: false },
+        Lot { tenant: "north", product_id: "P-MILK", code: "LOT-EARLY", expires_on: .Some("2026-12-15"), received_at: 200, supplier: .None, recalled: false },
+        Lot { tenant: "north", product_id: "P-MILK", code: "LOT-LATE", expires_on: .Some("2026-12-31"), received_at: 100, supplier: .None, recalled: false },
+        Lot { tenant: "north", product_id: "P-MILK", code: "LOT-NOEXP", expires_on: .None, received_at: 50, supplier: .None, recalled: false }
+    ]
+    for lot in lots {
+        let .Ok(()) = inv.add_lot(lot) else { assert false; return }
+    }
+    let codes = ["LOT-EXP", "LOT-EARLY", "LOT-LATE", "LOT-NOEXP"]
+    for code in codes {
+        let req = move_req(.Receive, "P-MILK", "BIN-A", amount("5"), "rx-$code".clone())
+        req.lot = code.clone()
+        let .Ok(_) = inv.post_movement(req) else { assert false; return }
+    }
+    let fefo = pick_order(inv, "P-MILK", "BIN-A", .Sellable, "north", .Fefo, "2026-12-10")
+    assert fefo.len() == 3
+    assert fefo[0].lot == "LOT-EARLY" && fefo[1].lot == "LOT-LATE" && fefo[2].lot == "LOT-NOEXP"
+    let fifo = pick_order(inv, "P-MILK", "BIN-A", .Sellable, "north", .Fifo, "2026-12-10")
+    assert fifo[0].lot == "LOT-NOEXP" && fifo[1].lot == "LOT-LATE" && fifo[2].lot == "LOT-EARLY"
+    // With no as_of date the expired lot is not filtered by date, only ordered last.
+    let fefo_undated = pick_order(inv, "P-MILK", "BIN-A", .Sellable, "north", .Fefo, "")
+    assert fefo_undated.len() == 4 && fefo_undated[0].lot == "LOT-EXP"
+    let .Ok(()) = inv.recall_lot("P-MILK", "LOT-EARLY") else { assert false; return }
+    let after_recall = pick_order(inv, "P-MILK", "BIN-A", .Sellable, "north", .Fefo, "2026-12-10")
+    assert after_recall.len() == 2
+    assert after_recall[0].lot == "LOT-LATE" && after_recall[1].lot == "LOT-NOEXP"
+    let before = inv.clone()
+    let blocked = move_req(.Reserve, "P-MILK", "BIN-A", amount("1"), "res-recall")
+    blocked.lot = "LOT-EARLY"
+    match inv.post_movement(blocked) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .RecallBlocked
+    }
+    assert inv == before
+    let missing_lot = move_req(.Receive, "P-MILK", "BIN-A", amount("1"), "rx-nolot")
+    match inv.post_movement(missing_lot) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .LotRequired
+    }
+}
+
+test "warehouse bins transfers transit quarantine adjustments and projection match ledger" {
+    let inv = Inventory.new("north")
+    let .Ok(()) = seed_warehouse(mut inv) else { assert false; return }
+    let .Ok(()) = inv.add_product(item("north", "P-BOLT", "BOLT-M8", .Untracked)) else { assert false; return }
+
+    let .Ok(rx) = inv.post_movement(move_req(.Receive, "P-BOLT", "BIN-A", amount("10"), "rx-1")) else { assert false; return }
+    assert rx.movement.sequence == 1 && rx.movement.actor == "tech-1" && rx.movement.reason == "synthetic movement"
+    assert rx.movement.source == "native-test" && rx.movement.correlation_id == "corr-1"
+    assert rx.movement.timestamp == "2026-12-28T09:00:00Z" && rx.movement.idempotency_key == "rx-1"
+
+    let move4 = move_req(.Transfer, "P-BOLT", "BIN-B", amount("4"), "tr-1")
+    move4.from_location_id = "BIN-A"
+    let .Ok(_) = inv.post_movement(move4) else { assert false; return }
+
+    let transit2 = move_req(.Transfer, "P-BOLT", "BIN-B", amount("2"), "tr-2")
+    transit2.from_location_id = "BIN-A"
+    transit2.transit = true
+    let .Ok(_) = inv.post_movement(transit2) else { assert false; return }
+    let .Some(a_after_transit) = balance_lookup(inv, "P-BOLT", "BIN-A", "", .Sellable, "north") else { assert false; return }
+    let .Some(b_in_transit) = balance_lookup(inv, "P-BOLT", "BIN-B", "", .Sellable, "north") else { assert false; return }
+    assert qty_format(a_after_transit.on_hand) == "4" && qty_format(a_after_transit.available) == "4"
+    assert qty_format(b_in_transit.on_hand) == "4" && qty_format(b_in_transit.in_transit) == "2"
+
+    let arrival = move_req(.Receive, "P-BOLT", "BIN-B", amount("2"), "rx-transit")
+    arrival.transit = true
+    let .Ok(_) = inv.post_movement(arrival) else { assert false; return }
+
+    let adjust_down = move_req(.Adjust, "P-BOLT", "BIN-A", amount("1"), "adj-1")
+    adjust_down.adjust_add = false
+    adjust_down.reason = "cycle count shortage"
+    let .Ok(adjusted) = inv.post_movement(adjust_down) else { assert false; return }
+    assert !adjusted.movement.adjust_add
+
+    let adjust_up = move_req(.Adjust, "P-BOLT", "BIN-B", amount("2"), "adj-2")
+    adjust_up.reason = "cycle count surplus"
+    let .Ok(_) = inv.post_movement(adjust_up) else { assert false; return }
+
+    let .Ok(_) = inv.post_movement(move_req(.Quarantine, "P-BOLT", "BIN-B", amount("1"), "quar-1")) else { assert false; return }
+    let dispose = move_req(.Dispose, "P-BOLT", "BIN-B", amount("1"), "disp-1")
+    dispose.condition = .Quarantined
+    dispose.reason = "damaged during count"
+    let .Ok(_) = inv.post_movement(dispose) else { assert false; return }
+    let .Ok(_) = inv.post_movement(move_req(.Consume, "P-BOLT", "BIN-A", amount("2"), "cons-1")) else { assert false; return }
+
+    let .Some(a) = balance_lookup(inv, "P-BOLT", "BIN-A", "", .Sellable, "north") else { assert false; return }
+    let .Some(b) = balance_lookup(inv, "P-BOLT", "BIN-B", "", .Sellable, "north") else { assert false; return }
+    assert qty_format(a.on_hand) == "1" && qty_format(a.available) == "1"
+    assert qty_format(b.on_hand) == "7" && qty_format(b.in_transit) == "0"
+    let .Some(q) = balance_lookup(inv, "P-BOLT", "BIN-B", "", .Quarantined, "north") else { assert false; return }
+    assert qty_format(q.on_hand) == "0"
+    assert inv.ledger.len() == 9
+    let .Ok(projected) = project_balances("north", inv.ledger) else { assert false; return }
+    assert projected == inv.balances
+}
+
+test "reservations release pick transfer invariants and negative stock policy fail closed" {
+    let inv = Inventory.new("north")
+    let .Ok(()) = seed_warehouse(mut inv) else { assert false; return }
+    let .Ok(()) = inv.add_product(item("north", "P-TEA", "TEA-BOX", .Untracked)) else { assert false; return }
+    let .Ok(_) = inv.post_movement(move_req(.Receive, "P-TEA", "BIN-A", amount("5"), "rx-1")) else { assert false; return }
+    let .Ok(_) = inv.post_movement(move_req(.Reserve, "P-TEA", "BIN-A", amount("3"), "res-1")) else { assert false; return }
+    let before_over = inv.clone()
+    match inv.post_movement(move_req(.Reserve, "P-TEA", "BIN-A", amount("3"), "res-2")) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .OverReserve
+    }
+    assert inv == before_over
+    let .Ok(_) = inv.post_movement(move_req(.Release, "P-TEA", "BIN-A", amount("2"), "rel-1")) else { assert false; return }
+    let before_pick = inv.clone()
+    match inv.post_movement(move_req(.Pick, "P-TEA", "BIN-A", amount("2"), "pick-bad")) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .ReservationExceeded
+    }
+    assert inv == before_pick
+    let .Ok(_) = inv.post_movement(move_req(.Pick, "P-TEA", "BIN-A", amount("1"), "pick-1")) else { assert false; return }
+    let .Some(after_pick) = balance_lookup(inv, "P-TEA", "BIN-A", "", .Sellable, "north") else { assert false; return }
+    assert qty_format(after_pick.on_hand) == "4" && qty_format(after_pick.reserved) == "0" && qty_format(after_pick.available) == "4"
+
+    let before_negative = inv.clone()
+    match inv.post_movement(move_req(.Consume, "P-TEA", "BIN-A", amount("5"), "cons-bad")) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .InsufficientStock
+    }
+    assert inv == before_negative
+    let adjust_bad = move_req(.Adjust, "P-TEA", "BIN-A", amount("5"), "adj-bad")
+    adjust_bad.adjust_add = false
+    match inv.post_movement(adjust_bad) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .InsufficientStock
+    }
+    assert inv == before_negative
+
+    // Explicit policy permits a negative on-hand adjustment result.
+    let .Ok(negative) = inv.post_movement_with_policy(
+        move_req(.Consume, "P-TEA", "BIN-A", amount("5"), "cons-neg"),
+        MovementPolicy { allow_negative_stock: true }
+    ) else { assert false; return }
+    assert !negative.duplicate
+    let .Some(after_negative) = balance_lookup(inv, "P-TEA", "BIN-A", "", .Sellable, "north") else { assert false; return }
+    assert qty_format(after_negative.on_hand) == "-1" && qty_format(after_negative.available) == "-1"
+    // Over-reserving remains forbidden even after negative stock is permitted.
+    match inv.post_movement(move_req(.Reserve, "P-TEA", "BIN-A", amount("1"), "res-neg")) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .OverReserve
+    }
+    // Transfer cannot use the same source and destination.
+    let self_transfer = move_req(.Transfer, "P-TEA", "BIN-A", amount("1"), "tr-self")
+    self_transfer.from_location_id = "BIN-A"
+    match inv.post_movement(self_transfer) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .InvalidTransfer
+    }
+}
+
+test "idempotent retries deduplicate and payload mismatch is rejected atomically" {
+    let inv = Inventory.new("north")
+    let .Ok(()) = seed_warehouse(mut inv) else { assert false; return }
+    let .Ok(()) = inv.add_product(item("north", "P-RICE", "RICE-1KG", .Untracked)) else { assert false; return }
+    let request = move_req(.Receive, "P-RICE", "BIN-A", amount("10"), "rx-key-1")
+    let .Ok(first) = inv.post_movement(request) else { assert false; return }
+    assert first.movement.sequence == 1 && !first.duplicate && inv.ledger.len() == 1 && inv.idempotency.len() == 1
+    // Same key and same payload returns the original movement without re-posting.
+    let .Ok(retry) = inv.post_movement(request) else { assert false; return }
+    assert retry.duplicate && retry.movement.sequence == 1 && retry.movement == first.movement
+    assert inv.ledger.len() == 1 && inv.idempotency.len() == 1
+    let .Some(balance) = balance_lookup(inv, "P-RICE", "BIN-A", "", .Sellable, "north") else { assert false; return }
+    assert qty_format(balance.on_hand) == "10"
+
+    let before = inv.clone()
+    let changed_qty = request.clone()
+    changed_qty.quantity = amount("11")
+    match inv.post_movement(changed_qty) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .IdempotencyConflict
+    }
+    assert inv == before
+    let changed_reason = request.clone()
+    changed_reason.reason = "different reason"
+    match inv.post_movement(changed_reason) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .IdempotencyConflict
+    }
+    assert inv == before
+    // A fresh key posts a new movement even with the same payload shape.
+    let fresh = request
+    fresh.idempotency_key = "rx-key-2"
+    let .Ok(second) = inv.post_movement(fresh) else { assert false; return }
+    assert second.movement.sequence == 2 && !second.duplicate && inv.ledger.len() == 2
+    let .Some(total) = balance_lookup(inv, "P-RICE", "BIN-A", "", .Sellable, "north") else { assert false; return }
+    assert qty_format(total.on_hand) == "20"
+}
+
+test "field service serialized replacement links asset work order and stock atomically" {
+    let inv = Inventory.new("north")
+    let .Ok(()) = seed_warehouse(mut inv) else { assert false; return }
+    let .Ok(()) = inv.add_product(item("north", "P-PUMP", "PUMP-SERIAL", .Serial)) else { assert false; return }
+    let old_unit = SerializedUnit {
+        tenant: "north", serial: "OLD-1", product_id: "P-PUMP",
+        lot: "", location_id: "BIN-A", condition: .Sellable, owner: "north",
+        status: .Deployed, asset_id: .Some("A1"), work_order_id: .Some("W0")
+    }
+    let .Ok(()) = inv.register_serial(old_unit) else { assert false; return }
+
+    let receive_new = move_req(.Receive, "P-PUMP", "BIN-A", amount("1"), "rx-new")
+    receive_new.serials = ["NEW-1"]
+    let .Ok(_) = inv.post_movement(receive_new) else { assert false; return }
+    let .Ok(_) = inv.post_movement(move_req(.Reserve, "P-PUMP", "BIN-A", amount("1"), "res-new")) else { assert false; return }
+
+    let before_bad = inv.clone()
+    let wrong_asset = move_req(.Pick, "P-PUMP", "BIN-A", amount("1"), "pick-bad")
+    wrong_asset.serials = ["NEW-1"]
+    wrong_asset.replacement = .Some(ReplacementSpec {
+        old_serial: "OLD-1", new_serial: "NEW-1",
+        asset_id: "A2", work_order_id: "W1"
+    })
+    match inv.post_movement(wrong_asset) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .InvalidReplacement
+    }
+    assert inv == before_bad
+
+    let replacement = move_req(.Pick, "P-PUMP", "BIN-A", amount("1"), "pick-field")
+    replacement.serials = ["NEW-1"]
+    replacement.correlation_id = "corr-field"
+    replacement.timestamp = "2026-12-28T10:00:00Z"
+    replacement.reason = "replace failed circulation pump"
+    replacement.replacement = .Some(ReplacementSpec {
+        old_serial: "OLD-1", new_serial: "NEW-1",
+        asset_id: "A1", work_order_id: "W1"
+    })
+    let .Ok(posted) = inv.post_movement(replacement) else { assert false; return }
+    assert posted.movement.sequence == 3 && !posted.duplicate
+    let .Some(stock) = balance_lookup(inv, "P-PUMP", "BIN-A", "", .Sellable, "north") else { assert false; return }
+    assert qty_format(stock.on_hand) == "0" && qty_format(stock.reserved) == "0"
+    assert inv.replacements.len() == 1
+    let link = inv.replacements[0].clone()
+    assert link.old_serial == "OLD-1" && link.new_serial == "NEW-1"
+    assert link.asset_id == "A1" && link.work_order_id == "W1"
+    assert link.movement_sequence == 3 && link.timestamp == "2026-12-28T10:00:00Z" && link.correlation_id == "corr-field"
+    assert inv.serials.len() == 2
+    let new_unit = inv.serials[1].clone()
+    let old_unit_after = inv.serials[0].clone()
+    assert new_unit.serial == "NEW-1" && new_unit.status == .Deployed
+    assert new_unit.asset_id == .Some("A1") && new_unit.work_order_id == .Some("W1")
+    assert old_unit_after.serial == "OLD-1" && old_unit_after.status == .Consumed
+    // Replaying the replacement movement never duplicates the link or stock change.
+    let .Ok(replayed) = inv.post_movement(replacement) else { assert false; return }
+    assert replayed.duplicate && replayed.movement.sequence == 3
+    assert inv.replacements.len() == 1 && inv.ledger.len() == 3
+    assert inv.serials[1].status == .Deployed
+}
+
+test "tenant separation keeps identical local ids and idempotency keys isolated" {
+    let north = Inventory.new("north")
+    let south = Inventory.new("south")
+    let .Ok(()) = seed_warehouse(mut north) else { assert false; return }
+    let .Ok(()) = seed_warehouse(mut south) else { assert false; return }
+    let .Ok(()) = north.add_product(item("north", "P1", "SKU-1", .Lot)) else { assert false; return }
+    let .Ok(()) = south.add_product(item("south", "P1", "SKU-1", .Lot)) else { assert false; return }
+    let .Ok(()) = north.add_lot(Lot {
+        tenant: "north", product_id: "P1", code: "LOT-N",
+        expires_on: .Some("2026-12-31"), received_at: 1, supplier: .None, recalled: false
+    }) else { assert false; return }
+    let .Ok(()) = south.add_lot(Lot {
+        tenant: "south", product_id: "P1", code: "LOT-S",
+        expires_on: .Some("2027-01-31"), received_at: 2, supplier: .None, recalled: false
+    }) else { assert false; return }
+
+    let north_req = move_req(.Receive, "P1", "BIN-A", amount("7"), "shared-key")
+    north_req.lot = "LOT-N"
+    let .Ok(north_post) = north.post_movement(north_req) else { assert false; return }
+    let south_req = move_req(.Receive, "P1", "BIN-A", amount("13"), "shared-key")
+    south_req.lot = "LOT-S"
+    let .Ok(south_post) = south.post_movement(south_req) else { assert false; return }
+    assert !north_post.duplicate && !south_post.duplicate
+    assert north.ledger.len() == 1 && south.ledger.len() == 1
+    assert north.ledger[0].tenant == "north" && south.ledger[0].tenant == "south"
+    let .Some(nb) = balance_lookup(north, "P1", "BIN-A", "LOT-N", .Sellable, "north") else { assert false; return }
+    let .Some(sb) = balance_lookup(south, "P1", "BIN-A", "LOT-S", .Sellable, "south") else { assert false; return }
+    assert qty_format(nb.on_hand) == "7" && qty_format(sb.on_hand) == "13"
+    assert balance_lookup(south, "P1", "BIN-A", "LOT-N", .Sellable, "south").is_none()
+
+    // Cross-tenant writes and references fail closed and leave the target unchanged.
+    let before_south = south.clone()
+    assert add_location_error(south, loc("north", "X-1", .Bin, .Some("SHELF"), "warehouse")) == .TenantMismatch
+    assert add_product_error(south, item("north", "P9", "SKU-9", .Untracked)) == .TenantMismatch
+    let cross_lot = move_req(.Receive, "P1", "BIN-A", amount("1"), "cross-lot")
+    cross_lot.lot = "LOT-N"
+    match south.post_movement(cross_lot) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .UnknownLot
+    }
+    assert south == before_south
+    // Reusing the same key in another tenant is independent rather than a conflict.
+    let north_retry_state = north.clone()
+    let north_retry = move_req(.Receive, "P1", "BIN-A", amount("7"), "shared-key")
+    north_retry.lot = "LOT-N"
+    let .Ok(dup) = north_retry_state.post_movement(north_retry) else { assert false; return }
+    assert dup.duplicate && dup.movement.sequence == 1
+}
+
+test "compiled manifest binding telemetry conformance and north south fixture" {
+    let binding = binding()
+    assert binding.expected.id == "sip-inventory"
+    assert binding.expected.version == "0.1.0" && binding.expected.sip_version == "0.1.0"
+    assert binding.expected.plugin_type == "functional" && !binding.expected.enabled_by_default
+    assert binding.expected.permissions == ["inventory:read"]
+    assert binding.expected.capabilities == ["sip_inventory_get"]
+    assert binding.expected.dependencies.is_empty()
+    let report = sdk.check_conformance(binding)
+    assert sdk.report_ok(report)
+    assert find("north", "P1@L1") is .Some
+    assert find("south", "P1@L1") is .Some
+    assert find("unknown", "P1@L1").is_none()
+    assert find("north", "P1@L2").is_none()
+    let north_text = find("north", "P1@L1") ?? ""
+    let south_text = find("south", "P1@L1") ?? ""
+    assert north_text != south_text
+    assert north_text.contains("\"schema_version\":1")
+    assert north_text.contains("\"sku\":\"NTH-OATS-500\"")
+    assert north_text.contains("\"gtin\":\"4006381333931\"")
+    assert north_text.contains("\"code\":\"BIN-N1\"")
+    assert north_text.contains("\"code\":\"LOT-N1\"")
+    assert north_text.contains("\"on_hand\":\"24\"")
+    assert north_text.contains("\"reserved\":\"4\"")
+    assert north_text.contains("\"available\":\"20\"")
+    assert north_text.contains("\"in_transit\":\"6\"")
+    assert south_text.contains("\"sku\":\"STH-OATS-500\"")
+    assert south_text.contains("\"code\":\"BIN-S2\"")
+    assert south_text.contains("\"on_hand\":\"18.5\"")
+    assert south_text.contains("\"available\":\"18.5\"")
+    // The fixture uses valid identifiers and a valid GTIN accepted by the domain.
+    assert valid_sku("NTH-OATS-500") && valid_sku("STH-OATS-500")
+    assert valid_gtin("4006381333931") && valid_gtin("036000291452")
+    // Re-encoding the same fixture is deterministic.
+    assert find("north", "P1@L1") == .Some(north_text.clone())
+}
+
+test "bounded collections reject growth without partial mutation" {
+    let inv = Inventory.new("north")
+    let .Ok(()) = seed_warehouse(mut inv) else { assert false; return }
+    let .Ok(()) = inv.add_product(item("north", "P-CAP", "CAP-1", .Untracked)) else { assert false; return }
+    for i in 0..MAX_LEDGER_ENTRIES {
+        let key = "cap-$i"
+        let .Ok(posting) = inv.post_movement(move_req(.Receive, "P-CAP", "BIN-A", amount("1"), key)) else { assert false; return }
+        assert posting.movement.sequence == i + 1
+    }
+    assert inv.ledger.len() == MAX_LEDGER_ENTRIES && inv.idempotency.len() == MAX_IDEMPOTENCY_KEYS
+    let before = inv.clone()
+    let overflow_req = move_req(.Receive, "P-CAP", "BIN-A", amount("1"), "cap-overflow")
+    overflow_req.reason = "over bound"
+    match inv.post_movement(overflow_req) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .LedgerLimit
+    }
+    assert inv == before
+
+    let catalog = Inventory.new("north")
+    for i in 0..MAX_PRODUCTS {
+        let id = "P-$i"
+        let sku = "SKU-$i"
+        let .Ok(()) = catalog.add_product(item("north", id, sku, .Untracked)) else { assert false; return }
+    }
+    assert catalog.products.len() == MAX_PRODUCTS
+    let before_catalog = catalog.clone()
+    let .Err(catalog_error) = catalog.add_product(item("north", "P-OVER", "SKU-OVER", .Untracked)) else { assert false; return }
+    assert catalog_error == .ProductLimit
+    assert catalog == before_catalog
+}
