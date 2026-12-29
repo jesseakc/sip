@@ -837,6 +837,30 @@ test "audit access control requires active matching tenant and audit permission"
     assert !kernel.audit_read_allowed(policy("south"), foreign, 1, 1)
 }
 
+test "diagnostics access control requires active matching tenant and diagnostics permission" {
+    let p = policy("north")
+    let s = fixture("north")
+    s.permissions = ["diagnostics:read"]
+    assert kernel.diagnostics_read_allowed(p, s, 1, 1)
+    assert !kernel.diagnostics_read_allowed(p, s, 2, 1)
+    assert !kernel.diagnostics_read_allowed(p, s, 1, 2)
+    assert !kernel.diagnostics_read_allowed(p, s, 0, 0)
+    let no_perm = fixture("north")
+    no_perm.permissions = ["asset:read"]
+    assert !kernel.diagnostics_read_allowed(p, no_perm, 1, 1)
+    let stale = fixture("north")
+    stale.permissions = ["diagnostics:read"]
+    stale.current_epoch = 2
+    assert !kernel.diagnostics_read_allowed(p, stale, 1, 1)
+    let inactive = fixture("north")
+    inactive.permissions = ["diagnostics:read"]
+    inactive.active = false
+    assert !kernel.diagnostics_read_allowed(p, inactive, 1, 1)
+    let foreign = fixture("north")
+    foreign.permissions = ["diagnostics:read"]
+    assert !kernel.diagnostics_read_allowed(policy("south"), foreign, 1, 1)
+}
+
 test "audit commit gate fails closed and never runs mutation without durable append" {
     let draft = audit_draft(1, "work_order.transition", "allowed")
     let mutated = false

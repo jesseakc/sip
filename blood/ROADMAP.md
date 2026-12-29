@@ -2,7 +2,7 @@
 
 [Decision](SIPCORE.md) · [Plugin contract](PLUGIN-CONTRACT.md) · [Current results](DEVLOG.md) · [106-PR register](MIGRATION.md#pr-register) · [Contributor checklist](AGENTS.md)
 
-**The local event contract, cross-process trace propagation/synthetic clock offset, plugin telemetry conformance, bounded collection and durable security audit are implemented in [Blood](EVENTS.md)** ([tracing](TRACING.md), [SDK](SDK.md), [collector](COLLECTOR.md), [audit](AUDIT.md)). The P0 OBS-001 through OBS-005 slice is complete; later OBS support bundles, diagnostics, alerts and viewer work remain planned. The local proof includes allowed and rejected lookups with traceable outcomes, strictly validated event fields, parent/child trace links, runtime telemetry enforcement, bounded tenant-aware collection with consent, fail-closed protected mutation audit and no sensitive inputs in diagnostic events, buffers or audit records.
+**The local event contract, cross-process trace propagation/synthetic clock offset, plugin telemetry conformance, bounded collection and durable security audit are implemented in [Blood](EVENTS.md)** ([tracing](TRACING.md), [SDK](SDK.md), [collector](COLLECTOR.md), [audit](AUDIT.md)). The P0 OBS-001 through OBS-005 slice and the optional OBS-008 diagnostics assistant slice are complete; later OBS support bundles, alerts and viewer work remain planned. The local proof includes allowed and rejected lookups with traceable outcomes, strictly validated event fields, parent/child trace links, runtime telemetry enforcement, bounded tenant-aware collection with consent, fail-closed protected mutation audit and no sensitive inputs in diagnostic events, buffers or audit records.
 
 ## Starting point
 
@@ -33,7 +33,7 @@ Start with [the event type](kernel/telemetry.blood), [dispatch](kernel/lib.blood
 | [#77](https://github.com/jesseakc/sip/pull/77) and [#78](https://github.com/jesseakc/sip/pull/78) | Support bundles, then scoped diagnostics | Prove expiry, bounded exports, pagination and absence of other tenants' events and counts. |
 | [#79](https://github.com/jesseakc/sip/pull/79), [#80](https://github.com/jesseakc/sip/pull/80) and [#81](https://github.com/jesseakc/sip/pull/81) | Optional diagnostics assistant, alerts and offline viewer | Disable each independently. Require cited evidence, deduplicated alerts and access checks on offline bundles. |
 
-After the event contract stabilizes, #72 and #73 can proceed independently. Keep collectors, models, external alert services and viewers optional. Use synthetic adapters in early tests and rerun against the integrated host before release.
+After the event contract stabilizes, #72 and #73 can proceed independently. Keep collectors, models, external alert services and viewers optional. Use synthetic adapters in early tests and rerun against the integrated host before release. The optional read-only diagnostics assistant ([#79](https://github.com/jesseakc/sip/pull/79)) is implemented in [ASSISTANT.md](ASSISTANT.md) with synthetic adapters; alerts and the offline viewer remain planned.
 
 ## 2. Prove the host can stand alone
 
