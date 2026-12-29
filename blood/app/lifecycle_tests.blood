@@ -1,0 +1,550 @@
+namespace app
+
+// Lifecycle, durable selection, readiness probe and failure-mode tests for the
+// standalone host conversion (#27, #64, #100).
+
+priv fn assets_manifest() -> str {
+    "id = \"sip-assets\"\nversion = \"0.1.0\"\nsip_version = \"0.1.0\"\nplugin_type = \"functional\"\nenabled_by_default = false\npermissions = [\"asset:read\"]\ncapabilities = [\"sip_assets_get\"]\ndependencies = []\n"
+}
+
+priv fn orders_manifest() -> str {
+    "id = \"sip-work-orders\"\nversion = \"0.1.0\"\nsip_version = \"0.1.0\"\nplugin_type = \"functional\"\nenabled_by_default = false\npermissions = [\"work_order:read\"]\ncapabilities = [\"sip_work_orders_get\"]\ndependencies = [\"sip-assets\"]\n"
+}
+
+priv fn test_composition() -> host.Composition {
+    host.Composition {
+        name: "lifecycle-test",
+        candidates: [
+            host.Candidate {
+                binding: assets.binding(),
+                manifest_path: "/assets.toml",
+                providers: []
+            },
+            host.Candidate {
+                binding: orders.binding(),
+                manifest_path: "/orders.toml",
+                providers: []
+            }
+        ],
+        providers: [],
+        organizations: ["north", "south"]
+    }
+}
+
+priv fn write_test_manifests() -> bool needs { std.sys.Fs } {
+    let a = try std.sys.write_text("/assets.toml", assets_manifest())
+    let .Ok(()) = a else { return false }
+    let o = try std.sys.write_text("/orders.toml", orders_manifest())
+    let .Ok(()) = o else { return false }
+    true
+}
+
+priv fn state_session(selection: kernel.SelectionState, org: str) -> kernel.Session {
+    kernel.Session {
+        organization: org.clone(), actor: "demo", active: true, epoch: 1, current_epoch: 1,
+        permissions: kernel.tenant_permissions(selection, org)
+    }
+}
+
+priv fn ok_state(result: Result<kernel.HostState, kernel.LifecycleError>) -> kernel.HostState {
+    match result {
+        .Ok(state) => state.clone(),
+        .Err(_) => {
+            assert false
+            kernel.empty_host_state()
+        }
+    }
+}
+
+priv fn error_of(result: Result<kernel.HostState, kernel.LifecycleError>) -> kernel.LifecycleError {
+    match result {
+        .Ok(_) => .InvalidState,
+        .Err(error) => error
+    }
+}
+
+priv fn lifecycle_ready_state() -> kernel.HostState {
+    let state = kernel.empty_host_state()
+    let s1 = ok_state(kernel.install_plugin(
+        state, assets.binding().expected, []))
+    let s2 = ok_state(kernel.enable_plugin(s1, "sip-assets"))
+    let s3 = ok_state(kernel.install_plugin(
+        s2, orders.binding().expected, []))
+    let s4 = ok_state(kernel.enable_plugin(s3, "sip-work-orders"))
+    let s5 = ok_state(kernel.tenant_select(s4, "south", "sip-assets"))
+    let s6 = ok_state(kernel.tenant_select(s5, "south", "sip-work-orders"))
+    let s7 = ok_state(kernel.tenant_select(s6, "north", "sip-assets"))
+    let s8 = ok_state(kernel.tenant_select(s7, "north", "sip-work-orders"))
+    let s9 = ok_state(kernel.tenant_grant(s8, "north", "asset:read"))
+    let s10 = ok_state(kernel.tenant_grant(s9, "north", "work_order:read"))
+    let s11 = ok_state(kernel.tenant_grant(s10, "south", "asset:read"))
+    ok_state(kernel.tenant_grant(s11, "south", "work_order:read"))
+}
+
+priv fn host_from_selection(selection: kernel.SelectionState) -> kernel.Host {
+    let installed: Vec<kernel.Installation> = []
+    let enabled: Vec<str> = []
+    for record in selection.installation {
+        let binding = if record.id == "sip-assets" {
+            assets.binding()
+        } else if record.id == "sip-work-orders" {
+            orders.binding()
+        } else {
+            continue
+        }
+        installed.push(kernel.Installation {
+            binding: binding.clone(),
+            discovered: .Some(binding.expected.clone()),
+            healthy: true,
+            providers: record.providers.clone()
+        })
+        if record.enabled { enabled.push(record.id.clone()) }
+    }
+    kernel.Host { installed, enabled, providers: [] }
+}
+
+priv fn probe_healthy() -> sdk.Health { sdk.healthy() }
+priv fn probe_degraded() -> sdk.Health {
+    sdk.Health { status: .Degraded, code: "degraded" }
+}
+priv fn probe_unavailable() -> sdk.Health {
+    sdk.Health { status: .Unavailable, code: "unavailable" }
+}
+
+test "empty host is healthy offline and exposes no business capability" {
+    provide { std.sys.MemFs } {
+        let comp = host.Composition {
+            name: "empty", candidates: [], providers: [], organizations: []
+        }
+        let state = host.seed_state(comp)
+        assert kernel.host_state_valid(state)
+        assert state.current.installation.is_empty()
+        assert state.current.tenants.is_empty()
+        let h = host.build_host(comp, state.current)
+        let report = kernel.health(h)
+        assert report.status == "healthy" && report.ready
+        assert report.providers.is_empty() && report.plugins.is_empty()
+        let p = kernel.Policy { organization: "north", enabled: [] }
+        let s = fixture("north")
+        assert kernel.discover(h, p, s).is_empty()
+        assert blocked(h, p, s, "sip_assets_get", "A1", .Unavailable)
+        assert state_store.load("/missing") is .Missing
+    }
+}
+
+test "durable selections survive restart and restore tenant opt-out and grants" {
+    provide { std.sys.MemFs } {
+        assert write_test_manifests()
+        let comp = test_composition()
+        let seed = host.seed_state(comp)
+        assert kernel.host_state_valid(seed)
+        let h0 = host.build_host(comp, seed.current)
+        let p0 = kernel.tenant_policy(seed.current, "north")
+        let s0 = state_session(seed.current, "north")
+        assert kernel.discover(h0, p0, s0) ==
+            ["sip_assets_get", "sip_work_orders_get"]
+
+        assert state_store.save("/state", seed)
+        let .Loaded(loaded) = state_store.load("/state") else {
+            assert false
+            return
+        }
+        let opted_out = ok_state(kernel.tenant_deselect(
+            loaded, "north", "sip-work-orders"))
+        let revoked = ok_state(kernel.tenant_revoke(
+            opted_out, "north", "work_order:read"))
+        assert state_store.save("/state", revoked)
+
+        // Simulate a fresh process reading the durable snapshot.
+        let .Loaded(restarted) = state_store.load("/state") else {
+            assert false
+            return
+        }
+        assert kernel.host_state_valid(restarted)
+        let h1 = host.build_host(comp, restarted.current)
+        let north_p = kernel.tenant_policy(restarted.current, "north")
+        let north_s = state_session(restarted.current, "north")
+        assert kernel.discover(h1, north_p, north_s) == ["sip_assets_get"]
+        assert blocked(h1, north_p, north_s,
+            "sip_work_orders_get", "W1", .Denied)
+        let south = kernel.invoke(
+            h1,
+            kernel.tenant_policy(restarted.current, "south"),
+            state_session(restarted.current, "south"),
+            "sip_work_orders_get", "W1"
+        )
+        assert south.outcome == .Found && (south.data ?? "").contains("ON_HOLD")
+
+        // Re-selecting the plugin without restoring the grant stays denied.
+        let reselected = ok_state(kernel.tenant_select(
+            restarted, "north", "sip-work-orders"))
+        let h2 = host.build_host(comp, reselected.current)
+        let north_s2 = state_session(reselected.current, "north")
+        assert kernel.discover(
+            h2,
+            kernel.tenant_policy(reselected.current, "north"),
+            north_s2
+        ) == ["sip_assets_get"]
+        assert blocked(h2, kernel.tenant_policy(reselected.current, "north"),
+            north_s2, "sip_work_orders_get", "W1", .Denied)
+
+        let regranted = ok_state(kernel.tenant_grant(
+            reselected, "north", "work_order:read"))
+        let h3 = host.build_host(comp, regranted.current)
+        let north_p3 = kernel.tenant_policy(regranted.current, "north")
+        let north_s3 = state_session(regranted.current, "north")
+        assert kernel.discover(h3, north_p3, north_s3) ==
+            ["sip_assets_get", "sip_work_orders_get"]
+        let order = kernel.invoke(h3, north_p3, north_s3, "sip_work_orders_get", "W1")
+        assert order.outcome == .Found && (order.data ?? "").contains("IN_PROGRESS")
+    }
+}
+
+test "lifecycle install enable disable remove and dependencies fail closed" {
+    provide { std.sys.MemFs } {
+        assert write_test_manifests()
+        let comp = test_composition()
+        let base = kernel.empty_host_state()
+        assert error_of(kernel.install_plugin(
+            base, orders.binding().expected, [])) == .DependencyMissing
+
+        let s1 = ok_state(kernel.install_plugin(
+            base, assets.binding().expected, []))
+        assert !s1.current.installation[0].enabled
+        assert error_of(kernel.tenant_select(s1, "north", "sip-assets")) ==
+            .DependencyDisabled
+        let removed_disabled = ok_state(kernel.remove_plugin(
+            s1, "sip-assets", .Preserve))
+        assert removed_disabled.current.installation.is_empty()
+        let s2 = ok_state(kernel.enable_plugin(s1, "sip-assets"))
+        let s3 = ok_state(kernel.install_plugin(
+            s2, orders.binding().expected, []))
+        let s4 = ok_state(kernel.enable_plugin(s3, "sip-work-orders"))
+        assert error_of(kernel.tenant_select(s4, "north", "sip-work-orders")) ==
+            .DependencyMissing
+        let s5 = ok_state(kernel.tenant_select(s4, "north", "sip-assets"))
+        let s6 = ok_state(kernel.tenant_select(s5, "north", "sip-work-orders"))
+        let s7 = ok_state(kernel.tenant_grant(s6, "north", "asset:read"))
+        let s8 = ok_state(kernel.tenant_grant(s7, "north", "work_order:read"))
+        let s9 = ok_state(kernel.tenant_select(s8, "south", "sip-assets"))
+        let s10 = ok_state(kernel.tenant_select(s9, "south", "sip-work-orders"))
+        let s11 = ok_state(kernel.tenant_grant(s10, "south", "asset:read"))
+        let s12 = ok_state(kernel.tenant_grant(s11, "south", "work_order:read"))
+        assert error_of(kernel.install_plugin(
+            s12, assets.binding().expected, [])) == .AlreadyInstalled
+        assert error_of(kernel.enable_plugin(s12, "sip-assets")) == .AlreadyEnabled
+        assert error_of(kernel.remove_plugin(s12, "sip-assets", .Preserve)) ==
+            .DependencyInUse
+
+        let h0 = host_from_selection(s12.current)
+        let p = kernel.tenant_policy(s12.current, "north")
+        let s = state_session(s12.current, "north")
+        assert kernel.discover(h0, p, s) ==
+            ["sip_assets_get", "sip_work_orders_get"]
+
+        // Disabling the dependency hides both operations without deleting state.
+        let disabled = ok_state(kernel.disable_plugin(s12, "sip-assets"))
+        let h1 = host_from_selection(disabled.current)
+        let p1 = kernel.tenant_policy(disabled.current, "north")
+        let s1s = state_session(disabled.current, "north")
+        assert kernel.discover(h1, p1, s1s).is_empty()
+        assert error_of(kernel.enable_plugin(disabled, "sip-work-orders")) ==
+            .AlreadyEnabled
+        let reenabled = ok_state(kernel.enable_plugin(disabled, "sip-assets"))
+        let h2 = host_from_selection(reenabled.current)
+        assert kernel.discover(h2, kernel.tenant_policy(reenabled.current, "north"),
+            state_session(reenabled.current, "north")) ==
+            ["sip_assets_get", "sip_work_orders_get"]
+
+        // Tenant opt-out removes only that tenant's selection.
+        let tenant_off = ok_state(kernel.tenant_deselect(
+            reenabled, "north", "sip-work-orders"))
+        let h3 = host_from_selection(tenant_off.current)
+        assert kernel.discover(h3,
+            kernel.tenant_policy(tenant_off.current, "north"),
+            state_session(tenant_off.current, "north")) == ["sip_assets_get"]
+        assert kernel.discover(h3,
+            kernel.tenant_policy(tenant_off.current, "south"),
+            state_session(tenant_off.current, "south")) ==
+            ["sip_assets_get", "sip_work_orders_get"]
+        assert error_of(kernel.tenant_deselect(
+            tenant_off, "north", "sip-work-orders")) == .NotSelected
+
+        // Removal requires an explicit data decision and preserves a tombstone
+        // when data is retained; a dependent blocks dependency removal.
+        let removed = ok_state(kernel.remove_plugin(
+            tenant_off, "sip-work-orders", .Preserve))
+        assert kernel.installed_plugin(
+            removed.current, "sip-work-orders").is_none()
+        let retired = removed.current.retired
+        assert retired.len() == 1 && retired[0].id == "sip-work-orders"
+        assert retired[0].data_preserved
+        let h4 = host_from_selection(removed.current)
+        assert kernel.discover(h4,
+            kernel.tenant_policy(removed.current, "north"),
+            state_session(removed.current, "north")) == ["sip_assets_get"]
+        assert blocked(h4, kernel.tenant_policy(removed.current, "north"),
+            state_session(removed.current, "north"),
+            "sip_work_orders_get", "W1", .Unavailable)
+
+        let removed_assets = ok_state(kernel.remove_plugin(
+            removed, "sip-assets", .Purge))
+        assert kernel.installed_plugin(
+            removed_assets.current, "sip-assets").is_none()
+        assert removed_assets.current.installation.is_empty()
+        let retired_after = removed_assets.current.retired
+        assert retired_after.len() == 2
+        assert retired_after[0].id == "sip-work-orders" && retired_after[0].data_preserved
+        assert retired_after[1].id == "sip-assets" && !retired_after[1].data_preserved
+        let h5 = host.build_host(comp, removed_assets.current)
+        assert kernel.health(h5).plugins.is_empty()
+    }
+}
+
+test "incompatible versions cycles permission expansion and rollback fail closed" {
+    let base = lifecycle_ready_state()
+    let assets_desc = assets.binding().expected
+    let orders_desc = orders.binding().expected
+
+    let wrong_api = assets_desc.clone()
+    wrong_api.sip_version = "9.0.0"
+    assert error_of(kernel.install_plugin(
+        kernel.empty_host_state(), wrong_api, [])) == .IncompatibleVersion
+    let bad_version = assets_desc.clone()
+    bad_version.version = "not-semver"
+    assert error_of(kernel.install_plugin(
+        kernel.empty_host_state(), bad_version, [])) == .IncompatibleVersion
+
+    // A missing dependency and a dependency cycle are rejected without
+    // producing a partial registration.
+    let cycle = assets_desc.clone()
+    cycle.dependencies = ["sip-work-orders"]
+    assert error_of(kernel.upgrade_plugin(base, cycle)) == .DependencyCycle
+
+    let missing = orders_desc.clone()
+    missing.version = "0.1.1"
+    missing.dependencies = ["sip-assets", "sip-ghost"]
+    assert error_of(kernel.upgrade_plugin(base, missing)) == .DependencyMissing
+
+    let minor = orders_desc.clone()
+    minor.version = "0.2.0"
+    assert error_of(kernel.upgrade_plugin(base, minor)) == .IncompatibleVersion
+
+    let expanded = orders_desc.clone()
+    expanded.version = "0.1.1"
+    expanded.permissions = ["work_order:read", "work_order:write"]
+    assert error_of(kernel.upgrade_plugin(base, expanded)) == .PermissionExpansion
+
+    let changed_caps = orders_desc.clone()
+    changed_caps.version = "0.1.1"
+    changed_caps.capabilities = ["sip_work_orders_list"]
+    assert error_of(kernel.upgrade_plugin(base, changed_caps)) == .CapabilityChanged
+
+    // Every rejection above left the last compatible selection unchanged.
+    let .Some(unchanged) = kernel.installed_plugin(
+        base.current, "sip-work-orders") else { assert false; return }
+    assert unchanged.version == "0.1.0" && unchanged.enabled
+    assert base.current.revision == 12
+
+    let patched = orders_desc.clone()
+    patched.version = "0.1.1"
+    let upgraded = ok_state(kernel.upgrade_plugin(base, patched))
+    let .Some(current) = kernel.installed_plugin(
+        upgraded.current, "sip-work-orders") else { assert false; return }
+    assert current.version == "0.1.1" && current.enabled
+    assert kernel.tenant_permissions(upgraded.current, "north") ==
+        ["asset:read", "work_order:read"]
+    let .Some(previous) = upgraded.previous.clone() else { assert false; return }
+    assert kernel.installed_plugin(previous, "sip-work-orders").is_some()
+
+    let rolled = ok_state(kernel.rollback(upgraded))
+    let .Some(restored) = kernel.installed_plugin(
+        rolled.current, "sip-work-orders") else { assert false; return }
+    assert restored.version == "0.1.0" && restored.enabled
+    assert rolled.previous.is_none()
+    assert kernel.tenant_permissions(rolled.current, "north") ==
+        ["asset:read", "work_order:read"]
+    assert error_of(kernel.rollback(rolled)) == .NoBackup
+}
+
+test "grant changes take effect immediately without cached menus" {
+    let base = lifecycle_ready_state()
+    let h = host_from_selection(base.current)
+    let p = kernel.tenant_policy(base.current, "north")
+    let s = state_session(base.current, "north")
+    assert kernel.discover(h, p, s) ==
+        ["sip_assets_get", "sip_work_orders_get"]
+    assert kernel.invoke(h, p, s,
+        "sip_work_orders_get", "W1").outcome == .Found
+
+    let revoked = ok_state(kernel.tenant_revoke(
+        base, "north", "work_order:read"))
+    let p2 = kernel.tenant_policy(revoked.current, "north")
+    let s2 = state_session(revoked.current, "north")
+    assert kernel.discover(h, p2, s2) == ["sip_assets_get"]
+    assert blocked(h, p2, s2,
+        "sip_work_orders_get", "W1", .Denied)
+    assert kernel.invoke(h, p2, s2,
+        "sip_assets_get", "A1").outcome == .Found
+
+    let regranted = ok_state(kernel.tenant_grant(
+        revoked, "north", "work_order:read"))
+    let p3 = kernel.tenant_policy(regranted.current, "north")
+    let s3 = state_session(regranted.current, "north")
+    assert kernel.discover(h, p3, s3) ==
+        ["sip_assets_get", "sip_work_orders_get"]
+    assert kernel.invoke(h, p3, s3, "sip_work_orders_get", "W1").outcome == .Found
+}
+
+test "readiness probes recompute from current bindings and providers" {
+    let assets_binding = assets.binding()
+    let orders_binding = orders.binding()
+    let assets_install = kernel.Installation {
+        binding: assets_binding.clone(),
+        discovered: .Some(assets_binding.expected.clone()),
+        healthy: true, providers: []
+    }
+    let orders_install = kernel.Installation {
+        binding: orders_binding.clone(),
+        discovered: .Some(orders_binding.expected.clone()),
+        healthy: true, providers: ["identity"]
+    }
+    let h = kernel.Host {
+        installed: [assets_install, orders_install],
+        enabled: ["sip-assets", "sip-work-orders"],
+        providers: [kernel.Provider {
+            id: "identity", required: false, probe: probe_healthy
+        }]
+    }
+    let p = policy("north")
+    let s = fixture("north")
+    assert kernel.discover(h.clone(), p, s) ==
+        ["sip_assets_get", "sip_work_orders_get"]
+    assert kernel.health(h.clone()).status == "healthy"
+    assert kernel.invoke(h.clone(), p, s,
+        "sip_work_orders_get", "W1").outcome == .Found
+
+    // Optional provider outage hides only operations that depend on it.
+    h.providers = [kernel.Provider {
+        id: "identity", required: false, probe: probe_unavailable
+    }]
+    assert kernel.discover(h.clone(), p, s) == ["sip_assets_get"]
+    assert blocked(h.clone(), p, s,
+        "sip_work_orders_get", "W1", .DependencyDisabled)
+    assert kernel.invoke(h.clone(), p, s,
+        "sip_assets_get", "A1").outcome == .Found
+    let degraded = kernel.health(h.clone())
+    assert degraded.status == "degraded" && degraded.ready
+    assert degraded.providers[0].status == "unavailable"
+
+    // A missing provider fails closed for dependants.
+    h.providers = []
+    assert kernel.discover(h.clone(), p, s) == ["sip_assets_get"]
+    assert blocked(h.clone(), p, s,
+        "sip_work_orders_get", "W1", .DependencyDisabled)
+
+    // A failed required provider refuses readiness for all business work.
+    h.providers = [kernel.Provider {
+        id: "identity", required: true, probe: probe_unavailable
+    }]
+    assert kernel.discover(h.clone(), p, s).is_empty()
+    assert blocked(h.clone(), p, s,
+        "sip_assets_get", "A1", .DependencyDisabled)
+    let unavailable = kernel.health(h.clone())
+    assert unavailable.status == "unavailable" && !unavailable.ready
+
+    // Degraded required provider is reported as degraded, still recomputed.
+    h.providers = [kernel.Provider {
+        id: "identity", required: true, probe: probe_degraded
+    }]
+    assert kernel.discover(h.clone(), p, s) ==
+        ["sip_assets_get", "sip_work_orders_get"]
+    let degraded_required = kernel.health(h.clone())
+    assert degraded_required.status == "degraded" && degraded_required.ready
+
+    // Restoring the probe restores readiness without rebuilding cached menus.
+    h.providers = [kernel.Provider {
+        id: "identity", required: true, probe: probe_healthy
+    }]
+    assert kernel.discover(h.clone(), p, s) ==
+        ["sip_assets_get", "sip_work_orders_get"]
+    assert kernel.health(h).status == "healthy"
+}
+
+test "failed upgrade and manifest or permission drift fail closed then rollback recovers" {
+    provide { std.sys.MemFs } {
+        assert write_test_manifests()
+        let comp = test_composition()
+        let base = host.seed_state(comp)
+        assert kernel.host_state_valid(base)
+        let north_p = kernel.tenant_policy(base.current, "north")
+        let north_s = state_session(base.current, "north")
+        let h0 = host.build_host(comp, base.current)
+        assert kernel.discover(h0, north_p, north_s) ==
+            ["sip_assets_get", "sip_work_orders_get"]
+        let initial = kernel.invoke(h0, north_p, north_s,
+            "sip_work_orders_get", "W1")
+        assert initial.outcome == .Found && (initial.data ?? "").contains("IN_PROGRESS")
+
+        // A compatible patch upgrade is persisted in the selection, but the
+        // linked handler is still the old version: readiness fails closed.
+        let patched = orders.binding().expected
+        patched.version = "0.1.1"
+        let upgraded = ok_state(kernel.upgrade_plugin(base, patched))
+        assert state_store.save("/state", upgraded)
+        let h1 = host.build_host(comp, upgraded.current)
+        assert kernel.discover(h1, north_p, north_s) ==
+            ["sip_assets_get"]
+        assert blocked(h1, north_p, north_s,
+            "sip_work_orders_get", "W1", .DependencyDisabled)
+
+        // Rollback restores the last compatible version, data and authorization.
+        let rolled = ok_state(kernel.rollback(upgraded))
+        assert state_store.save("/state", rolled)
+        let .Loaded(reloaded) = state_store.load("/state") else {
+            assert false
+            return
+        }
+        let h2 = host.build_host(comp, reloaded.current)
+        let south_p = kernel.tenant_policy(reloaded.current, "south")
+        let south_s = state_session(reloaded.current, "south")
+        assert kernel.discover(h2, north_p, north_s) ==
+            ["sip_assets_get", "sip_work_orders_get"]
+        let north_order = kernel.invoke(h2, north_p, north_s,
+            "sip_work_orders_get", "W1")
+        assert north_order.outcome == .Found &&
+            (north_order.data ?? "").contains("IN_PROGRESS")
+        let south_order = kernel.invoke(h2, south_p, south_s,
+            "sip_work_orders_get", "W1")
+        assert south_order.outcome == .Found &&
+            (south_order.data ?? "").contains("ON_HOLD")
+
+        // Manifest permission drift hides the capability even when the state is
+        // intact; the same authorization checks remain fail-closed.
+        let original = std.sys.Fs.read_text("/orders.toml") ?? ""
+        let tampered = original.replace("work_order:read", "work_order:write")
+        std.sys.write_text("/orders.toml", tampered)?
+        let h3 = host.build_host(comp, reloaded.current)
+        assert kernel.discover(h3, north_p, north_s) ==
+            ["sip_assets_get"]
+        assert blocked(h3, north_p, north_s,
+            "sip_work_orders_get", "W1", .DependencyDisabled)
+
+        // Selection permission drift relative to the compiled binding also fails
+        // closed during host construction.
+        std.sys.write_text("/orders.toml", original)?
+        let drifted = reloaded.current.clone()
+        for i in 0..drifted.installation.len() {
+            if drifted.installation[i].id == "sip-work-orders" {
+                drifted.installation[i].permissions =
+                    ["work_order:read", "work_order:write"]
+            }
+        }
+        let h4 = host.build_host(comp, drifted)
+        assert kernel.discover(h4, north_p, north_s) == ["sip_assets_get"]
+
+        // A corrupt durable file is rejected without falling back to defaults.
+        std.sys.write_text("/state/host-state.json", "{broken")?
+        assert state_store.load("/state") is .Corrupt
+    }
+}

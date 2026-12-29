@@ -1,0 +1,54 @@
+namespace state_store
+
+// Replaceable durable local adapter for the kernel selection state. The
+// kernel never imports this package or the filesystem; a deployment can swap
+// this JSON file adapter for another durable store while keeping the same
+// validation, lifecycle transitions and readiness rules.
+
+priv const MAX_STATE_BYTES: u64 = 1048576
+priv const STATE_FILE: str = "host-state.json"
+
+pub enum LoadResult { Missing, Loaded(kernel.HostState), Corrupt }
+
+pub fn state_path(base_dir: str) -> str {
+    "$base_dir/$STATE_FILE"
+}
+
+priv fn path_exists(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let result = try std.sys.Fs.exists(path)
+    let .Ok(value) = result else { return .None }
+    .Some(value)
+}
+
+priv fn read_text_bounded(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read_regular_bounded(path, MAX_STATE_BYTES)
+    let .Ok(bytes) = read else { return .None }
+    let converted = try bytes.to_str()
+    let .Ok(text) = converted else { return .None }
+    .Some(text)
+}
+
+// Missing state is distinct from corrupt state. A corrupt or tampered file is
+// never replaced or treated as an empty selection; callers must fail closed.
+pub fn load(base_dir: str) -> LoadResult needs { std.sys.Fs } {
+    let path = state_path(base_dir)
+    let .Some(present) = path_exists(path) else { return .Corrupt }
+    if !present { return .Missing }
+    let .Some(text) = read_text_bounded(path) else { return .Corrupt }
+    let decoded = try std.json.decode<kernel.HostState>(text)
+    let .Ok(state) = decoded else { return .Corrupt }
+    if !kernel.host_state_valid(state.clone()) { return .Corrupt }
+    .Loaded(state)
+}
+
+pub fn save(base_dir: str, state: kernel.HostState) -> bool needs { std.sys.Fs } {
+    if !kernel.host_state_valid(state) { return false }
+    let made = try std.sys.Fs.make_dir_all(base_dir)
+    let .Ok(()) = made else { return false }
+    let encoded = "${std.json.encode(state)}\n"
+    let written = try std.sys.Fs.write_durable(
+        state_path(base_dir), std.bytes.of_str(encoded), .Stable
+    )
+    let .Ok(()) = written else { return false }
+    true
+}

@@ -1,0 +1,19 @@
+namespace asset_host
+
+// Asset-only composition used to prove that the same host runtime resolves A1
+// without linking the work-order domain package.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let comp = host.Composition {
+        name: "asset-only",
+        candidates: [
+            host.Candidate {
+                binding: assets.binding(),
+                manifest_path: "plugins/assets/plugin.toml",
+                providers: []
+            }
+        ],
+        providers: [],
+        organizations: ["north", "south"]
+    }
+    host.run(std.os.args(), comp)?
+}

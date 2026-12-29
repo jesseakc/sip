@@ -1,12 +1,12 @@
 # SIP in Blood
 
-[Development log](DEVLOG.md) · [Event contract](EVENTS.md) · [Current runtime](../docs/architecture.md#blood-runtime) · [Roadmap](ROADMAP.md) · [PR register](MIGRATION.md#pr-register)
+[Development log](DEVLOG.md) · [Host lifecycle](LIFECYCLE.md) · [Event contract](EVENTS.md) · [Current runtime](../docs/architecture.md#blood-runtime) · [Roadmap](ROADMAP.md) · [PR register](MIGRATION.md#pr-register)
 
 The [SIPcore decision](SIPCORE.md) puts the host and native SDK entirely in Blood. See the [plugin contract plan](PLUGIN-CONTRACT.md) for execution models and [contributor guidance](AGENTS.md) for the rule on adding features to the core.
 
-This native CLI demonstrates a plugin host with two read-only operations. The same record IDs exist in two synthetic organizations. Changing the organization changes the result.
+This native CLI demonstrates a plugin host with two read-only operations, plus a separate minimal host that links no domain package and a durable selection/lifecycle layer. The same record IDs exist in two synthetic organizations. Changing the organization changes the result.
 
-**Use synthetic data only.** Anyone running this CLI can select either fixture. It has no login, database, HTTP server, UI, dynamic loader or write path. The [web application](../QUICKSTART.md) runs separately.
+**Use synthetic data only.** Anyone running this CLI can select either fixture. It has no login, database, HTTP server, UI, dynamic loader or business write path; lifecycle commands only write the local synthetic selection snapshot. The [web application](../QUICKSTART.md) runs separately.
 
 ## Build on Linux
 
@@ -20,7 +20,45 @@ cd sip-blood/blood
 ./verify.sh
 ```
 
-The [verification script](verify.sh) fetches dependencies, checks types and ownership, runs lint and native tests, builds `out/sip` and runs [Python contract tests](tests/contracts.py). Keep the full checkout. Those tests read three existing plugin manifests and the Rust work-order source. They require neither a Rust build nor running services.
+The [verification script](verify.sh) fetches dependencies, checks types and ownership, runs lint and native tests, builds three binaries and runs [Python contract tests](tests/contracts.py). Keep the full checkout. Those tests read three existing plugin manifests and the Rust work-order source. They require neither a Rust build nor running services.
+
+| Binary | Linked domain packages | Purpose |
+| --- | --- | --- |
+| `out/sip` | `assets`, `orders` | Existing service demo and demo-only tools |
+| `out/sip-assets` | `assets` | Asset-only profile: resolves `A1`, rejects work orders |
+| `out/sip-host` | None | Minimal offline host: health, empty catalog, lifecycle runtime |
+
+The minimal `host` package depends only on `sdk`, `kernel`, `manifest` and the replaceable `state_store` adapter. It does not link domain plugins, collector or audit packages, and the demo-only `transitions` command is not part of that build. Run `blood pkg why kernel` and `blood pkg why assets` to inspect the dependency chains.
+
+## Try the empty and asset-only hosts
+
+```sh
+./out/sip-host health
+./out/sip-host list north
+./out/sip-assets list north
+./out/sip-assets get north sip_assets_get A1
+./out/sip-assets get north sip_work_orders_get W1
+```
+
+The empty host starts offline and reports healthy with no providers or plugins, returns `[]` for discovery and exits 1 with the normal unavailable event for a business call. The asset-only host resolves `North pump` and rejects the work-order capability. No plugin manifest is needed by `out/sip-host`; the asset profile expects `plugins/assets/plugin.toml` relative to the working directory.
+
+## Durable selections and lifecycle
+
+Installation and per-tenant selections, grants and lifecycle transitions are durable JSON state managed by the replaceable [state_store](state_store/lib.blood) adapter. The kernel owns pure validation, version compatibility, dependency ordering, rollback and readiness rules; it has no plugin or storage imports. Readiness is recomputed from current compiled bindings, manifests, plugin health and provider probes on every discovery, dispatch and health check rather than cached as a menu. See [LIFECYCLE.md](LIFECYCLE.md) for the schema, rules and limitations.
+
+```sh
+export SIP_HOST_STATE_DIR=/tmp/sip-host-state
+./out/sip health
+./out/sip list north
+./out/sip tenant-disable north sip-work-orders
+./out/sip list north                      # only sip_assets_get, including after restart
+./out/sip grant north work_order:read
+./out/sip revoke north work_order:read
+./out/sip remove sip-work-orders preserve # requires an explicit preserve|purge decision
+./out/sip rollback
+```
+
+Read-only commands do not create state. A missing snapshot uses the explicit composition seed; a corrupt snapshot fails closed and is never overwritten. Mutation commands print `{"ok":...,"code":"applied"|error,"revision":N}`.
 
 ## Try the demo
 
@@ -46,7 +84,7 @@ Each lookup also emits a [diagnostic event](kernel/telemetry.blood) on standard 
 
 | Symptom | What to check |
 | --- | --- |
-| `list` returns `[]` | Check the working directory and asset manifest first. Both lookups depend on the asset binding. |
+| `list` returns `[]` | Check the working directory and asset manifest first, then check `SIP_HOST_STATE_DIR`/`.sip-host-state` for a tenant opt-out, disabled installation or corrupt state. Both lookups depend on the asset binding. |
 | Only `sip_assets_get` appears | Check the work-order manifest against [its compiled descriptor](plugins/orders/lib.blood). |
 | `get` exits 1 with `unavailable` | The host withheld the operation or found no record. The public event deliberately does not distinguish denial, stale session, missing data or disabled dependency. Check the capability name, policies, permissions, dependencies and manifest; trusted host diagnostics require an authorized host-owned sink. |
 | Exit 2 | Check command arguments, the `north` or `south` fixture name, or the file passed to `inspect`. |
@@ -76,11 +114,14 @@ Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/p
 | [collector](collector/lib.blood) | Replaceable bounded operational telemetry buffer, retention, consent and exporter adapter boundary | sdk, kernel |
 | [audit_store](audit_store/lib.blood) | Replaceable durable local security audit chain adapter | sdk, kernel, filesystem (.Fs) |
 | [manifest](manifest/parse.blood) | Reading the shared fields in TOML | sdk, pinned toml |
+| [state_store](state_store/lib.blood) | Replaceable durable local selection snapshot adapter | sdk, kernel, filesystem (.Fs) |
+| [host](host/lib.blood) | Shared host runtime: readiness, durable selection enforcement, lifecycle CLI and events | sdk, kernel, manifest, state_store |
+| [asset_host](asset_host/main.blood) | Asset-only composition using the shared host runtime | sdk, kernel, host, assets |
 | [plugins/assets](plugins/assets/lib.blood) | Synthetic asset lookup | sdk |
 | [plugins/orders](plugins/orders/lib.blood) | Synthetic order lookup, status encoding and transitions | sdk |
-| [app](app/main.blood) | Registration, files, clocks, trace IDs and fixture selection | All five workspace packages |
+| [app](app/main.blood) | Demo composition plus demo-only transitions, clocks, conformance, collector and audit tools | sdk, host, kernel, manifest, state_store, collector, audit_store, assets, orders |
 
-The two plugins declare `enabled_by_default = false`. The demo explicitly selects both in the installation and tenant policies. The host checks that each parsed descriptor matches its compiled binding. Simply changing `false` to `true` breaks that match. A work-order read also requires the asset plugin and its permission. The kernel recomputes availability on each call.
+The two plugins declare `enabled_by_default = false`. The demo explicitly seeds both in its installation and tenant selections. The host checks that each parsed descriptor matches its compiled binding and the durable selection record. Simply changing `false` to `true` breaks that match. A work-order read also requires the asset plugin and its permission. The kernel recomputes availability on each call. The demo-only `transitions` command stays in `app`; `out/sip-host` does not expose it.
 
 Handlers are trusted code linked into one binary. Changing code requires a rebuild. The SDK, kernel and plugins declare empty host capability lists, but in-process code has no sandbox. Keep third-party executables outside this process.
 
@@ -89,8 +130,8 @@ Handlers are trusted code linked into one binary. Changing code requires a rebui
 1. Create `blood/plugins/<package>/package.blood` using [assets](plugins/assets/package.blood) as the example. Use a unique package name, `caps: []` and only `sdk` as a direct dependency. The workspace includes `plugins/*`.
 2. Add a [manifest](plugins/assets/plugin.toml) with a unique ID, one capability and at least one permission. Set `plugin_type = "functional"`, `sip_version = "0.1.0"` and `enabled_by_default = false`.
 3. Export a binding with the same descriptor and a lookup that receives the host-selected organization and record key. Encode typed results as JSON. Return `.None` when the record does not exist in that organization. Supply `telemetry: .Some(...)` with version 1 health, errors, log, metric, trace and separate audit hooks as described in [SDK.md](SDK.md); without it the kernel refuses dispatch.
-4. Add the package to [app/package.blood](app/package.blood). Register the binding and file path in `demo()`, update the installation and tenant selections, and grant the fixture actor the needed permission in [app/main.blood](app/main.blood). Keep domain rules out of the kernel.
-5. Extend the [host tests](app/host_tests.blood) and [CLI checks](tests/contracts.py). Run `sdk.check_conformance` on the binding, test both a permitted call and a denied direct call after discovery, update any affected expected catalogs and run `./verify.sh`.
+4. Add the package to the appropriate composition package (for example [app/package.blood](app/package.blood) and `demo_composition()` in [app/main.blood](app/main.blood), or a new profile using [host](host/lib.blood)). Register the binding and manifest path in the composition; the explicit seed selects it and grants its declared permissions to the synthetic fixture tenants. Keep domain rules out of the kernel.
+5. Extend the [host tests](app/host_tests.blood) or [lifecycle tests](app/lifecycle_tests.blood) and [CLI checks](tests/contracts.py). Run `sdk.check_conformance` on the binding, test both a permitted call and a denied direct call after discovery, update any affected expected catalogs and run `./verify.sh`. Add new compositions through [host](host/lib.blood) rather than changing the kernel.
 
 ## Verify and report compiler issues
 

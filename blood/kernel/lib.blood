@@ -19,11 +19,19 @@ pub struct Installation {
     pub binding: sdk.Binding
     pub discovered: Option<sdk.Descriptor>
     pub healthy: bool
+    pub providers: Vec<str> = []
+}
+
+pub struct Provider {
+    pub id: str
+    pub required: bool
+    pub probe: fn() -> sdk.Health
 }
 
 pub struct Host {
     pub installed: Vec<Installation>
     pub enabled: Vec<str>
+    pub providers: Vec<Provider> = []
 }
 
 // Stable event outcomes. Public replies stay identical for every refusal; only
@@ -53,12 +61,49 @@ priv fn stale(policy: Policy, session: Session) -> bool {
         session.organization != policy.organization
 }
 
+priv fn failed_health() -> sdk.Health {
+    sdk.Health { status: .Unavailable, code: "unavailable" }
+}
+
+// Probes are invoked on every readiness decision; no probe result is cached.
+pub fn provider_health(host: Host, id: str) -> sdk.Health {
+    for provider in host.providers {
+        if provider.id == id {
+            let probe = provider.probe
+            let health = probe()
+            if !sdk.health_valid(health) { return failed_health() }
+            return health
+        }
+    }
+    failed_health()
+}
+
+pub fn required_providers_ready(host: Host) -> bool {
+    for provider in host.providers {
+        if provider.required {
+            let probe = provider.probe
+            let health = probe()
+            if !sdk.health_valid(health) || health.status == .Unavailable { return false }
+        }
+    }
+    true
+}
+
+priv fn plugin_providers_ready(host: Host, item: Installation) -> bool {
+    for id in item.providers {
+        let health = provider_health(host, id)
+        if !sdk.health_valid(health) || health.status == .Unavailable { return false }
+    }
+    true
+}
+
 priv fn descriptor_ok(host: Host, i: u64) -> bool {
     let item = host.installed[i]
     let .Some(d) = item.discovered else { return false }
     !(!item.healthy || d != item.binding.expected ||
         !sdk.plugin_descriptor_valid(d) || ambiguous(host, i) ||
-        !sdk.telemetry_usable(item.binding.telemetry.clone()))
+        !sdk.telemetry_usable(item.binding.telemetry.clone()) ||
+        !plugin_providers_ready(host, item))
 }
 
 // An ambiguous ID or capability quarantines both entries. Never use load order
@@ -79,6 +124,7 @@ priv fn includes(grants: Vec<str>, required: Vec<str>) -> bool {
 priv fn ready(host: Host, policy: Policy, session: Session) -> Vec<str> {
     let ids: Vec<str> = []
     if stale(policy, session) { return ids }
+    if !required_providers_ready(host) { return ids }
 
     let candidates: Vec<u64> = []
     for i in 0..host.installed.len() {
@@ -124,7 +170,9 @@ priv fn refusal(host: Host, policy: Policy, session: Session, capability: str) -
     if ambiguous(host, i) { return .Unavailable }
     let .Some(d) = item.discovered else { return .DependencyDisabled }
     if !item.healthy || d != expected || !sdk.plugin_descriptor_valid(d) ||
-        !sdk.telemetry_usable(item.binding.telemetry.clone()) { return .DependencyDisabled }
+        !sdk.telemetry_usable(item.binding.telemetry.clone()) ||
+        !required_providers_ready(host) ||
+        !plugin_providers_ready(host, item) { return .DependencyDisabled }
     if !host.enabled.contains(expected.id) { return .DependencyDisabled }
     if !policy.enabled.contains(expected.id) { return .Denied }
     if !includes(session.permissions, expected.permissions) { return .Denied }
@@ -153,4 +201,86 @@ pub fn invoke_detailed(host: Host, policy: Policy, session: Session, capability:
         }
     }
     Reply { outcome: refusal(host, policy, session, capability), data: .None }
+}
+
+priv fn plugin_health_code(host: Host, i: u64) -> str {
+    let item = host.installed[i]
+    let id = item.binding.expected.id
+    if !host.enabled.contains(id) { return "disabled" }
+    let .Some(d) = item.discovered else { return "manifest_unavailable" }
+    if !item.healthy || d != item.binding.expected || !sdk.plugin_descriptor_valid(d) {
+        return "invalid_descriptor"
+    }
+    if ambiguous(host, i) { return "ambiguous" }
+    if !sdk.telemetry_usable(item.binding.telemetry.clone()) { return "unhealthy" }
+    if !plugin_providers_ready(host, item) { return "provider_unavailable" }
+    if !required_providers_ready(host) { return "required_provider_unavailable" }
+    "ready"
+}
+
+// Readiness report computed from current bindings and provider probes. It is
+// pure and side-effect free, and callers must not persist it as an authorization
+// cache: every dispatch recomputes readiness from current state.
+pub fn health(host: Host) -> HealthReport {
+    let providers: Vec<ProviderHealth> = []
+    let any_required_unavailable = false
+    let any_required_degraded = false
+    let any_optional_unavailable = false
+    for provider in host.providers {
+        let probe = provider.probe
+        let raw = probe()
+        let health = if sdk.health_valid(raw) {
+            raw
+        } else {
+            failed_health()
+        }
+        let status = sdk.health_status_text(health.status)
+        if provider.required && health.status == .Unavailable {
+            any_required_unavailable = true
+        }
+        if provider.required && health.status == .Degraded {
+            any_required_degraded = true
+        }
+        if !provider.required && health.status == .Unavailable {
+            any_optional_unavailable = true
+        }
+        providers.push(ProviderHealth {
+            id: provider.id.clone(),
+            required: provider.required,
+            status,
+            code: health.code.clone()
+        })
+    }
+    let plugins: Vec<PluginHealth> = []
+    let any_plugin_unready = false
+    for i in 0..host.installed.len() {
+        let item = host.installed[i]
+        let id = item.binding.expected.id
+        let enabled = host.enabled.contains(id)
+        let code = plugin_health_code(host, i)
+        let ready = code == "ready" && !any_required_unavailable
+        if enabled && !ready { any_plugin_unready = true }
+        plugins.push(PluginHealth {
+            id: id.clone(),
+            installed: true,
+            enabled,
+            ready,
+            code
+        })
+    }
+    let status = if any_required_unavailable {
+        "unavailable"
+    } else if any_required_degraded || any_optional_unavailable || any_plugin_unready {
+        "degraded"
+    } else {
+        "healthy"
+    }
+    let ready = status != "unavailable"
+    HealthReport {
+        schema_version: 1,
+        status,
+        ready,
+        providers,
+        plugins
+    }
 }

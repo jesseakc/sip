@@ -8,11 +8,11 @@ As of 25 December 2026, the [first public build](https://github.com/jesseakc/sip
 
 | Area | Verified in the prototype | Remaining work |
 | --- | --- | --- |
-| Host and SDK | Static read handlers, dependency checks, permission checks at discovery and invocation | Durable enablement, explicit startup and shutdown, compatibility negotiation and independent providers |
+| Host and SDK | Static read handlers, dependency checks, permission checks at discovery and invocation, empty and asset-only host compositions over one host runtime, durable per-installation/tenant selections with rollback, lifecycle transitions (install/enable/disable/upgrade/remove), computed readiness with plugin and provider probes, corrupt-state fail-closed behavior | Production authentication, SQL/RLS persistence, reviewed migrations, remote/WASM adapters and independent providers |
 | Assets and work orders | Two organizations, ten status encodings and all 100 transition pairs compared with the Rust source | Database-backed reads, full API responses and authorized writes |
 | Plugin compatibility | Eight fields read from three existing manifests | UI hosting, routing, jobs and third-party execution boundaries |
 | Observability | Strictly validated allowlisted lookup event, indistinguishable public refusals, host-owned detailed diagnostic API, W3C parent/child trace propagation with future-version normalization, synthetic clock-offset report, runtime telemetry readiness enforcement, trap-verified zero handler execution, plugin conformance harness, bounded tenant-aware collector with consent/retention/retry controls, and separate fail-closed hash-chained durable audit with tenant-scoped access/export | Later OBS support bundles, diagnostics API/assistant, alerting and offline viewer |
-| Verification | 53 native tests and 19 independent checks on Linux | Automated Blood checks on a fresh CI runner |
+| Verification | 62 native tests and 22 independent checks on Linux, including empty host, asset-only profile, durable restart, grant change, rollback, provider probes and plugin removal | Automated Blood checks on a fresh CI runner |
 
 The P0 OBS-001 through OBS-005 sequence is implemented. Later OBS work remains
 tracked in [#82](https://github.com/jesseakc/sip/issues/82); no work beyond

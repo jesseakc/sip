@@ -1,0 +1,12 @@
+Package {
+    name: "host"
+    version: "0.1.0"
+    entry: "host.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "sdk", caps: [] }
+        Dep { name: "kernel", caps: [] }
+        Dep { name: "manifest", caps: [] }
+        Dep { name: "state_store", caps: [.Fs] }
+    ]
+}

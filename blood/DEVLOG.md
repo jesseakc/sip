@@ -2,6 +2,61 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 28 December 2026 · Standalone empty host and durable lifecycle
+
+Implemented the standalone host/lifecycle slice from roadmap sections 2 and 3
+([#27](https://github.com/jesseakc/sip/pull/27), [#64](https://github.com/jesseakc/sip/pull/64),
+[#100](https://github.com/jesseakc/sip/pull/100)). The shared [host runtime](host/lib.blood)
+runs three explicit compositions with the same kernel enforcement and readiness
+code: `out/sip-host` links no domain package, `out/sip-assets` links only assets
+and `out/sip` is the existing two-plugin demo. The minimal package depends only
+on `sdk`, `kernel`, `manifest` and the replaceable `state_store` adapter. The
+demo-only `transitions` command and concrete plugin/collector/audit
+registrations remain outside that build. `blood pkg why kernel` shows the kernel
+is reached only through `sdk`, and `blood pkg why assets` shows `host` never
+pulls assets into the graph.
+
+The kernel now owns pure durable selection and lifecycle rules; the replaceable
+[local JSON adapter](state_store/lib.blood) persists installation records,
+per-tenant selections and grants, removal decisions and the previous snapshot
+without any storage import in the kernel. Transitions cover install, enable,
+disable, compatible upgrade, rollback, remove with explicit preserve/purge and
+tenant selection/grant changes. Incompatible API/plugin versions, dependency
+cycles, missing dependencies, permission expansion, capability changes and
+removal while depended on are rejected without mutating the last compatible
+state. Failed upgrades and missing handlers fail closed; rollback restores the
+prior version, tenants and grants. Readiness is recomputed on every discovery,
+dispatch and health check from current compiled bindings, manifest descriptors,
+plugin telemetry health, provider probes, durable selections and actor
+permissions; provider probes support optional degradation and required-service
+failure. Corrupt or invalid state is never overwritten or replaced by defaults.
+
+### What we tested
+
+Tested revision: working tree based on `79cefa6` on
+`blood/host-lifecycle-empty`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 62 passed, including the 7 new lifecycle/readiness tests and 2 state adapter tests |
+| [Contract tests](tests/contracts.py) | 22 passed, including offline empty host health/catalog/refusal, three compositions, durable restart/rollback/grants, explicit removal decisions, missing handler, corrupt state and dependency graph assertions |
+| `blood build app.main -o out/sip` | succeeded, 1,149,264 bytes |
+| `blood build host.main -o out/sip-host` | succeeded, 1,001,808 bytes |
+| `blood build asset_host.main -o out/sip-assets` | succeeded, 1,014,096 bytes |
+
+Limitations: handlers remain trusted statically linked Blood code; the local
+state adapter is a single-writer JSON file without locking, encryption or SQL/
+RLS; `purge` records the operator decision because no plugin data store exists
+yet; provider probes are in-process function pointers; production identity,
+OIDC, database migrations, live code upgrades and external transports remain
+planned. No external service is required.
+
 ## 26 December 2026 · OBS-005 durable security audit
 
 Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable

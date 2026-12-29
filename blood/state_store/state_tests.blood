@@ -1,0 +1,54 @@
+namespace state_store
+
+test "state adapter round trips and detects corrupt snapshots" {
+    provide { std.sys.MemFs } {
+        let base = "/state"
+        let missing = load(base)
+        assert missing is .Missing
+
+        let state = kernel.empty_host_state()
+        assert save(base, state)
+        let loaded = load(base)
+        assert loaded is .Loaded
+        let .Loaded(copy) = loaded else { assert false; return }
+        assert kernel.host_state_valid(copy)
+        assert copy.current.revision == 0
+
+        let path = state_path(base)
+        std.sys.write_text(path, "{not-json")?
+        assert load(base) is .Corrupt
+        // A corrupt snapshot is preserved for operator inspection.
+        let text = std.sys.Fs.read_text(path) ?? ""
+        assert text == "{not-json"
+
+        std.sys.write_text(path, "{}")?
+        assert load(base) is .Corrupt
+    }
+}
+
+test "state adapter rejects semantically invalid snapshots without touching them" {
+    provide { std.sys.MemFs } {
+        let base = "/state"
+        // A tenant selection referencing a plugin that is not installed is not
+        // a valid durable selection state.
+        let bad = kernel.HostState {
+            schema_version: 1,
+            current: kernel.SelectionState {
+                schema_version: 1, revision: 1, installation: [], retired: [],
+                tenants: [kernel.TenantSelection {
+                    organization: "north", enabled: ["ghost"], grants: []
+                }]
+            },
+            previous: .None
+        }
+        assert !kernel.host_state_valid(bad)
+        assert !save(base, bad)
+        let made = try std.sys.Fs.make_dir_all(base)
+        let .Ok(()) = made else { assert false; return }
+        let root = "/state/host-state.json"
+        std.sys.write_text(root, "{\"schema_version\":1}")?
+        assert load(base) is .Corrupt
+        let after = std.sys.Fs.read_text(root) ?? ""
+        assert after == "{\"schema_version\":1}"
+    }
+}

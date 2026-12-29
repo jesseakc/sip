@@ -2,7 +2,7 @@
 
 [Architecture decision](SIPCORE.md) · [Current plugin walkthrough](README.md#add-a-trusted-read-plugin) · [Implementation milestones](ROADMAP.md)
 
-**Design target.** The prototype implements a narrow local read contract. Sections marked planned describe work to build and test. No external protocol, stable ABI or independently installable package is advertised yet.
+**Design target.** The prototype implements a narrow local read contract plus local durable installation/tenant selections, readiness probes and lifecycle transitions for trusted linked handlers. Sections marked planned describe work still to build and test. No external protocol, stable ABI or independently installable package is advertised yet.
 
 ## Two independent choices
 
@@ -27,9 +27,11 @@ The [manifest reader](manifest/parse.blood) projects [eight fields](../docs/plug
 
 A manifest is a request for capabilities. The installation and tenant must select the plugin, and the actor must have the grants. A changed descriptor with fewer permissions fails matching. A missing handler cannot become available by adding metadata.
 
-## Planned lifecycle
+The local reference now persists per-installation records (ID, version, enabled flag, approved permissions, capabilities, dependencies and provider requirements), per-tenant selections and grants, and explicit removal decisions in the replaceable [state adapter](state_store/lib.blood). The [kernel lifecycle rules](kernel/lifecycle.blood) validate versions, dependency order, cycles, permission expansion and rollback; [host](host/lib.blood) recomputes readiness from current bindings, manifests, plugin health and provider probes on every discovery, dispatch and health check. See [LIFECYCLE.md](LIFECYCLE.md) for the durable schema, transitions, CLI and limitations.
 
-Store installation state separately from per-organization activation and per-request authorization. Persist desired selections and versions. Recompute actual readiness from current bindings, provider state and dependency health after restart.
+## Lifecycle contract
+
+The local reference implements the local single-writer pieces of this table for trusted statically linked handlers; external runtime packaging, SQL persistence and reviewed migration execution remain planned. Store installation state separately from per-organization activation and per-request authorization. Persist desired selections and versions. Recompute actual readiness from current bindings, provider state and dependency health after restart.
 
 | Step | Host behavior | Failure behavior |
 | --- | --- | --- |
@@ -77,7 +79,7 @@ Keep these outcomes distinguishable internally. Public responses must avoid reve
 
 ## Conformance scenarios
 
-Use the following tests for every execution adapter. The [existing native tests](app/host_tests.blood) and [CLI tests](tests/contracts.py) provide the starting cases. The cross-runtime suite remains planned.
+Use the following tests for every execution adapter. The [existing native host tests](app/host_tests.blood), [lifecycle tests](app/lifecycle_tests.blood), [state adapter tests](state_store/state_tests.blood) and [CLI tests](tests/contracts.py) provide the starting cases for trusted linked handlers. The cross-runtime suite remains planned.
 
 | Scenario | Expected result |
 | --- | --- |

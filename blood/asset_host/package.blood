@@ -1,0 +1,12 @@
+Package {
+    name: "asset_host"
+    version: "0.1.0"
+    entry: "asset_host.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "sdk", caps: [] }
+        Dep { name: "kernel", caps: [] }
+        Dep { name: "host", caps: [.Env, .Fs, .Stdio, .Clock, .Random] }
+        Dep { name: "assets", caps: [] }
+    ]
+}
