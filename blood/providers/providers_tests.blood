@@ -1,0 +1,713 @@
+namespace providers
+
+// Synthetic tests for provider configuration, precedence, secret references,
+// readiness probes, dependency degradation, no-fallback and redaction.
+
+priv fn local_only_toml() -> str {
+    "[database]\nurl = \"postgres://localhost:5432/sip\"\n\n[ai]\nenabled = true\nprovider = \"ollama\"\n\n[ai.ollama]\nurl = \"http://localhost:11434\"\n\n[providers.ai]\nmode = \"local\"\n\n[providers.embeddings]\nmode = \"local\"\n\n[providers.search]\nmode = \"local\"\n\n[providers.documents]\nmode = \"local\"\n"
+}
+
+priv fn cloud_only_toml() -> str {
+    "[providers.ai]\nmode = \"remote\"\nremote_url = \"https://ai.example.com/v1\"\nsecret_ref = \"env:SIP_AI_PROVIDER_TOKEN\"\nrequired = true\n\n[providers.embeddings]\nmode = \"remote\"\nremote_url = \"https://embeddings.example.com/v1\"\nsecret_ref = \"env:SIP_EMBEDDINGS_PROVIDER_TOKEN\"\n\n[providers.search]\nmode = \"remote\"\nremote_url = \"https://search.example.com\"\nsecret_ref = \"env:SIP_SEARCH_PROVIDER_TOKEN\"\n\n[providers.documents]\nmode = \"remote\"\nremote_url = \"https://documents.example.com\"\nsecret_ref = \"file:/private/mount/documents-token\"\n"
+}
+
+priv fn hybrid_toml() -> str {
+    "[ai]\nenabled = true\nprovider = \"ollama\"\n\n[ai.ollama]\nurl = \"http://localhost:11434\"\n\n[providers.ai]\nmode = \"local\"\nrequired = true\n\n[providers.embeddings]\nmode = \"local\"\n\n[providers.search]\nmode = \"remote\"\nremote_url = \"https://search.example.com\"\nsecret_ref = \"env:SIP_SEARCH_PROVIDER_TOKEN\"\nrequired = true\n\n[providers.documents]\nmode = \"disabled\"\n"
+}
+
+priv fn pair(name: str, value: str) -> (str, str) {
+    (name.clone(), value.clone())
+}
+
+priv fn entry(reference: str, value: str) -> SecretEntry {
+    SecretEntry { reference: reference.clone(), outcome: .Found { value: value.clone() } }
+}
+
+priv fn missing(reference: str) -> SecretEntry {
+    SecretEntry { reference: reference.clone(), outcome: .Missing }
+}
+
+priv fn hybrid_probe(_capability: str, _mode: ProviderMode, _destination: str) -> ProbeOutcome {
+    .Ready
+}
+
+priv fn local_ok_remote_fail(_capability: str, mode: ProviderMode, _destination: str) -> ProbeOutcome {
+    if mode == .Local { .Ready } else { .Unready }
+}
+
+priv fn search_fail(capability: str, _mode: ProviderMode, _destination: str) -> ProbeOutcome {
+    if capability == "search" { .Unready } else { .Ready }
+}
+
+priv fn ready_probe() -> ReadinessProbe {
+    ReadinessProbe { probe: hybrid_probe }
+}
+
+priv fn search_fail_probe() -> ReadinessProbe {
+    ReadinessProbe { probe: search_fail }
+}
+
+test "local remote and disabled modes parse and validate" {
+    let loaded = load(local_only_toml(), [])
+    assert loaded.ok && loaded.errors.is_empty()
+    let local_validation = validate_providers(loaded.resolved)
+    assert validation_valid(local_validation)
+    assert !validation_has_warnings(local_validation)
+    for capability in capability_names() {
+        let item = provider_for(loaded.resolved.providers, capability)
+        assert item.mode == .Local
+        assert item.remote_url.is_none() && item.secret_ref.is_none() && !item.required
+    }
+
+    let cloud = load(cloud_only_toml(), [])
+    assert cloud.ok && cloud.errors.is_empty()
+    let cloud_validation = validate_providers(cloud.resolved)
+    assert validation_valid(cloud_validation)
+    assert cloud_validation.warnings.is_empty()
+    for capability in capability_names() {
+        let item = provider_for(cloud.resolved.providers, capability)
+        assert item.mode == .Remote
+        assert item.secret_ref.is_some()
+    }
+    let ai = provider_for(cloud.resolved.providers, "ai")
+    assert ai.required
+    let docs = provider_for(cloud.resolved.providers, "documents")
+    let .Some(reference) = docs.secret_ref else { assert false; return }
+    assert secret_reference_scheme(reference) == "file"
+    assert secret_reference_redacted(reference) == "file:[REDACTED]"
+
+    let hybrid = load(hybrid_toml(), [])
+    assert hybrid.ok && hybrid.errors.is_empty()
+    let hybrid_validation = validate_providers(hybrid.resolved)
+    assert validation_valid(hybrid_validation)
+    assert hybrid_validation.warnings.len() == 1
+    assert hybrid_validation.warnings[0].contains("documents")
+    assert provider_for(hybrid.resolved.providers, "ai").mode == .Local
+    assert provider_for(hybrid.resolved.providers, "ai").required
+    assert provider_for(hybrid.resolved.providers, "embeddings").mode == .Local
+    assert provider_for(hybrid.resolved.providers, "search").mode == .Remote
+    assert provider_for(hybrid.resolved.providers, "search").required
+    assert provider_for(hybrid.resolved.providers, "documents").mode == .Disabled
+}
+
+test "omitted provider table defaults to local" {
+    let loaded = load("[server]\nport = 8000\n", [])
+    assert loaded.ok
+    for capability in capability_names() {
+        let item = provider_for(loaded.resolved.providers, capability)
+        assert item.mode == .Local
+        assert !item.required
+    }
+    let validation = validate_providers(loaded.resolved)
+    assert validation_valid(validation)
+    assert validation.warnings.contains("providers.search is local but database.url is not configured; the capability will be unavailable")
+}
+
+test "strict parsing rejects unknown keys capabilities modes and types" {
+    let typo = load("[providers.search]\nmodee = \"remote\"\nremote_url = \"https://search.example.com\"\n", [])
+    assert !typo.ok
+    assert typo.errors[0].contains("modee")
+
+    let unknown_cap = load("[providers.video_transcoding]\nmode = \"local\"\n", [])
+    assert !unknown_cap.ok
+    assert unknown_cap.errors[0].contains("video_transcoding")
+
+    let bad_mode = load("[providers.ai]\nmode = \"cloud\"\n", [])
+    assert !bad_mode.ok
+    assert bad_mode.errors[0].contains("cloud")
+
+    let bad_bool = load("[providers.search]\nrequired = \"maybe\"\n", [])
+    assert !bad_bool.ok
+    assert bad_bool.errors[0].contains("required")
+
+    let invalid_toml = load("[providers.search\nmode = 'local'", [])
+    assert !invalid_toml.ok
+    assert invalid_toml.errors[0] == "configuration is not valid TOML"
+}
+
+test "environment overrides win over the file and can create sections" {
+    let env: Vec<(str, str)> = [
+        pair("SIP_PROVIDERS__SEARCH__MODE", "remote"),
+        pair("SIP_PROVIDERS__SEARCH__REMOTE_URL", "https://env-search.example.com"),
+        pair("SIP_PROVIDERS__SEARCH__SECRET_REF", "env:SIP_SEARCH_PROVIDER_TOKEN"),
+        pair("SIP_PROVIDERS__SEARCH__REQUIRED", "true"),
+        pair("SIP_PROVIDERS__DOCUMENTS__MODE", "disabled")
+    ]
+    let loaded = load("[providers.search]\nmode = \"local\"\nremote_url = \"https://file-search.example.com\"\n\n[providers.documents]\nmode = \"local\"\n", env)
+    assert loaded.ok && loaded.errors.is_empty()
+    let search = provider_for(loaded.resolved.providers, "search")
+    assert search.mode == .Remote
+    assert (search.remote_url ?? "") == "https://env-search.example.com"
+    assert search.required
+    assert provider_for(loaded.resolved.providers, "documents").mode == .Disabled
+    assert provider_for(loaded.resolved.providers, "ai").mode == .Local
+    let sources = capability_sources(loaded.resolved.sources, "search")
+    assert sources.mode == .Environment
+    assert sources.remote_url == .Environment
+    assert sources.secret_ref == .Environment
+    assert sources.required == .Environment
+    let ai_sources = capability_sources(loaded.resolved.sources, "ai")
+    assert ai_sources.mode == .FileOrDefault
+
+    let env_only: Vec<(str, str)> = [
+        pair("SIP_PROVIDERS__AI__MODE", "remote"),
+        pair("SIP_PROVIDERS__AI__REMOTE_URL", "https://ai.example.com/v1")
+    ]
+    let loaded_env_only = load("[server]\nport = 8000\n", env_only)
+    assert loaded_env_only.ok
+    assert provider_for(loaded_env_only.resolved.providers, "ai").mode == .Remote
+    assert (provider_for(loaded_env_only.resolved.providers, "ai").remote_url ?? "") == "https://ai.example.com/v1"
+    assert provider_for(loaded_env_only.resolved.providers, "search").mode == .Local
+}
+
+test "invalid environment overrides fail closed without echoing secrets" {
+    let marker = "pasted-credential-marker-do-not-echo"
+    let bad_mode = load("[providers.ai]\nmode = \"local\"\n", [pair("SIP_PROVIDERS__AI__MODE", "cloud")])
+    assert !bad_mode.ok
+    assert bad_mode.errors[0].contains("cloud")
+
+    let bad_bool = load("", [pair("SIP_PROVIDERS__SEARCH__REQUIRED", "maybe")])
+    assert !bad_bool.ok
+    assert bad_bool.errors[0].contains("required")
+
+    let bad_cap = load("", [pair("SIP_PROVIDERS__VIDEO_TRANSCODING__MODE", "local")])
+    assert !bad_cap.ok
+    assert bad_cap.errors[0].contains("video_transcoding")
+
+    let bad_key = load("", [pair("SIP_PROVIDERS__SEARCH__MODEE", "remote")])
+    assert !bad_key.ok
+    assert bad_key.errors[0].contains("MODEE")
+
+    let bad_secret = load("[providers.search]\nmode = \"remote\"\nremote_url = \"https://search.example.com\"\n", [pair("SIP_PROVIDERS__SEARCH__SECRET_REF", marker)])
+    assert !bad_secret.ok
+    assert bad_secret.errors[0].contains("secret_ref")
+    assert !bad_secret.errors[0].contains(marker)
+}
+
+test "pasted credential in a secret reference is rejected without echo" {
+    let marker = "sk-live-pasted-credential-marker"
+    let text = "[providers.search]\nmode = \"remote\"\nremote_url = \"https://search.example.com\"\nsecret_ref = \"$marker\"\n"
+    let loaded = load(text, [])
+    assert !loaded.ok
+    assert loaded.errors[0].contains("secret_ref")
+    assert !loaded.errors[0].contains(marker)
+    assert loaded.errors[0].contains("env:NAME")
+    assert loaded.errors[0].contains("file:/path/to/secret")
+}
+
+test "environment ordering is deterministic" {
+    let a: Vec<(str, str)> = [
+        pair("SIP_PROVIDERS__SEARCH__MODE", "remote"),
+        pair("SIP_PROVIDERS__SEARCH__REMOTE_URL", "https://search.example.com"),
+        pair("SIP_PROVIDERS__DOCUMENTS__MODE", "disabled"),
+        pair("SIP_PROVIDERS__AI__MODE", "remote"),
+        pair("SIP_PROVIDERS__AI__REMOTE_URL", "https://ai.example.com")
+    ]
+    let b: Vec<(str, str)> = [
+        pair("SIP_PROVIDERS__AI__REMOTE_URL", "https://ai.example.com"),
+        pair("SIP_PROVIDERS__DOCUMENTS__MODE", "disabled"),
+        pair("SIP_PROVIDERS__SEARCH__REMOTE_URL", "https://search.example.com"),
+        pair("SIP_PROVIDERS__AI__MODE", "remote"),
+        pair("SIP_PROVIDERS__SEARCH__MODE", "remote")
+    ]
+    let first = load("[ai]\nenabled = true\n[ai.ollama]\nurl = \"http://localhost:11434\"\n", a)
+    let second = load("[ai]\nenabled = true\n[ai.ollama]\nurl = \"http://localhost:11434\"\n", b)
+    assert first.ok && second.ok
+    assert diagnostics_log_line(provider_diagnostics(first.resolved)) == diagnostics_log_line(provider_diagnostics(second.resolved))
+    assert diagnostics_log_line(provider_diagnostics(first.resolved)) == diagnostics_log_line(provider_diagnostics(second.resolved))
+}
+
+test "scoped layers follow deployment installation tenant request precedence" {
+    let base = load(local_only_toml(), [])
+    assert base.ok
+    let settings: Vec<LayerSetting> = [
+        LayerSetting { scope: .Request, capability: "documents", key: "mode", value: "disabled" },
+        LayerSetting { scope: .Tenant, capability: "embeddings", key: "mode", value: "disabled" },
+        LayerSetting { scope: .Installation, capability: "search", key: "mode", value: "remote" },
+        LayerSetting { scope: .Installation, capability: "search", key: "remote_url", value: "https://install-search.example.com" },
+        LayerSetting { scope: .Installation, capability: "search", key: "secret_ref", value: "env:SIP_SEARCH_PROVIDER_TOKEN" },
+        LayerSetting { scope: .Deployment, capability: "ai", key: "required", value: "true" }
+    ]
+    let layered = apply_layers(base.resolved, settings)
+    assert layered.ok && layered.errors.is_empty()
+    assert provider_for(layered.resolved.providers, "ai").required
+    assert capability_sources(layered.resolved.sources, "ai").required == .Deployment
+    assert provider_for(layered.resolved.providers, "search").mode == .Remote
+    assert (provider_for(layered.resolved.providers, "search").remote_url ?? "") == "https://install-search.example.com"
+    assert capability_sources(layered.resolved.sources, "search").remote_url == .Installation
+    assert provider_for(layered.resolved.providers, "embeddings").mode == .Disabled
+    assert capability_sources(layered.resolved.sources, "embeddings").mode == .Tenant
+    assert provider_for(layered.resolved.providers, "documents").mode == .Disabled
+    assert capability_sources(layered.resolved.sources, "documents").mode == .Request
+    let validation = validate_providers(layered.resolved)
+    assert validation_valid(validation)
+
+    // Higher administrative layer wins regardless of input ordering.
+    let high_first: Vec<LayerSetting> = [
+        LayerSetting { scope: .Installation, capability: "search", key: "remote_url", value: "https://installer.example.com" },
+        LayerSetting { scope: .Deployment, capability: "search", key: "remote_url", value: "https://deployment.example.com" }
+    ]
+    let high_last: Vec<LayerSetting> = [
+        LayerSetting { scope: .Deployment, capability: "search", key: "remote_url", value: "https://deployment.example.com" },
+        LayerSetting { scope: .Installation, capability: "search", key: "remote_url", value: "https://installer.example.com" }
+    ]
+    let first = apply_layers(base.resolved, high_first)
+    let second = apply_layers(base.resolved, high_last)
+    assert first.ok && second.ok
+    assert (provider_for(first.resolved.providers, "search").remote_url ?? "") == "https://installer.example.com"
+    assert (provider_for(second.resolved.providers, "search").remote_url ?? "") == "https://installer.example.com"
+    assert capability_sources(first.resolved.sources, "search").remote_url == .Installation
+}
+
+test "tenant and request layers cannot redirect destinations or credentials" {
+    let base = load(local_only_toml(), [])
+    let marker = "secret-marker-must-not-be-echoed"
+    let attempts: Vec<LayerSetting> = [
+        LayerSetting { scope: .Tenant, capability: "search", key: "remote_url", value: "https://$marker.example.com" },
+        LayerSetting { scope: .Request, capability: "search", key: "secret_ref", value: "env:$marker" },
+        LayerSetting { scope: .Tenant, capability: "search", key: "mode", value: "remote" },
+        LayerSetting { scope: .Request, capability: "search", key: "required", value: "true" }
+    ]
+    let rejected = apply_layers(base.resolved, attempts)
+    assert !rejected.ok
+    assert rejected.errors.len() == 4
+    let joined = std.text.join(rejected.errors, "\n")
+    assert joined.contains("may only narrow")
+    assert !joined.contains(marker)
+    assert provider_for(rejected.resolved.providers, "search").mode == .Local
+
+    let invalid_mode = apply_layers(base.resolved, [
+        LayerSetting { scope: .Installation, capability: "search", key: "mode", value: "cloud" }
+    ])
+    assert !invalid_mode.ok
+    assert invalid_mode.errors[0].contains("cloud")
+    // Fail-closed: the invalid layer does not silently fall back to local.
+    assert provider_for(invalid_mode.resolved.providers, "search").mode == .Local
+}
+
+test "secret reference syntax and typed redaction" {
+    let env_ref = secret_reference_parse("env:SIP_SEARCH_PROVIDER_TOKEN")
+    let .Some(environment) = env_ref else { assert false; return }
+    assert secret_reference_scheme(environment) == "env"
+    assert secret_reference_locator(environment) == "SIP_SEARCH_PROVIDER_TOKEN"
+    assert secret_reference_canonical(environment) == "env:SIP_SEARCH_PROVIDER_TOKEN"
+    assert secret_reference_redacted(environment) == "env:SIP_SEARCH_PROVIDER_TOKEN"
+
+    let file_ref = secret_reference_parse("file:/private/mount/token")
+    let .Some(file) = file_ref else { assert false; return }
+    assert secret_reference_scheme(file) == "file"
+    assert secret_reference_canonical(file) == "file:/private/mount/token"
+    assert secret_reference_redacted(file) == "file:[REDACTED]"
+    assert !secret_reference_redacted(file).contains("private")
+
+    let bad: Vec<str> = [
+        "",
+        "   ",
+        "SIP_SEARCH_PROVIDER_TOKEN",
+        "env:",
+        "env:1INVALID",
+        "env:HAS-DASH",
+        "file:",
+        "file:line\nbreak",
+        "vault:secret/data/search",
+        " env:LEADING_SPACE"
+    ]
+    for value in bad {
+        assert secret_reference_parse(value).is_none()
+    }
+}
+
+test "typed secret value is redacted except through expose" {
+    let secret = SecretValue { value: "resolved-credential-marker" }
+    assert secret_value_expose(secret) == "resolved-credential-marker"
+    assert secret_value_redacted(secret) == "[REDACTED]"
+    assert !secret_value_redacted(secret).contains("resolved-credential-marker")
+}
+
+test "replaceable secret provider resolves env and file forms and trims file endings" {
+    let provider = synthetic_secret_provider([
+        entry("env:SIP_TOKEN", "env-value-marker"),
+        entry("file:/private/token", "file-value-marker\r\n")
+    ])
+    let .Some(env_ref) = secret_reference_parse("env:SIP_TOKEN") else { assert false; return }
+    let env_result = resolve_secret(provider, env_ref)
+    match env_result {
+        .Resolved { secret } => assert secret_value_expose(secret) == "env-value-marker",
+        .Failed { .. } => assert false
+    }
+    let .Some(file_ref) = secret_reference_parse("file:/private/token") else { assert false; return }
+    let file_result = resolve_secret(provider, file_ref)
+    match file_result {
+        .Resolved { secret } => assert secret_value_expose(secret) == "file-value-marker",
+        .Failed { .. } => assert false
+    }
+
+    let missing_provider = synthetic_secret_provider([missing("env:SIP_ABSENT"), SecretEntry { reference: "file:/private/empty", outcome: .Empty }])
+    let .Some(absent) = secret_reference_parse("env:SIP_ABSENT") else { assert false; return }
+    match resolve_secret(missing_provider, absent) {
+        .Failed { failure } => assert failure == .EnvNotSet,
+        .Resolved { .. } => assert false
+    }
+    let .Some(empty) = secret_reference_parse("file:/private/empty") else { assert false; return }
+    match resolve_secret(missing_provider, empty) {
+        .Failed { failure } => assert failure == .FileEmpty,
+        .Resolved { .. } => assert false
+    }
+    let .Some(unresolved) = secret_reference_parse("file:/private/unreadable") else { assert false; return }
+    match resolve_secret(empty_secret_provider(), unresolved) {
+        .Failed { failure } => assert failure == .FileNotFound,
+        .Resolved { .. } => assert false
+    }
+}
+
+test "secret resolution classifies required failures and optional warnings without leaks" {
+    let marker = "provider-secret-value-marker-do-not-leak"
+    let private_path = "/private/mount/documents-token-marker"
+    let present_env = "env:SIP_AI_PROVIDER_TOKEN"
+    let config_text = "[providers.ai]\nmode = \"remote\"\nremote_url = \"https://ai.example.com/v1\"\nsecret_ref = \"$present_env\"\nrequired = true\n\n[providers.documents]\nmode = \"remote\"\nremote_url = \"https://documents.example.com\"\nsecret_ref = \"file:$private_path\"\n"
+    let loaded = load(config_text, [])
+    assert loaded.ok
+    let provider = synthetic_secret_provider([entry(present_env, marker)])
+    let resolution = resolve_provider_secrets(loaded.resolved.providers, provider)
+    assert secret_resolution_valid(resolution)
+    assert secret_resolution_has(resolution, "ai")
+    assert (secret_resolution_expose(resolution, "ai") ?? "") == marker
+    assert resolution.warnings.len() == 1
+    assert resolution.warnings[0].contains("providers.documents.secret_ref")
+    assert resolution.warnings[0].contains("file:[REDACTED]")
+    assert resolution.warnings[0].contains("not found")
+    assert !resolution.warnings[0].contains(private_path)
+    assert !resolution.warnings[0].contains(marker)
+
+    let required_missing = load("[providers.search]\nmode = \"remote\"\nremote_url = \"https://search.example.com\"\nsecret_ref = \"env:SIP_MISSING_TOKEN\"\nrequired = true\n", [])
+    assert required_missing.ok
+    let failed = resolve_provider_secrets(required_missing.resolved.providers, empty_secret_provider())
+    assert !secret_resolution_valid(failed)
+    assert failed.errors.len() == 1
+    assert failed.errors[0].contains("providers.search.secret_ref")
+    assert failed.errors[0].contains("env:SIP_MISSING_TOKEN")
+    assert failed.errors[0].contains("not set")
+    assert failed.warnings.is_empty()
+
+    let file_missing = load("[providers.search]\nmode = \"remote\"\nremote_url = \"https://search.example.com\"\nsecret_ref = \"file:$private_path\"\nrequired = true\n", [])
+    assert file_missing.ok
+    let failed_file = resolve_provider_secrets(file_missing.resolved.providers, empty_secret_provider())
+    assert !secret_resolution_valid(failed_file)
+    assert failed_file.errors[0].contains("file:[REDACTED]")
+    assert !failed_file.errors[0].contains(private_path)
+}
+
+test "validation fails closed on missing and malformed dependencies" {
+    let missing_url = load("[providers.search]\nmode = \"remote\"\n", [])
+    assert missing_url.ok
+    let validation = validate_providers(missing_url.resolved)
+    assert !validation_valid(validation)
+    assert validation.errors[0].contains("providers.search")
+    assert validation.errors[0].contains("remote_url")
+
+    let schemeless = load("[providers.search]\nmode = \"remote\"\nremote_url = \"search.example.com\"\n", [])
+    let v2 = validate_providers(schemeless.resolved)
+    assert !validation_valid(v2)
+    assert v2.errors[0].contains("remote_url")
+
+    let bad_scheme = load("[providers.search]\nmode = \"remote\"\nremote_url = \"ftp://search.example.com\"\n", [])
+    assert !validation_valid(validate_providers(bad_scheme.resolved))
+
+    let no_host = load("[providers.search]\nmode = \"remote\"\nremote_url = \"https:///v1\"\n", [])
+    assert !validation_valid(validate_providers(no_host.resolved))
+
+    let disabled_required = load("[providers.documents]\nmode = \"disabled\"\nrequired = true\n", [])
+    let v3 = validate_providers(disabled_required.resolved)
+    assert !validation_valid(v3)
+    assert v3.errors[0].contains("providers.documents")
+    assert v3.errors[0].contains("disabled")
+    assert v3.errors[0].contains("required = true")
+
+    let disabled_leftovers = load("[providers.documents]\nmode = \"disabled\"\nremote_url = \"https://documents.example.com\"\nsecret_ref = \"env:SIP_DOCUMENTS_TOKEN\"\n", [])
+    let v4 = validate_providers(disabled_leftovers.resolved)
+    assert !validation_valid(v4)
+    assert v4.errors[0].contains("ignores remote_url")
+    assert v4.errors[1].contains("ignores secret_ref")
+
+    let required_remote_no_secret = load("[providers.ai]\nmode = \"remote\"\nremote_url = \"https://ai.example.com/v1\"\nrequired = true\n", [])
+    let v5 = validate_providers(required_remote_no_secret.resolved)
+    assert !validation_valid(v5)
+    assert v5.errors[0].contains("needs secret_ref")
+
+    let required_local_no_backend = load("[ai.ollama]\nurl = \"\"\n\n[providers.embeddings]\nmode = \"local\"\nrequired = true\n", [])
+    let v6 = validate_providers(required_local_no_backend.resolved)
+    assert !validation_valid(v6)
+    assert v6.errors[0].contains("providers.embeddings")
+    assert v6.errors[0].contains("ai.ollama.url")
+
+    let optional_local_no_backend = load("[ai.ollama]\nurl = \"\"\n", [])
+    let v7 = validate_providers(optional_local_no_backend.resolved)
+    assert validation_valid(v7)
+    assert v7.warnings.contains("providers.ai is local but ai.ollama.url is not configured; the capability will be unavailable")
+    assert v7.warnings.contains("providers.embeddings is local but ai.ollama.url (the local embeddings runtime) is not configured; the capability will be unavailable")
+
+    let required_ai_disabled = load("[ai]\nenabled = false\n\n[providers.ai]\nmode = \"local\"\nrequired = true\n", [])
+    let v8 = validate_providers(required_ai_disabled.resolved)
+    assert !validation_valid(v8)
+    assert v8.errors.contains("providers.ai: required = true but ai.enabled = false. Enable AI or drop required = true")
+
+    let local_ignores_remote = load("[ai.ollama]\nurl = \"http://localhost:11434\"\n\n[providers.ai]\nmode = \"local\"\nremote_url = \"https://ignored.example.com/path-token-marker\"\n", [])
+    let v9 = validate_providers(local_ignores_remote.resolved)
+    assert validation_valid(v9)
+    assert v9.warnings.contains("providers.ai is local: remote_url is ignored until mode = \"remote\"")
+    assert !std.text.join(v9.warnings, "\n").contains("path-token-marker")
+}
+
+test "plaintext http is accepted in development and rejected in strict environments" {
+    let text = "[providers.search]\nmode = \"remote\"\nremote_url = \"http://search.internal.example.com\"\n"
+    let dev = load(text, [])
+    assert validation_valid(validate_providers(dev.resolved))
+    let staging = load(text, [pair("SIP_ENV", "staging")])
+    assert staging.ok
+    let staging_validation = validate_providers(staging.resolved)
+    assert !validation_valid(staging_validation)
+    assert staging_validation.errors[0].contains("http://")
+    assert staging_validation.errors[0].contains("staging")
+    let production = load(text, [pair("SIP_ENV", "production")])
+    assert !validation_valid(validate_providers(production.resolved))
+    let https_production = load(
+        "[providers.search]\nmode = \"remote\"\nremote_url = \"https://search.example.com\"\n",
+        [pair("SIP_ENV", "production")])
+    assert validation_valid(validate_providers(https_production.resolved))
+}
+
+test "remote urls are redacted to scheme authority and host" {
+    assert redacted_remote_url("https://placeholder-userinfo@search.example.com/v1?page=2") == "https://[REDACTED]@search.example.com[REDACTED]"
+    assert redacted_remote_url("https://search.example.com/v1") == "https://search.example.com[REDACTED]"
+    assert redacted_remote_url("https://search.example.com/v1/placeholder-path-token") == "https://search.example.com[REDACTED]"
+    assert redacted_remote_url("https://search.example.com#placeholder-fragment") == "https://search.example.com[REDACTED]"
+    assert redacted_remote_url("http://localhost:8000") == "http://localhost:8000"
+
+    let leak_url = "https://placeholder-userinfo@search.example.com/v1/placeholder-path-token?page=2#frag-token"
+    let loaded = load("[providers.search]\nmode = \"remote\"\nremote_url = \"$leak_url\"\nsecret_ref = \"env:SIP_SEARCH_PROVIDER_TOKEN\"\n", [])
+    assert loaded.ok
+    let diagnostics = provider_diagnostics(loaded.resolved)
+    let encoded = std.json.encode(diagnostics)
+    for marker in ["placeholder-userinfo", "placeholder-path-token", "page=2", "frag-token"] {
+        assert !encoded.contains(marker)
+        assert !diagnostics_log_line(diagnostics).contains(marker)
+        assert !diagnostics_render(diagnostics).contains(marker)
+    }
+    let encoded_url = std.json.encode(diagnostics)
+    assert encoded_url.contains("https://[REDACTED]@search.example.com[REDACTED]")
+}
+
+test "diagnostics report modes sources restart requirements and redacted references" {
+    let loaded = load(cloud_only_toml(), [])
+    assert loaded.ok
+    let diagnostics = provider_diagnostics(loaded.resolved)
+    assert diagnostics.capabilities.len() == 4
+    assert diagnostics.validation.is_valid
+    assert !diagnostics.hot_reload_supported
+    assert !diagnostics.restart_requirements.is_empty()
+    let encoded = std.json.encode(diagnostics)
+    assert encoded.contains("env:SIP_SEARCH_PROVIDER_TOKEN")
+    assert encoded.contains("file:[REDACTED]")
+    assert !encoded.contains("/private/mount/documents-token")
+    assert diagnostics_log_line(diagnostics).starts_with("provider configuration (effective, redacted):")
+
+    let local = load(local_only_toml(), [])
+    let local_diag = provider_diagnostics(local.resolved)
+    assert local_diag.restart_requirements.is_empty()
+    assert diagnostics_render(local_diag).contains("nothing configured")
+    assert diagnostics_log_line(local_diag).contains("restart required to change: nothing configured")
+
+    let hybrid = load(hybrid_toml(), [])
+    let hybrid_diag = provider_diagnostics(hybrid.resolved)
+    let line = diagnostics_log_line(hybrid_diag)
+    assert line == "provider configuration (effective, redacted): ai=local[required], embeddings=local, search=remote(https://search.example.com)[required] secret_ref=env:SIP_SEARCH_PROVIDER_TOKEN, documents=disabled; validation=ok; hot_reload=false; restart required to change: providers.ai.required, providers.search.mode, providers.search.remote_url, providers.search.secret_ref, providers.search.required, providers.documents.mode"
+
+    let with_env = load(local_only_toml(), [pair("SIP_PROVIDERS__SEARCH__MODE", "local")])
+    let env_diag = provider_diagnostics(with_env.resolved)
+    let search_req = env_diag.restart_requirements
+    let found = false
+    for requirement in search_req {
+        if requirement.key == "providers.search.mode" && requirement.source == "environment" { found = true }
+    }
+    assert found
+}
+
+test "environment override source attribution and listener restart requirements" {
+    let env: Vec<(str, str)> = [
+        pair("SIP_SERVER__HOST", "127.0.0.1"),
+        pair("SIP_SERVER__PORT", "9000"),
+        pair("SIP_SECURITY__REQUIRE_HTTPS", "true"),
+        pair("SIP_PROVIDERS__SEARCH__MODE", "local")
+    ]
+    let loaded = load("[server]\nport = 8000\n", env)
+    assert loaded.ok
+    let diag = provider_diagnostics(loaded.resolved)
+    let keys: Vec<str> = []
+    for requirement in diag.restart_requirements.clone() {
+        keys.push(requirement.key.clone())
+    }
+    assert keys.contains("server.host")
+    assert keys.contains("server.port")
+    assert keys.contains("security.require_https")
+    assert keys.contains("providers.search.mode")
+    let mut_found = false
+    for requirement in diag.restart_requirements {
+        if requirement.key == "server.port" {
+            assert requirement.value == "9000"
+            assert requirement.source == "environment"
+            mut_found = true
+        }
+    }
+    assert mut_found
+    let sources = capability_sources(loaded.resolved.sources, "search")
+    assert sources.mode == .Environment
+    assert sources.remote_url == .FileOrDefault
+}
+
+test "configured provider is not operational until the readiness probe passes" {
+    let loaded = load(hybrid_toml(), [])
+    assert loaded.ok
+    let provider = synthetic_secret_provider([entry("env:SIP_SEARCH_PROVIDER_TOKEN", "provider-secret-marker")])
+    let runtime = start(loaded.resolved, provider, ready_probe())
+    assert runtime.startup_ok && protected_work_allowed(runtime)
+    assert capability_operational(runtime, "search")
+    assert capability_operational(runtime, "ai")
+    assert capability_operational(runtime, "embeddings")
+    assert !capability_operational(runtime, "documents")
+    assert runtime.probed.len() == 3
+    assert runtime.probed.contains("search")
+    assert !runtime.probed.contains("documents")
+    let view = runtime_view(runtime)
+    assert view.startup_ok && view.protected_work
+    assert view.secrets_resolved.contains("search")
+    let encoded = std.json.encode(view)
+    assert !encoded.contains("provider-secret-marker")
+    assert encoded.contains("env:SIP_SEARCH_PROVIDER_TOKEN")
+    assert (expose_runtime_secret(runtime, "search") ?? "") == "provider-secret-marker"
+
+    let failing = start(loaded.resolved.clone(), provider, ReadinessProbe { probe: local_ok_remote_fail })
+    assert !failing.startup_ok && !protected_work_allowed(failing)
+    assert !capability_operational(failing, "search")
+    let .Some(search) = capability_status(failing, "search") else { assert false; return }
+    assert search.state == .Failed && search.reason == "probe_failed"
+    assert failing.errors.contains("providers.search: readiness probe failed for required capability")
+}
+
+test "required secret failure disables startup and protected work" {
+    let loaded = load(hybrid_toml(), [])
+    assert loaded.ok
+    let runtime = start(loaded.resolved, empty_secret_provider(), ready_probe())
+    assert !runtime.startup_ok
+    assert !protected_work_allowed(runtime)
+    let .Some(search) = capability_status(runtime, "search") else { assert false; return }
+    assert search.state == .Failed && search.reason == "secret_unresolved"
+    assert !search.probed
+    assert runtime.errors.contains("providers.search.secret_ref: could not resolve secret reference `env:SIP_SEARCH_PROVIDER_TOKEN`: environment variable is not set")
+    // The local capabilities are still configured correctly even though the
+    // host-wide startup gate is closed.
+    assert capability_operational(runtime, "ai")
+    let view = runtime_view(runtime)
+    assert !view.startup_ok && !view.protected_work
+}
+
+test "optional failure degrades only dependents and never falls back" {
+    // Remote optional search points at a failing provider. A local database is
+    // configured and a local fallback would be ready, but the runtime must not
+    // switch destinations.
+    let text = "[database]\nurl = \"postgres://localhost:5432/sip\"\n\n[ai]\nenabled = true\n\n[ai.ollama]\nurl = \"http://localhost:11434\"\n\n[providers.search]\nmode = \"remote\"\nremote_url = \"https://search.example.com\"\nsecret_ref = \"env:SIP_SEARCH_PROVIDER_TOKEN\"\n"
+    let loaded = load(text, [])
+    assert loaded.ok
+    assert validation_valid(validate_providers(loaded.resolved))
+    let provider = synthetic_secret_provider([entry("env:SIP_SEARCH_PROVIDER_TOKEN", "optional-secret-marker")])
+    let runtime = start(loaded.resolved, provider, ReadinessProbe { probe: local_ok_remote_fail })
+    assert runtime.startup_ok && protected_work_allowed(runtime)
+    assert !capability_operational(runtime, "search")
+    let .Some(search) = capability_status(runtime, "search") else { assert false; return }
+    assert search.mode == .Remote
+    assert search.state == .Failed && search.reason == "probe_failed"
+    let search_probes: u64 = 0
+    for probed in runtime.probed.clone() {
+        if probed == "search" { search_probes += 1 }
+    }
+    assert search_probes == 1
+    assert runtime.probed.contains("ai")
+    assert runtime.probed.contains("embeddings")
+    assert runtime.warnings.contains("providers.search: readiness probe failed; capability unavailable (no fallback)")
+    assert capability_operational(runtime, "ai")
+    let requirements: Vec<ServiceRequirement> = [
+        ServiceRequirement { service: "search_ui", requires_capabilities: ["search"] },
+        ServiceRequirement { service: "local_ai", requires_capabilities: ["ai", "embeddings"] },
+        ServiceRequirement { service: "semantic_search", requires_capabilities: ["ai", "search"] }
+    ]
+    let statuses = service_statuses(runtime, requirements)
+    assert !statuses[0].available
+    assert statuses[1].available
+    assert !statuses[2].available
+    let encoded = std.json.encode(statuses)
+    assert !encoded.contains("optional-secret-marker")
+}
+
+test "optional missing secret degrades only its capability and unrelated work stays up" {
+    let text = "[ai]\nenabled = true\n\n[ai.ollama]\nurl = \"http://localhost:11434\"\n\n[providers.documents]\nmode = \"remote\"\nremote_url = \"https://documents.example.com\"\nsecret_ref = \"env:SIP_DOCUMENTS_PROVIDER_TOKEN\"\n"
+    let loaded = load(text, [])
+    assert loaded.ok
+    let runtime = start(loaded.resolved, empty_secret_provider(), ready_probe())
+    assert runtime.startup_ok
+    assert capability_operational(runtime, "ai")
+    assert capability_operational(runtime, "embeddings")
+    let .Some(documents) = capability_status(runtime, "documents") else { assert false; return }
+    assert documents.state == .Failed && documents.reason == "secret_unresolved"
+    assert runtime.warnings.contains("providers.documents.secret_ref: could not resolve secret reference `env:SIP_DOCUMENTS_PROVIDER_TOKEN`: environment variable is not set")
+    let available = service_available(runtime, ["ai"])
+    let blocked = service_available(runtime, ["documents"])
+    assert available && !blocked
+}
+
+test "configuration validation failure blocks startup before probing" {
+    let loaded = load("[providers.search]\nmode = \"remote\"\n", [])
+    assert loaded.ok
+    let runtime = start(loaded.resolved, empty_secret_provider(), ready_probe())
+    assert !runtime.startup_ok
+    assert !protected_work_allowed(runtime)
+    assert runtime.probed.is_empty()
+    let .Some(search) = capability_status(runtime, "search") else { assert false; return }
+    assert search.reason == "configuration_error"
+}
+
+test "no secret values or private paths in any report" {
+    let secret_marker = "super-secret-value-marker-123"
+    let path_marker = "/private/mount/documents-token"
+    let text = "[ai]\nenabled = true\n\n[ai.ollama]\nurl = \"http://localhost:11434\"\n\n[providers.search]\nmode = \"remote\"\nremote_url = \"https://user:pass-marker@search.example.com/v1/path-marker?token=query-marker\"\nsecret_ref = \"env:SIP_SEARCH_PROVIDER_TOKEN\"\nrequired = true\n\n[providers.documents]\nmode = \"remote\"\nremote_url = \"https://documents.example.com\"\nsecret_ref = \"file:$path_marker\"\n"
+    let loaded = load(text, [])
+    assert loaded.ok
+    let provider = synthetic_secret_provider([entry("env:SIP_SEARCH_PROVIDER_TOKEN", secret_marker)])
+    let resolution = resolve_provider_secrets(loaded.resolved.providers, provider)
+    assert secret_resolution_valid(resolution)
+    let runtime = start(loaded.resolved, provider, ready_probe())
+    let diagnostics = provider_diagnostics(loaded.resolved)
+    let validation = validate_providers(loaded.resolved)
+    let reports: Vec<str> = [
+        std.json.encode(diagnostics),
+        diagnostics_log_line(diagnostics),
+        diagnostics_render(diagnostics),
+        std.json.encode(runtime_view(runtime)),
+        std.json.encode(validation.errors),
+        std.json.encode(validation.warnings),
+        std.json.encode(resolve_provider_secrets(loaded.resolved.providers, empty_secret_provider()).errors),
+        std.json.encode(resolve_provider_secrets(loaded.resolved.providers, empty_secret_provider()).warnings)
+    ]
+    for report in reports {
+        for marker in [secret_marker.clone(), path_marker.clone(), "pass-marker", "path-marker", "query-marker"] {
+            assert !report.contains(marker)
+        }
+    }
+}
+
+test "invalid secret references do not leak values through validation" {
+    let marker = "pasted-credential-marker-validation"
+    let loaded = load("[providers.ai]\nsecret_ref = \"$marker\"\n", [])
+    assert !loaded.ok
+    let rendered = std.text.join(loaded.errors, "\n")
+    assert rendered.contains("secret_ref")
+    assert !rendered.contains(marker)
+}

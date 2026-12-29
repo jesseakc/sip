@@ -1,0 +1,1052 @@
+namespace providers
+
+// SIP provider configuration contract. The host owns typed settings, strict
+// precedence, secret references, validation, readiness gating and redacted
+// diagnostics; provider clients and credential storage stay behind replaceable
+// adapters. See PROVIDERS.md and docs/deployment/providers.md.
+
+@derive(Copy, Eq)
+pub enum ProviderMode { Local, Remote, Disabled }
+
+pub fn mode_text(mode: ProviderMode) -> str {
+    match mode {
+        .Local => "local",
+        .Remote => "remote",
+        .Disabled => "disabled"
+    }
+}
+
+pub fn parse_mode(text: str) -> Option<ProviderMode> {
+    match text {
+        "local" => .Some(.Local),
+        "remote" => .Some(.Remote),
+        "disabled" => .Some(.Disabled),
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Environment { Local, Development, Test, Staging, Production }
+
+pub fn environment_text(env: Environment) -> str {
+    match env {
+        .Local => "local",
+        .Development => "development",
+        .Test => "test",
+        .Staging => "staging",
+        .Production => "production"
+    }
+}
+
+pub fn parse_environment(text: str) -> Option<Environment> {
+    match text {
+        "local" => .Some(.Local),
+        "development" => .Some(.Development),
+        "test" => .Some(.Test),
+        "staging" => .Some(.Staging),
+        "production" => .Some(.Production),
+        _ => .None
+    }
+}
+
+pub fn environment_strict(env: Environment) -> bool {
+    match env {
+        .Staging => true,
+        .Production => true,
+        _ => false
+    }
+}
+
+// ─── Capabilities and typed settings ────────────────────────────────────────
+
+pub fn capability_names() -> Vec<str> {
+    ["ai", "embeddings", "search", "documents"]
+}
+
+pub fn provider_keys() -> Vec<str> {
+    ["mode", "remote_url", "secret_ref", "required"]
+}
+
+pub fn capability_valid(capability: str) -> bool {
+    capability_names().contains(capability)
+}
+
+pub fn provider_key_valid(key: str) -> bool {
+    provider_keys().contains(key)
+}
+
+@derive(Eq)
+pub struct CapabilityConfig {
+    pub mode: ProviderMode
+    pub remote_url: Option<str>
+    pub secret_ref: Option<SecretReference>
+    pub required: bool
+}
+
+pub fn default_capability_config() -> CapabilityConfig {
+    CapabilityConfig {
+        mode: .Local,
+        remote_url: .None,
+        secret_ref: .None,
+        required: false
+    }
+}
+
+@derive(Eq)
+pub struct ProvidersConfig {
+    pub ai: CapabilityConfig
+    pub embeddings: CapabilityConfig
+    pub search: CapabilityConfig
+    pub documents: CapabilityConfig
+}
+
+pub fn default_providers_config() -> ProvidersConfig {
+    ProvidersConfig {
+        ai: default_capability_config(),
+        embeddings: default_capability_config(),
+        search: default_capability_config(),
+        documents: default_capability_config()
+    }
+}
+
+pub fn provider_for(config: ProvidersConfig, capability: str) -> CapabilityConfig {
+    match capability {
+        "ai" => config.ai.clone(),
+        "embeddings" => config.embeddings.clone(),
+        "search" => config.search.clone(),
+        "documents" => config.documents.clone(),
+        _ => default_capability_config()
+    }
+}
+
+pub fn set_provider_for(config: ProvidersConfig, capability: str, value: CapabilityConfig) -> ProvidersConfig {
+    let out = config.clone()
+    match capability {
+        "ai" => out.ai = value.clone(),
+        "embeddings" => out.embeddings = value.clone(),
+        "search" => out.search = value.clone(),
+        "documents" => out.documents = value.clone(),
+        _ => {}
+    }
+    out
+}
+
+// ─── Secret references ──────────────────────────────────────────────────────
+
+@derive(Eq)
+pub enum SecretReference {
+    Environment { name: str },
+    File { path: str }
+}
+
+priv fn valid_env_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        let digit = b >= 48 && b <= 57
+        if i == 0 {
+            if !alpha { return false }
+        } else if !alpha && !digit {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_secret_file_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for c in path.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+// Parse exactly `env:NAME` or `file:PATH`. The rejected value is never echoed:
+// a malformed reference is usually a credential pasted in place of a pointer.
+pub fn secret_reference_parse(value: str) -> Option<SecretReference> {
+    if value.starts_with("env:") {
+        let name = value[4..value.len()]
+        if !valid_env_name(name) { return .None }
+        return .Some(.Environment { name: name.clone() })
+    }
+    if value.starts_with("file:") {
+        let path = value[5..value.len()]
+        if !valid_secret_file_path(path) { return .None }
+        return .Some(.File { path: path.clone() })
+    }
+    .None
+}
+
+pub fn secret_reference_valid(reference: SecretReference) -> bool {
+    match reference {
+        .Environment { name } => valid_env_name(name),
+        .File { path } => valid_secret_file_path(path)
+    }
+}
+
+pub fn secret_reference_is_env(reference: SecretReference) -> bool {
+    match reference {
+        .Environment { .. } => true,
+        .File { .. } => false
+    }
+}
+
+pub fn secret_reference_scheme(reference: SecretReference) -> str {
+    match reference {
+        .Environment { .. } => "env",
+        .File { .. } => "file"
+    }
+}
+
+// The locator is the pointer (environment variable name or file path). Host
+// adapters use it to read the credential; reports must use the redacted form.
+pub fn secret_reference_locator(reference: SecretReference) -> str {
+    match reference {
+        .Environment { name } => name.clone(),
+        .File { path } => path.clone()
+    }
+}
+
+pub fn secret_reference_canonical(reference: SecretReference) -> str {
+    match reference {
+        .Environment { name } => "env:$name",
+        .File { path } => "file:$path"
+    }
+}
+
+// Reports never echo private filesystem paths. Environment variable names are
+// not secret material and stay useful for operators.
+pub fn secret_reference_redacted(reference: SecretReference) -> str {
+    match reference {
+        .Environment { name } => "env:$name",
+        .File { .. } => "file:[REDACTED]"
+    }
+}
+
+// ─── Resolved credentials and replaceable secret provider ───────────────────
+
+@derive(Eq)
+pub struct SecretValue {
+    priv value: str
+}
+
+pub fn secret_value_redacted(_secret: SecretValue) -> str {
+    "[REDACTED]"
+}
+
+// Explicit escape hatch for an outbound adapter. Nothing in reports, logs,
+// errors or JSON views calls this.
+pub fn secret_value_expose(secret: SecretValue) -> str {
+    secret.value.clone()
+}
+
+pub struct CapabilitySecret {
+    pub capability: str
+    priv secret: SecretValue
+}
+
+pub fn capability_secret_expose(entry: CapabilitySecret) -> str {
+    entry.secret.value.clone()
+}
+
+@derive(Eq)
+pub enum SecretLookup {
+    Found { value: str },
+    Missing,
+    Empty,
+    Unreadable
+}
+
+@derive(Eq)
+pub struct SecretEntry {
+    pub reference: str,
+    pub outcome: SecretLookup
+}
+
+// A host adapter resolves `env:`/`file:` pointers and supplies the outcomes.
+// Tests replace it with synthetic entries; no values are ever placed in config,
+// diagnostics or error messages.
+@derive(Eq)
+pub struct SecretProvider {
+    pub entries: Vec<SecretEntry>
+}
+
+pub fn synthetic_secret_provider(entries: Vec<SecretEntry>) -> SecretProvider {
+    SecretProvider { entries: entries.clone() }
+}
+
+pub fn empty_secret_provider() -> SecretProvider {
+    SecretProvider { entries: [] }
+}
+
+@derive(Copy, Eq)
+pub enum SecretFailure {
+    EnvNotSet,
+    EnvEmpty,
+    EnvUnreadable,
+    FileNotFound,
+    FileUnreadable,
+    FileEmpty
+}
+
+pub fn secret_failure_reason(failure: SecretFailure) -> str {
+    match failure {
+        .EnvNotSet => "environment variable is not set",
+        .EnvEmpty => "environment variable is empty",
+        .EnvUnreadable => "environment variable is not valid Unicode",
+        .FileNotFound => "secret file not found",
+        .FileUnreadable => "secret file is not readable",
+        .FileEmpty => "secret file is empty"
+    }
+}
+
+pub enum SecretOutcome {
+    Resolved { secret: SecretValue },
+    Failed { failure: SecretFailure }
+}
+
+priv fn trim_line_endings(raw: str) -> str {
+    let value = raw.clone()
+    loop {
+        if value.is_empty() { break }
+        let last = value.byte(value.len() - 1)
+        if last != 10 && last != 13 { break }
+        value = value[0..value.len() - 1].clone()
+    }
+    value
+}
+
+priv fn provider_lookup(provider: SecretProvider, reference: SecretReference) -> SecretLookup {
+    let canonical = secret_reference_canonical(reference)
+    for entry in provider.entries {
+        if entry.reference == canonical { return entry.outcome.clone() }
+    }
+    match reference {
+        .Environment { .. } => .Missing,
+        .File { .. } => .Missing
+    }
+}
+
+pub fn resolve_secret(provider: SecretProvider, reference: SecretReference) -> SecretOutcome {
+    if !secret_reference_valid(reference) {
+        let failure: SecretFailure = if secret_reference_is_env(reference) {
+            .EnvUnreadable
+        } else {
+            .FileUnreadable
+        }
+        return .Failed { failure }
+    }
+    let outcome = provider_lookup(provider, reference)
+    let is_env = secret_reference_is_env(reference)
+    match outcome {
+        .Found { value } => {
+            if is_env {
+                if value.is_empty() {
+                    .Failed { failure: .EnvEmpty }
+                } else {
+                    .Resolved { secret: SecretValue { value: value.clone() } }
+                }
+            } else {
+                let trimmed = trim_line_endings(value)
+                if trimmed.is_empty() {
+                    .Failed { failure: .FileEmpty }
+                } else {
+                    .Resolved { secret: SecretValue { value: trimmed } }
+                }
+            }
+        }
+        .Missing => if is_env { .Failed { failure: .EnvNotSet } } else { .Failed { failure: .FileNotFound } },
+        .Empty => if is_env { .Failed { failure: .EnvEmpty } } else { .Failed { failure: .FileEmpty } },
+        .Unreadable => if is_env { .Failed { failure: .EnvUnreadable } } else { .Failed { failure: .FileUnreadable } }
+    }
+}
+
+pub struct SecretResolution {
+    pub secrets: Vec<CapabilitySecret>,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>
+}
+
+pub fn secret_resolution_valid(resolution: SecretResolution) -> bool {
+    resolution.errors.is_empty()
+}
+
+pub fn secret_resolution_has(resolution: SecretResolution, capability: str) -> bool {
+    for entry in resolution.secrets {
+        if entry.capability == capability { return true }
+    }
+    false
+}
+
+pub fn secret_resolution_expose(resolution: SecretResolution, capability: str) -> Option<str> {
+    for entry in resolution.secrets {
+        if entry.capability == capability {
+            return .Some(entry.secret.value.clone())
+        }
+    }
+    .None
+}
+
+// Resolve every declared reference once at start-up. Missing credentials for a
+// required capability are errors; optional ones warn. Messages name only the
+// capability, the redacted reference and a static reason.
+pub fn resolve_provider_secrets(config: ProvidersConfig, provider: SecretProvider) -> SecretResolution {
+    let secrets: Vec<CapabilitySecret> = []
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    for capability in capability_names() {
+        let item = provider_for(config, capability)
+        if item.mode == .Disabled { continue }
+        let .Some(reference) = item.secret_ref else { continue }
+        let outcome = resolve_secret(provider, reference)
+        match outcome {
+            .Resolved { secret } => {
+                secrets.push(CapabilitySecret { capability: capability.clone(), secret })
+            }
+            .Failed { failure } => {
+                let redacted = secret_reference_redacted(reference)
+                let reason = secret_failure_reason(failure)
+                let message = "providers.$capability.secret_ref: could not resolve secret reference `$redacted`: $reason"
+                if item.required {
+                    errors.push(message)
+                } else {
+                    warnings.push(message)
+                }
+            }
+        }
+    }
+    SecretResolution { secrets, errors, warnings }
+}
+
+// ─── Local backends, listener and resolved configuration ────────────────────
+
+@derive(Eq)
+pub struct LocalBackends {
+    pub ai_enabled: bool
+    pub ollama_url: str
+    pub database_url: Option<str>
+}
+
+pub fn default_local_backends() -> LocalBackends {
+    LocalBackends {
+        ai_enabled: false,
+        ollama_url: "http://localhost:11434",
+        database_url: .None
+    }
+}
+
+@derive(Eq)
+pub struct ListenerConfig {
+    pub host: str
+    pub port: u64
+    pub require_https: bool
+}
+
+pub fn default_listener_config() -> ListenerConfig {
+    ListenerConfig { host: "0.0.0.0", port: 8000, require_https: false }
+}
+
+@derive(Copy, Eq)
+pub enum SettingSource { FileOrDefault, Environment, Deployment, Installation, Tenant, Request }
+
+pub fn setting_source_text(source: SettingSource) -> str {
+    match source {
+        .FileOrDefault => "file-or-default",
+        .Environment => "environment",
+        .Deployment => "deployment",
+        .Installation => "installation",
+        .Tenant => "tenant",
+        .Request => "request"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CapabilitySources {
+    pub mode: SettingSource,
+    pub remote_url: SettingSource,
+    pub secret_ref: SettingSource,
+    pub required: SettingSource
+}
+
+pub fn default_capability_sources() -> CapabilitySources {
+    CapabilitySources {
+        mode: .FileOrDefault,
+        remote_url: .FileOrDefault,
+        secret_ref: .FileOrDefault,
+        required: .FileOrDefault
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ProvidersSources {
+    pub ai: CapabilitySources,
+    pub embeddings: CapabilitySources,
+    pub search: CapabilitySources,
+    pub documents: CapabilitySources
+}
+
+pub fn default_providers_sources() -> ProvidersSources {
+    ProvidersSources {
+        ai: default_capability_sources(),
+        embeddings: default_capability_sources(),
+        search: default_capability_sources(),
+        documents: default_capability_sources()
+    }
+}
+
+pub fn capability_sources(sources: ProvidersSources, capability: str) -> CapabilitySources {
+    match capability {
+        "ai" => sources.ai,
+        "embeddings" => sources.embeddings,
+        "search" => sources.search,
+        "documents" => sources.documents,
+        _ => default_capability_sources()
+    }
+}
+
+pub fn set_capability_source(sources: ProvidersSources, capability: str, key: str, source: SettingSource) -> ProvidersSources {
+    let out = sources
+    match capability {
+        "ai" => {
+            if key == "mode" { out.ai.mode = source }
+            else if key == "remote_url" { out.ai.remote_url = source }
+            else if key == "secret_ref" { out.ai.secret_ref = source }
+            else if key == "required" { out.ai.required = source }
+        }
+        "embeddings" => {
+            if key == "mode" { out.embeddings.mode = source }
+            else if key == "remote_url" { out.embeddings.remote_url = source }
+            else if key == "secret_ref" { out.embeddings.secret_ref = source }
+            else if key == "required" { out.embeddings.required = source }
+        }
+        "search" => {
+            if key == "mode" { out.search.mode = source }
+            else if key == "remote_url" { out.search.remote_url = source }
+            else if key == "secret_ref" { out.search.secret_ref = source }
+            else if key == "required" { out.search.required = source }
+        }
+        "documents" => {
+            if key == "mode" { out.documents.mode = source }
+            else if key == "remote_url" { out.documents.remote_url = source }
+            else if key == "secret_ref" { out.documents.secret_ref = source }
+            else if key == "required" { out.documents.required = source }
+        }
+        _ => {}
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct ListenerSources {
+    pub host: SettingSource,
+    pub port: SettingSource,
+    pub require_https: SettingSource
+}
+
+pub fn default_listener_sources() -> ListenerSources {
+    ListenerSources {
+        host: .FileOrDefault,
+        port: .FileOrDefault,
+        require_https: .FileOrDefault
+    }
+}
+
+@derive(Eq)
+pub struct ResolvedConfig {
+    pub providers: ProvidersConfig
+    pub environment: Environment
+    pub local: LocalBackends
+    pub listener: ListenerConfig
+    pub sources: ProvidersSources
+    pub listener_sources: ListenerSources
+}
+
+pub fn default_resolved() -> ResolvedConfig {
+    ResolvedConfig {
+        providers: default_providers_config(),
+        environment: .Development,
+        local: default_local_backends(),
+        listener: default_listener_config(),
+        sources: default_providers_sources(),
+        listener_sources: default_listener_sources()
+    }
+}
+
+pub struct ConfigLoad {
+    pub ok: bool,
+    pub errors: Vec<str>,
+    pub resolved: ResolvedConfig
+}
+
+// ─── TOML helpers ───────────────────────────────────────────────────────────
+
+priv fn find_index(s: str, needle: str) -> Option<u64> {
+    let result = try std.text.find(s, needle)
+    let .Ok(index) = result else { return .None }
+    .Some(index)
+}
+
+priv fn table_has(table: toml.Value, key: str) -> bool {
+    let .Table { entries } = table else { return false }
+    for entry in entries {
+        if entry.key == key { return true }
+    }
+    false
+}
+
+priv fn table_keys(table: toml.Value) -> Vec<str> {
+    let keys: Vec<str> = []
+    let .Table { entries } = table else { return keys }
+    for entry in entries {
+        keys.push(entry.key.clone())
+    }
+    keys
+}
+
+priv fn table_is_table(table: toml.Value) -> bool {
+    match table {
+        .Table { .. } => true,
+        _ => false
+    }
+}
+
+priv fn parse_toml_bool_text(text: str) -> Option<bool> {
+    match text {
+        "true" => .Some(true),
+        "false" => .Some(false),
+        _ => .None
+    }
+}
+
+// ─── Strict provider loading (defaults -> file -> environment) ──────────────
+
+priv fn unknown_provider_env_message(name: str) -> str {
+    let rest = name[15..name.len()].clone()
+    let parts = rest.split("__")
+    if parts.len() == 2 {
+        let cap = std.text.ascii_lower_str(parts[0])
+        let key = std.text.ascii_lower_str(parts[1])
+        return "providers.$cap.$key ($name): unknown provider capability or key"
+    }
+    "invalid environment override '$name': expected SIP_PROVIDERS__<CAPABILITY>__<KEY>"
+}
+
+pub fn load(toml_text: str, env: Vec<(str, str)>) -> ConfigLoad {
+    let errors: Vec<str> = []
+    let resolved = default_resolved()
+
+    let parsed = try toml.parse(toml_text)
+    let .Ok(doc) = parsed else {
+        errors.push("configuration is not valid TOML")
+        return ConfigLoad { ok: false, errors, resolved }
+    }
+    if !table_is_table(doc) {
+        errors.push("configuration root must be a table")
+        return ConfigLoad { ok: false, errors, resolved }
+    }
+
+    // Root environment.
+    if table_has(doc, "env") {
+        let .Some(text) = toml.Value.get_str(doc, "env") else {
+            errors.push("env: expected string")
+            return ConfigLoad { ok: false, errors, resolved }
+        }
+        match parse_environment(text) {
+            .Some(value) => resolved.environment = value,
+            .None => {}
+        }
+    }
+
+    // Local AI backend.
+    if table_has(doc, "ai") {
+        let .Some(ai) = toml.Value.get_table(doc, "ai") else {
+            errors.push("ai: expected table")
+            return ConfigLoad { ok: false, errors, resolved }
+        }
+        if table_has(ai, "enabled") {
+            let .Some(value) = toml.Value.get_bool(ai, "enabled") else {
+                errors.push("ai.enabled: expected boolean")
+                return ConfigLoad { ok: false, errors, resolved }
+            }
+            resolved.local.ai_enabled = value
+        }
+        if table_has(ai, "ollama") {
+            let .Some(ollama) = toml.Value.get_table(ai, "ollama") else {
+                errors.push("ai.ollama: expected table")
+                return ConfigLoad { ok: false, errors, resolved }
+            }
+            if table_has(ollama, "url") {
+                let .Some(url) = toml.Value.get_str(ollama, "url") else {
+                    errors.push("ai.ollama.url: expected string")
+                    return ConfigLoad { ok: false, errors, resolved }
+                }
+                resolved.local.ollama_url = url
+            }
+        }
+    }
+
+    // Local database backend for search/documents.
+    if table_has(doc, "database") {
+        let .Some(database) = toml.Value.get_table(doc, "database") else {
+            errors.push("database: expected table")
+            return ConfigLoad { ok: false, errors, resolved }
+        }
+        if table_has(database, "url") {
+            let .Some(url) = toml.Value.get_str(database, "url") else {
+                errors.push("database.url: expected string")
+                return ConfigLoad { ok: false, errors, resolved }
+            }
+            resolved.local.database_url = .Some(url)
+        } else {
+            errors.push("database.url: expected string")
+            return ConfigLoad { ok: false, errors, resolved }
+        }
+    }
+
+    // Listener and TLS settings participate in restart requirements.
+    if table_has(doc, "server") {
+        let .Some(server) = toml.Value.get_table(doc, "server") else {
+            errors.push("server: expected table")
+            return ConfigLoad { ok: false, errors, resolved }
+        }
+        if table_has(server, "host") {
+            let .Some(host) = toml.Value.get_str(server, "host") else {
+                errors.push("server.host: expected string")
+                return ConfigLoad { ok: false, errors, resolved }
+            }
+            resolved.listener.host = host
+        }
+        if table_has(server, "port") {
+            let .Some(port) = toml.Value.get_int(server, "port") else {
+                errors.push("server.port: expected integer")
+                return ConfigLoad { ok: false, errors, resolved }
+            }
+            if port < 0 || port > 65535 {
+                errors.push("server.port: out of range")
+                return ConfigLoad { ok: false, errors, resolved }
+            }
+            resolved.listener.port = port.to_u64()
+        }
+    }
+    if table_has(doc, "security") {
+        let .Some(security) = toml.Value.get_table(doc, "security") else {
+            errors.push("security: expected table")
+            return ConfigLoad { ok: false, errors, resolved }
+        }
+        if table_has(security, "require_https") {
+            let .Some(value) = toml.Value.get_bool(security, "require_https") else {
+                errors.push("security.require_https: expected boolean")
+                return ConfigLoad { ok: false, errors, resolved }
+            }
+            resolved.listener.require_https = value
+        }
+    }
+
+    // Provider section: strict capabilities and keys.
+    if table_has(doc, "providers") {
+        let .Some(providers_table) = toml.Value.get_table(doc, "providers") else {
+            errors.push("providers: expected table")
+            return ConfigLoad { ok: false, errors, resolved }
+        }
+        for key in table_keys(providers_table) {
+            if !capability_valid(key) {
+                errors.push("providers: unknown capability '$key'")
+            }
+        }
+        for capability in capability_names() {
+            if !table_has(providers_table, capability) { continue }
+            let .Some(section) = toml.Value.get_table(providers_table, capability) else {
+                errors.push("providers.$capability: expected table")
+                continue
+            }
+            for key in table_keys(section) {
+                if !provider_key_valid(key) {
+                    errors.push("providers.$capability: unknown key '$key'")
+                }
+            }
+            let item = provider_for(resolved.providers, capability)
+            if table_has(section, "mode") {
+                let .Some(text) = toml.Value.get_str(section, "mode") else {
+                    errors.push("providers.$capability.mode: expected string")
+                    continue
+                }
+                let parsed_mode = parse_mode(text)
+                match parsed_mode {
+                    .Some(value) => item.mode = value,
+                    .None => errors.push("providers.$capability.mode: expected local, remote or disabled, got '$text'")
+                }
+            }
+            if table_has(section, "remote_url") {
+                let .Some(text) = toml.Value.get_str(section, "remote_url") else {
+                    errors.push("providers.$capability.remote_url: expected string")
+                    continue
+                }
+                item.remote_url = .Some(text)
+            }
+            if table_has(section, "secret_ref") {
+                let .Some(text) = toml.Value.get_str(section, "secret_ref") else {
+                    errors.push("providers.$capability.secret_ref: expected string")
+                    continue
+                }
+                let parsed_ref = secret_reference_parse(text)
+                match parsed_ref {
+                    .Some(reference) => item.secret_ref = .Some(reference),
+                    .None => errors.push("providers.$capability.secret_ref: invalid secret reference; expected `env:NAME` (an environment variable name) or `file:/path/to/secret` (a mounted file); the reference names where the credential lives, it is never the credential")
+                }
+            }
+            if table_has(section, "required") {
+                let .Some(value) = toml.Value.get_bool(section, "required") else {
+                    errors.push("providers.$capability.required: expected boolean")
+                    continue
+                }
+                item.required = value
+            }
+            resolved.providers = set_provider_for(resolved.providers, capability, item)
+        }
+    }
+
+    // Environment overrides: merged after the file, never a silent fallback.
+    let unknown_env: Vec<str> = []
+    for pair in env {
+        let name = pair.0.clone()
+        let value = pair.1.clone()
+        if name == "SIP_ENV" {
+            let parsed_env = parse_environment(value)
+            match parsed_env {
+                .Some(selected) => resolved.environment = selected,
+                .None => errors.push("SIP_ENV: expected local, development, test, staging or production")
+            }
+            continue
+        }
+        if name == "SIP_AI__ENABLED" {
+            let parsed_bool = parse_toml_bool_text(value)
+            match parsed_bool {
+                .Some(flag) => resolved.local.ai_enabled = flag,
+                .None => errors.push("SIP_AI__ENABLED: expected boolean (true or false)")
+            }
+            continue
+        }
+        if name == "SIP_AI__OLLAMA__URL" {
+            resolved.local.ollama_url = value.clone()
+            continue
+        }
+        if name == "SIP_DATABASE__URL" {
+            resolved.local.database_url = .Some(value.clone())
+            continue
+        }
+        if name == "SIP_SERVER__HOST" {
+            resolved.listener.host = value.clone()
+            resolved.listener_sources.host = .Environment
+            continue
+        }
+        if name == "SIP_SERVER__PORT" {
+            let parsed_port: Option<u64> = try std.num.parse_u64(value)
+            let .Some(port) = parsed_port else {
+                errors.push("SIP_SERVER__PORT: expected integer")
+                continue
+            }
+            if port > 65535 {
+                errors.push("SIP_SERVER__PORT: out of range")
+                continue
+            }
+            resolved.listener.port = port
+            resolved.listener_sources.port = .Environment
+            continue
+        }
+        if name == "SIP_SECURITY__REQUIRE_HTTPS" {
+            let parsed_flag = parse_toml_bool_text(value)
+            match parsed_flag {
+                .Some(flag) => {
+                    resolved.listener.require_https = flag
+                    resolved.listener_sources.require_https = .Environment
+                }
+                .None => errors.push("SIP_SECURITY__REQUIRE_HTTPS: expected boolean (true or false)")
+            }
+            continue
+        }
+        if name.starts_with("SIP_PROVIDERS__") {
+            let rest = name[15..name.len()].clone()
+            let parts = rest.split("__")
+            if parts.len() != 2 {
+                unknown_env.push(name.clone())
+                continue
+            }
+            let cap = std.text.ascii_lower_str(parts[0])
+            let key = std.text.ascii_lower_str(parts[1])
+            if !capability_valid(cap) || !provider_key_valid(key) {
+                unknown_env.push(name.clone())
+            }
+        }
+    }
+    unknown_env.sort()
+    let reported_unknown: Vec<str> = []
+    for name in unknown_env {
+        if reported_unknown.contains(name) { continue }
+        reported_unknown.push(name.clone())
+        errors.push(unknown_provider_env_message(name))
+    }
+
+    let env_names: Vec<(str, str, str, str)> = [
+        ("ai", "mode", "SIP_PROVIDERS__AI__MODE", ""),
+        ("ai", "remote_url", "SIP_PROVIDERS__AI__REMOTE_URL", ""),
+        ("ai", "secret_ref", "SIP_PROVIDERS__AI__SECRET_REF", ""),
+        ("ai", "required", "SIP_PROVIDERS__AI__REQUIRED", ""),
+        ("embeddings", "mode", "SIP_PROVIDERS__EMBEDDINGS__MODE", ""),
+        ("embeddings", "remote_url", "SIP_PROVIDERS__EMBEDDINGS__REMOTE_URL", ""),
+        ("embeddings", "secret_ref", "SIP_PROVIDERS__EMBEDDINGS__SECRET_REF", ""),
+        ("embeddings", "required", "SIP_PROVIDERS__EMBEDDINGS__REQUIRED", ""),
+        ("search", "mode", "SIP_PROVIDERS__SEARCH__MODE", ""),
+        ("search", "remote_url", "SIP_PROVIDERS__SEARCH__REMOTE_URL", ""),
+        ("search", "secret_ref", "SIP_PROVIDERS__SEARCH__SECRET_REF", ""),
+        ("search", "required", "SIP_PROVIDERS__SEARCH__REQUIRED", ""),
+        ("documents", "mode", "SIP_PROVIDERS__DOCUMENTS__MODE", ""),
+        ("documents", "remote_url", "SIP_PROVIDERS__DOCUMENTS__REMOTE_URL", ""),
+        ("documents", "secret_ref", "SIP_PROVIDERS__DOCUMENTS__SECRET_REF", ""),
+        ("documents", "required", "SIP_PROVIDERS__DOCUMENTS__REQUIRED", "")
+    ]
+    // Resolve the last value for each known override name deterministically.
+    for entry in env_names {
+        let capability = entry.0
+        let key = entry.1
+        let env_name = entry.2
+        let found: Option<str> = .None
+        for pair in env {
+            if pair.0 == env_name { found = .Some(pair.1.clone()) }
+        }
+        let .Some(raw) = found else { continue }
+        let item = provider_for(resolved.providers, capability)
+        let mut_applied = false
+        if key == "mode" {
+            let parsed_mode = parse_mode(raw)
+            match parsed_mode {
+                .Some(value) => { item.mode = value; mut_applied = true }
+                .None => errors.push("providers.$capability.$key ($env_name): expected local, remote or disabled, got '$raw'")
+            }
+        } else if key == "remote_url" {
+            item.remote_url = .Some(raw.clone())
+            mut_applied = true
+        } else if key == "secret_ref" {
+            let parsed_ref = secret_reference_parse(raw)
+            match parsed_ref {
+                .Some(reference) => { item.secret_ref = .Some(reference); mut_applied = true }
+                .None => errors.push("providers.$capability.$key ($env_name): invalid secret reference; expected `env:NAME` (an environment variable name) or `file:/path/to/secret` (a mounted file); the reference names where the credential lives, it is never the credential")
+            }
+        } else if key == "required" {
+            let parsed_bool = parse_toml_bool_text(raw)
+            match parsed_bool {
+                .Some(flag) => { item.required = flag; mut_applied = true }
+                .None => errors.push("providers.$capability.$key ($env_name): expected boolean (true or false)")
+            }
+        }
+        if mut_applied {
+            resolved.providers = set_provider_for(resolved.providers, capability, item)
+            resolved.sources = set_capability_source(resolved.sources, capability, key, .Environment)
+        }
+    }
+
+    ConfigLoad { ok: errors.is_empty(), errors, resolved }
+}
+
+// ─── Scoped layer overrides (deployment < installation < tenant < request) ──
+
+@derive(Copy, Eq)
+pub enum SettingScope { Deployment, Installation, Tenant, Request }
+
+pub fn setting_scope_text(scope: SettingScope) -> str {
+    match scope {
+        .Deployment => "deployment",
+        .Installation => "installation",
+        .Tenant => "tenant",
+        .Request => "request"
+    }
+}
+
+priv fn scope_rank(scope: SettingScope) -> u64 {
+    match scope {
+        .Deployment => 0,
+        .Installation => 1,
+        .Tenant => 2,
+        .Request => 3
+    }
+}
+
+priv fn scope_source(scope: SettingScope) -> SettingSource {
+    match scope {
+        .Deployment => .Deployment,
+        .Installation => .Installation,
+        .Tenant => .Tenant,
+        .Request => .Request
+    }
+}
+
+pub struct LayerSetting {
+    pub scope: SettingScope,
+    pub capability: str,
+    pub key: str,
+    pub value: str
+}
+
+// Apply installation/tenant/request layers over the deployment config.
+// Deployment/installation administrators may set every provider key. Tenant
+// and request layers may only narrow by disabling a capability: they can never
+// redirect a destination, change a credential reference or mark a capability
+// required. Invalid values fail closed instead of falling back to the base.
+pub fn apply_layers(base: ResolvedConfig, settings: Vec<LayerSetting>) -> ConfigLoad {
+    let resolved = base.clone()
+    let errors: Vec<str> = []
+    for rank in 0..4 {
+        for setting in settings {
+            if scope_rank(setting.scope) != rank { continue }
+            let scope_name = setting_scope_text(setting.scope)
+            if !capability_valid(setting.capability) {
+                errors.push("providers: unknown capability '${setting.capability}' in $scope_name layer")
+                continue
+            }
+            if !provider_key_valid(setting.key) {
+                errors.push("providers.${setting.capability}: unknown key '${setting.key}' in $scope_name layer")
+                continue
+            }
+            let narrow_only = rank >= 2
+            if narrow_only {
+                if setting.key != "mode" {
+                    errors.push("providers.${setting.capability}.${setting.key}: $scope_name layer may only narrow by disabling a capability")
+                    continue
+                }
+                if setting.value != "disabled" {
+                    errors.push("providers.${setting.capability}.mode: $scope_name layer may only disable a capability; destination and credential changes belong to deployment or installation")
+                    continue
+                }
+            }
+            let item = provider_for(resolved.providers, setting.capability)
+            let applied = false
+            if setting.key == "mode" {
+                let parsed_mode = parse_mode(setting.value)
+                match parsed_mode {
+                    .Some(value) => { item.mode = value; applied = true }
+                    .None => errors.push("providers.${setting.capability}.mode: expected local, remote or disabled, got '${setting.value}'")
+                }
+            } else if setting.key == "remote_url" {
+                item.remote_url = .Some(setting.value.clone())
+                applied = true
+            } else if setting.key == "secret_ref" {
+                let parsed_ref = secret_reference_parse(setting.value)
+                match parsed_ref {
+                    .Some(reference) => { item.secret_ref = .Some(reference); applied = true }
+                    .None => errors.push("providers.${setting.capability}.secret_ref: invalid secret reference; expected `env:NAME` or `file:/path`")
+                }
+            } else if setting.key == "required" {
+                let parsed_bool = parse_toml_bool_text(setting.value)
+                match parsed_bool {
+                    .Some(flag) => { item.required = flag; applied = true }
+                    .None => errors.push("providers.${setting.capability}.required: expected boolean")
+                }
+            }
+            if applied {
+                resolved.providers = set_provider_for(resolved.providers, setting.capability, item)
+                resolved.sources = set_capability_source(resolved.sources, setting.capability, setting.key, scope_source(setting.scope))
+            }
+        }
+    }
+    ConfigLoad { ok: errors.is_empty(), errors, resolved }
+}
