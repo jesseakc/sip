@@ -1,0 +1,726 @@
+namespace orders
+
+// Native tests for the host-enforced mutation contract and the reference
+// work-order transition handler.
+
+priv fn test_health() -> sdk.Health { sdk.healthy() }
+priv fn test_error_text(code: sdk.ErrorCode) -> str { sdk.error_text(code) }
+priv fn test_log(sink: sdk.Sink, code: str) -> bool { sdk.emit_log(sink, code) }
+priv fn test_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+priv fn test_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+priv fn test_audit(sink: sdk.AuditSink, code: str) -> bool { sdk.emit_audit(sink, code) }
+
+priv fn test_telemetry() -> sdk.Telemetry {
+    sdk.Telemetry {
+        interface_version: 1, health: test_health, errors: test_error_text,
+        log: test_log, metric: test_metric, trace: test_trace, audit: test_audit
+    }
+}
+
+priv fn support_lookup(_organization: str, _key: str) -> Option<str> {
+    .None
+}
+
+priv fn support_binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-assets", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["asset:read"], capabilities: ["sip_assets_get"],
+            dependencies: []
+        },
+        lookup: support_lookup,
+        telemetry: .Some(test_telemetry())
+    }
+}
+
+priv fn loaded(binding: sdk.Binding) -> kernel.Installation {
+    kernel.Installation {
+        binding: binding.clone(),
+        discovered: .Some(binding.expected.clone()),
+        healthy: true
+    }
+}
+
+priv fn service_host(binding: sdk.Binding) -> kernel.Host {
+    kernel.Host {
+        installed: [loaded(binding), loaded(support_binding())],
+        enabled: ["sip-assets", "sip-work-orders"]
+    }
+}
+
+priv fn orders_host() -> kernel.Host {
+    service_host(orders.binding())
+}
+
+priv fn policy() -> kernel.Policy {
+    kernel.Policy {
+        organization: "north",
+        enabled: ["sip-assets", "sip-work-orders"]
+    }
+}
+
+priv fn full_session() -> kernel.Session {
+    kernel.Session {
+        organization: "north",
+        actor: "tech-1",
+        active: true,
+        epoch: 1,
+        current_epoch: 1,
+        permissions: ["asset:read", "work_order:read", "work_order:update"],
+        membership_active: true,
+        revoked: false,
+        purpose: "access",
+        tenant_ref: 1,
+        actor_ref: 7
+    }
+}
+
+priv fn now_ts() -> std.time.Timestamp {
+    std.time.parse_rfc3339("2026-12-28T12:00:00Z") ?? assert false
+}
+
+priv fn state_file(base: str) -> str { "$base/state.json" }
+priv fn idem_file(base: str) -> str { "$base/idem.json" }
+priv fn audit_file(base: str) -> str { "$base/audit.jsonl" }
+priv fn outbox_file(base: str) -> str { "$base/outbox.jsonl" }
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    if raw.is_empty() { return .None }
+    .Some(raw)
+}
+
+priv fn write_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let written = try std.sys.write_text(path, text)
+    let .Ok(()) = written else { return false }
+    true
+}
+
+priv fn seed_record(base: str, record: sdk.MutationRecord) -> bool needs { std.sys.Fs } {
+    let made = try std.sys.Fs.make_dir_all(base)
+    let .Ok(()) = made else { return false }
+    write_file(state_file(base), std.json.encode(record))
+}
+
+priv fn seed_idem(base: str, record: sdk.IdempotencyRecord) -> bool needs { std.sys.Fs } {
+    let made = try std.sys.Fs.make_dir_all(base)
+    let .Ok(()) = made else { return false }
+    write_file(idem_file(base), std.json.encode(record))
+}
+
+priv fn load_record(base: str) -> Option<sdk.MutationRecord> needs { std.sys.Fs } {
+    let .Some(raw) = read_optional(state_file(base)) else { return .None }
+    let decoded = try std.json.decode<sdk.MutationRecord>(raw)
+    let .Ok(record) = decoded else { return .None }
+    .Some(record)
+}
+
+priv fn load_idem(base: str) -> Option<sdk.IdempotencyRecord> needs { std.sys.Fs } {
+    let .Some(raw) = read_optional(idem_file(base)) else { return .None }
+    let decoded = try std.json.decode<sdk.IdempotencyRecord>(raw)
+    let .Ok(record) = decoded else { return .None }
+    .Some(record)
+}
+
+priv fn append_file(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let old = std.sys.Fs.read_text(path) ?? ""
+    write_file(path, "${old}${line}\n")
+}
+
+priv fn restore_state(base: str, old: Option<sdk.MutationRecord>) needs { std.sys.Fs } {
+    match old {
+        .Some(record) => { let _ = write_file(state_file(base), std.json.encode(record)) }
+        .None => { let _ = write_file(state_file(base), "") }
+    }
+}
+
+priv fn restore_idem(base: str, old: Option<sdk.IdempotencyRecord>) needs { std.sys.Fs } {
+    match old {
+        .Some(record) => { let _ = write_file(idem_file(base), std.json.encode(record)) }
+        .None => { let _ = write_file(idem_file(base), "") }
+    }
+}
+
+// Synthetic atomic adapter. It stores state, idempotency, required audit and
+// outbox together; failures leave no partial state behind.
+priv fn test_commit(base: str, mode: str, commit: kernel.MutationCommit) -> bool needs { std.sys.Fs } {
+    if !kernel.mutation_commit_valid(commit) { return false }
+    if mode == "audit_fail" || mode == "outbox_fail" { return false }
+    let old_state = load_record(base)
+    let old_idem = load_idem(base)
+    let next = sdk.MutationRecord {
+        version: commit.new_version, state: commit.next_state.clone()
+    }
+    if !write_file(state_file(base), std.json.encode(next)) { return false }
+    if !write_file(idem_file(base), std.json.encode(commit.idempotency)) {
+        restore_state(base, old_state)
+        return false
+    }
+    if mode == "rollback_fail" {
+        restore_state(base, old_state)
+        restore_idem(base, old_idem)
+        return false
+    }
+    if !append_file(audit_file(base), std.json.encode(commit.audit)) {
+        restore_state(base, old_state)
+        restore_idem(base, old_idem)
+        return false
+    }
+    if !append_file(outbox_file(base), std.json.encode(commit.outbox)) {
+        restore_state(base, old_state)
+        restore_idem(base, old_idem)
+        return false
+    }
+    true
+}
+
+priv fn request_with_payload(
+    to_state: str, expected_version: u64, key: str, payload: str
+) -> sdk.MutationRequest {
+    sdk.MutationRequest {
+        capability: "sip_work_orders_transition",
+        operation: "work_order.transition",
+        resource_key: "W1",
+        expected_version,
+        idempotency_key: key.clone(),
+        payload: payload.clone(),
+        payload_digest: sdk.mutation_payload_digest(payload),
+        approval: .None
+    }
+}
+
+priv fn transition_request(to_state: str, expected_version: u64, key: str) -> sdk.MutationRequest {
+    request_with_payload(to_state, expected_version, key, "{\"to\":\"$to_state\"}")
+}
+
+priv fn approval_token(
+    operation: str, resource_key: str, proposed_version: u64,
+    actor_ref: u64, expires_at: str
+) -> sdk.ApprovalToken {
+    sdk.ApprovalToken {
+        id: "approval-1",
+        operation: operation.clone(),
+        resource_key: resource_key.clone(),
+        proposed_version,
+        actor_ref,
+        expires_at: expires_at.clone()
+    }
+}
+
+priv fn approved_request(
+    to_state: str, expected_version: u64, key: str,
+    proposed_version: u64, actor_ref: u64, expires_at: str
+) -> sdk.MutationRequest {
+    let req = transition_request(to_state, expected_version, key)
+    req.approval = .Some(approval_token(
+        "work_order.transition", "W1", proposed_version, actor_ref, expires_at
+    ))
+    req
+}
+
+priv fn run_detailed(
+    host: kernel.Host, p: kernel.Policy, s: kernel.Session,
+    req: sdk.MutationRequest, base: str, mode: str
+) -> kernel.MutationReply needs { std.sys.Fs } {
+    let now = now_ts()
+    kernel.invoke_mutation_detailed(
+        host, p, s, req, now,
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => load_record(base) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => load_idem(base) },
+        { (commit: kernel.MutationCommit) -> bool => test_commit(base, mode, commit) }
+    )
+}
+
+priv fn run_public(
+    host: kernel.Host, p: kernel.Policy, s: kernel.Session,
+    req: sdk.MutationRequest, base: str, mode: str
+) -> kernel.Reply needs { std.sys.Fs } {
+    let now = now_ts()
+    kernel.invoke_mutation(
+        host, p, s, req, now,
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => load_record(base) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => load_idem(base) },
+        { (commit: kernel.MutationCommit) -> bool => test_commit(base, mode, commit) }
+    )
+}
+
+priv fn trap_approval_policy(request: sdk.MutationRequest) -> sdk.ApprovalNeed {
+    approval_policy(request)
+}
+
+priv fn trap_handle(
+    _context: sdk.MutationContext, _record: sdk.MutationRecord,
+    _request: sdk.MutationRequest
+) -> sdk.MutationProposal {
+    assert false
+    sdk.MutationProposal {
+        status: .Rejected, next_state: "", output: "", event_type: "", event_data: ""
+    }
+}
+
+priv fn trapped_mutation_binding() -> sdk.MutationBinding {
+    sdk.MutationBinding {
+        capability: "sip_work_orders_transition",
+        operation: "work_order.transition",
+        permission: "work_order:update",
+        approval_policy: trap_approval_policy,
+        handle: trap_handle
+    }
+}
+
+priv fn trap_host() -> kernel.Host {
+    let binding = orders.binding()
+    binding.mutation = .Some(trapped_mutation_binding())
+    service_host(binding)
+}
+
+priv fn audit_lines(base: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(audit_file(base)) ?? ""
+    let lines: Vec<str> = []
+    for line in raw.lines() {
+        if !line.is_empty() { lines.push(line.clone()) }
+    }
+    lines
+}
+
+priv fn outbox_lines(base: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(outbox_file(base)) ?? ""
+    let lines: Vec<str> = []
+    for line in raw.lines() {
+        if !line.is_empty() { lines.push(line.clone()) }
+    }
+    lines
+}
+
+priv fn state_unmodified(base: str, expected_version: u64, expected_state: str) -> bool needs { std.sys.Fs } {
+    let .Some(record) = load_record(base) else { return false }
+    record.version == expected_version && record.state == expected_state &&
+        load_idem(base).is_none() && audit_lines(base).is_empty() &&
+        outbox_lines(base).is_empty()
+}
+
+test "positive work-order transition commits state idempotency audit and outbox together" {
+    provide { std.sys.MemFs } {
+        let base = "/m-positive"
+        assert seed_record(base, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let req = transition_request("COMPLETED", 1, "key-positive")
+        let detailed = run_detailed(orders_host(), policy(), full_session(), req, base, "ok")
+        assert detailed.outcome == .Committed && !detailed.replayed
+        assert detailed.record_version == 2
+        let data = detailed.data ?? ""
+        assert data.contains("\"id\":\"W1\"")
+        assert data.contains("\"from\":\"IN_PROGRESS\"")
+        assert data.contains("\"to\":\"COMPLETED\"")
+        assert data.contains("\"version\":2")
+        assert data.contains("\"history\":{\"from\":\"IN_PROGRESS\",\"to\":\"COMPLETED\",\"version\":2,\"actor_ref\":7}")
+
+        let .Some(record) = load_record(base) else { assert false; return }
+        assert record.version == 2 && record.state == "COMPLETED"
+        let .Some(idem) = load_idem(base) else { assert false; return }
+        assert sdk.idempotency_record_valid(idem)
+        assert idem.record_version == 2 && idem.output == data
+        assert idem.request_digest == sdk.mutation_request_digest(
+            "work_order.transition", "W1", 1, req.payload_digest)
+
+        let audits = audit_lines(base)
+        assert audits.len() == 1
+        let decoded_audit = try std.json.decode<kernel.AuditDraft>(audits[0])
+        let .Ok(audit) = decoded_audit else { assert false; return }
+        assert kernel.audit_draft_valid(audit)
+        assert audit.tenant_ref == 1 && audit.actor_ref == 7
+        assert audit.action == "work_order.transition" && audit.outcome == "committed"
+        assert audit.resource_ref == sdk.mutation_resource_ref("work_order.transition", "W1")
+        assert !audits[0].contains("W1") && !audits[0].contains("key-positive")
+
+        let outs = outbox_lines(base)
+        assert outs.len() == 1
+        let decoded_outbox = try std.json.decode<sdk.OutboxEntry>(outs[0])
+        let .Ok(outbox) = decoded_outbox else { assert false; return }
+        assert sdk.outbox_entry_valid(outbox)
+        assert outbox.event_type == "work_order.transitioned"
+        assert outbox.tenant_ref == 1 && outbox.actor_ref == 7
+        assert outbox.record_version == 2 && outbox.event_id == idem.event_id
+        assert outbox.data.contains("\"from\":\"IN_PROGRESS\"")
+        assert outbox.data.contains("\"to\":\"COMPLETED\"")
+        assert outbox.data.contains("\"history\":")
+        assert !outs[0].contains("key-positive")
+
+        let public = run_public(orders_host(), policy(), full_session(), req, base, "ok")
+        assert public.outcome == .Found && public.data == detailed.data
+    }
+}
+
+test "mutation discovery is separate and revocation direct denial executes zero handler code" {
+    provide { std.sys.MemFs } {
+        let base = "/m-discover"
+        assert seed_record(base, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let host = trap_host()
+        let allowed = full_session()
+        assert kernel.discover(host, policy(), allowed) == ["sip_assets_get", "sip_work_orders_get"]
+        assert kernel.discover_mutations(host, policy(), allowed) == ["sip_work_orders_transition"]
+
+        let req = transition_request("COMPLETED", 1, "key-denied")
+        allowed.permissions = ["asset:read", "work_order:read"]
+        assert kernel.discover_mutations(host, policy(), allowed).is_empty()
+        let detailed = run_detailed(host, policy(), allowed, req, base, "ok")
+        assert detailed.outcome == .Denied && detailed.data.is_none()
+        let public = run_public(host, policy(), allowed, req, base, "ok")
+        assert public.outcome == .Unavailable && public.data.is_none()
+        assert state_unmodified(base, 1, "IN_PROGRESS")
+    }
+}
+
+test "stale revoked inactive and wrong-role sessions fail closed with zero handler code" {
+    provide { std.sys.MemFs } {
+        let host = trap_host()
+        let req = transition_request("COMPLETED", 1, "key-session")
+
+        let base1 = "/m-stale"
+        assert seed_record(base1, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let stale = full_session()
+        stale.current_epoch = 2
+        assert run_detailed(host, policy(), stale, req, base1, "ok").outcome == .StaleSession
+        assert state_unmodified(base1, 1, "IN_PROGRESS")
+
+        let base2 = "/m-revoked"
+        assert seed_record(base2, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let revoked = full_session()
+        revoked.revoked = true
+        assert run_detailed(host, policy(), revoked, req, base2, "ok").outcome == .StaleSession
+        assert state_unmodified(base2, 1, "IN_PROGRESS")
+
+        let base3 = "/m-inactive"
+        assert seed_record(base3, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let inactive = full_session()
+        inactive.membership_active = false
+        assert run_detailed(host, policy(), inactive, req, base3, "ok").outcome == .StaleSession
+        assert state_unmodified(base3, 1, "IN_PROGRESS")
+
+        let base4 = "/m-role"
+        assert seed_record(base4, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let viewer = full_session()
+        viewer.permissions = ["asset:read", "work_order:read"]
+        let detailed = run_detailed(host, policy(), viewer, req, base4, "ok")
+        assert detailed.outcome == .Denied && detailed.data.is_none()
+        let public = run_public(host, policy(), viewer, req, base4, "ok")
+        assert public.outcome == .Unavailable && public.data.is_none()
+        assert state_unmodified(base4, 1, "IN_PROGRESS")
+
+        let base5 = "/m-zero-ref"
+        assert seed_record(base5, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let no_ref = full_session()
+        no_ref.tenant_ref = 0
+        assert run_detailed(host, policy(), no_ref, transition_request("COMPLETED", 1, "key-ref"), base5, "ok").outcome == .StaleSession
+        assert state_unmodified(base5, 1, "IN_PROGRESS")
+    }
+}
+
+test "policy dependency and disabled plugin checks match dispatch fail-closed behavior" {
+    provide { std.sys.MemFs } {
+        let base = "/m-policy"
+        assert seed_record(base, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let req = transition_request("COMPLETED", 1, "key-policy")
+        let host = trap_host()
+        let p = policy()
+        p.enabled = ["sip-assets"]
+        assert run_detailed(host, p, full_session(), req, base, "ok").outcome == .Denied
+        assert kernel.discover_mutations(host, p, full_session()).is_empty()
+        assert state_unmodified(base, 1, "IN_PROGRESS")
+
+        let missing_dep = kernel.Host {
+            installed: [loaded(orders.binding())], enabled: ["sip-work-orders"]
+        }
+        assert run_detailed(missing_dep, policy(), full_session(), req, base, "ok").outcome == .DependencyDisabled
+        assert kernel.discover_mutations(missing_dep, policy(), full_session()).is_empty()
+        assert state_unmodified(base, 1, "IN_PROGRESS")
+
+        let disabled = orders_host()
+        disabled.enabled = ["sip-assets"]
+        assert run_detailed(disabled, policy(), full_session(), req, base, "ok").outcome == .DependencyDisabled
+        assert state_unmodified(base, 1, "IN_PROGRESS")
+    }
+}
+
+test "invalid transition and stale record version are rejected without handler or commit" {
+    provide { std.sys.MemFs } {
+        let base = "/m-invalid"
+        assert seed_record(base, sdk.MutationRecord { version: 1, state: "DRAFT" })
+        let req = transition_request("CLOSED", 1, "key-invalid")
+        let invalid = run_detailed(orders_host(), policy(), full_session(), req, base, "ok")
+        assert invalid.outcome == .InvalidTransition && invalid.data.is_none()
+        assert state_unmodified(base, 1, "DRAFT")
+        assert run_public(orders_host(), policy(), full_session(), req, base, "ok").outcome == .Unavailable
+
+        let conflict_base = "/m-conflict"
+        assert seed_record(conflict_base, sdk.MutationRecord { version: 2, state: "IN_PROGRESS" })
+        let conflict_req = transition_request("COMPLETED", 1, "key-conflict")
+        let conflict = run_detailed(trap_host(), policy(), full_session(), conflict_req, conflict_base, "ok")
+        assert conflict.outcome == .Conflict && conflict.data.is_none()
+        assert state_unmodified(conflict_base, 2, "IN_PROGRESS")
+        assert run_public(trap_host(), policy(), full_session(), conflict_req, conflict_base, "ok").outcome == .Unavailable
+    }
+}
+
+test "all ten states and 100 ordered pairs follow can_transition through the host" {
+    provide { std.sys.MemFs } {
+        let states: Vec<Status> = [
+            .Draft, .Open, .Assigned, .Accepted, .InProgress,
+            .OnHold, .Completed, .Reviewed, .Closed, .Cancelled
+        ]
+        let allowed: u64 = 0
+        let total: u64 = 0
+        let host = orders_host()
+        let s = full_session()
+        let p = policy()
+        for i in 0..states.len() {
+            for j in 0..states.len() {
+                total += 1
+                let current = states[i]
+                let next = states[j]
+                let base = "/m-pairs-$i-$j"
+                assert seed_record(base, sdk.MutationRecord {
+                    version: 1, state: wire(current)
+                })
+                let req = if next == .Reviewed || next == .Cancelled {
+                    approved_request(wire(next), 1, "key-$i-$j", 2, 7, "2026-12-28T13:00:00Z")
+                } else {
+                    transition_request(wire(next), 1, "key-$i-$j")
+                }
+                let reply = run_detailed(host, p, s, req, base, "ok")
+                if can_transition(current, next) {
+                    allowed += 1
+                    assert reply.outcome == .Committed
+                    let .Some(record) = load_record(base) else { assert false; return }
+                    assert record.version == 2 && record.state == wire(next)
+                    assert audit_lines(base).len() == 1 && outbox_lines(base).len() == 1
+                } else {
+                    assert reply.outcome == .InvalidTransition
+                    assert state_unmodified(base, 1, wire(current))
+                }
+            }
+        }
+        assert total == 100 && allowed == 18
+    }
+}
+
+test "idempotent retry and duplicate after simulated timeout execute exactly one change" {
+    provide { std.sys.MemFs } {
+        let base = "/m-idem"
+        assert seed_record(base, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let req = transition_request("COMPLETED", 1, "key-timeout")
+        let first = run_detailed(orders_host(), policy(), full_session(), req, base, "ok")
+        assert first.outcome == .Committed && !first.replayed
+        let original = first.data ?? ""
+
+        // Simulate a caller that lost the first response to a timeout and
+        // retries the exact same request. A trap handler proves no re-execution.
+        let host = trap_host()
+        let retry = run_detailed(host, policy(), full_session(), req, base, "ok")
+        assert retry.outcome == .Committed && retry.replayed
+        assert retry.data == first.data && retry.record_version == 2
+        assert (retry.data ?? "") == original
+        let public_retry = run_public(host, policy(), full_session(), req, base, "ok")
+        assert public_retry.outcome == .Found && public_retry.data == first.data
+
+        let .Some(record) = load_record(base) else { assert false; return }
+        assert record.version == 2 && record.state == "COMPLETED"
+        assert audit_lines(base).len() == 1 && outbox_lines(base).len() == 1
+        let commits = (audit_lines(base).len() + outbox_lines(base).len())
+        assert commits == 2
+    }
+}
+
+test "reused idempotency key with different payload is rejected without execution" {
+    provide { std.sys.MemFs } {
+        let base = "/m-mismatch"
+        assert seed_record(base, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let first = run_detailed(
+            orders_host(), policy(), full_session(),
+            transition_request("COMPLETED", 1, "key-reuse"), base, "ok")
+        assert first.outcome == .Committed
+        let host = trap_host()
+        let different = transition_request("ON_HOLD", 1, "key-reuse")
+        let mismatch = run_detailed(host, policy(), full_session(), different, base, "ok")
+        assert mismatch.outcome == .PayloadMismatch && mismatch.data.is_none()
+        let public = run_public(host, policy(), full_session(), different, base, "ok")
+        assert public.outcome == .Unavailable && public.data.is_none()
+        let .Some(record) = load_record(base) else { assert false; return }
+        assert record.version == 2 && record.state == "COMPLETED"
+        assert audit_lines(base).len() == 1 && outbox_lines(base).len() == 1
+    }
+}
+
+test "privileged review and cancellation require a bound unexpired approval token" {
+    provide { std.sys.MemFs } {
+        let review_base = "/m-review"
+        assert seed_record(review_base, sdk.MutationRecord { version: 1, state: "COMPLETED" })
+        let no_token = transition_request("REVIEWED", 1, "key-review")
+        let required = run_detailed(trap_host(), policy(), full_session(), no_token, review_base, "ok")
+        assert required.outcome == .ApprovalRequired && required.data.is_none()
+        assert state_unmodified(review_base, 1, "COMPLETED")
+        assert run_public(trap_host(), policy(), full_session(), no_token, review_base, "ok").outcome == .Unavailable
+
+        let approved = approved_request("REVIEWED", 1, "key-review", 2, 7, "2026-12-28T13:00:00Z")
+        let ok = run_detailed(orders_host(), policy(), full_session(), approved, review_base, "ok")
+        assert ok.outcome == .Committed && ok.record_version == 2
+        let .Some(record) = load_record(review_base) else { assert false; return }
+        assert record.version == 2 && record.state == "REVIEWED"
+        assert audit_lines(review_base).len() == 1 && outbox_lines(review_base).len() == 1
+
+        let cancel_base = "/m-cancel"
+        assert seed_record(cancel_base, sdk.MutationRecord { version: 1, state: "DRAFT" })
+        let cancel = approved_request("CANCELLED", 1, "key-cancel", 2, 7, "2026-12-28T13:00:00Z")
+        let cancelled = run_detailed(orders_host(), policy(), full_session(), cancel, cancel_base, "ok")
+        assert cancelled.outcome == .Committed
+        let .Some(cancel_record) = load_record(cancel_base) else { assert false; return }
+        assert cancel_record.state == "CANCELLED" && cancel_record.version == 2
+    }
+}
+
+test "approval token rejects expiry wrong actor wrong version and wrong binding" {
+    provide { std.sys.MemFs } {
+        let host = trap_host()
+        let s = full_session()
+        let p = policy()
+
+        let base1 = "/m-approved-expired"
+        assert seed_record(base1, sdk.MutationRecord { version: 1, state: "COMPLETED" })
+        let expired = approved_request("REVIEWED", 1, "key-expired", 2, 7, "2026-12-28T11:59:59Z")
+        assert run_detailed(host, p, s, expired, base1, "ok").outcome == .ApprovalExpired
+        assert run_public(host, p, s, expired, base1, "ok").outcome == .Unavailable
+        assert state_unmodified(base1, 1, "COMPLETED")
+
+        let base2 = "/m-approved-actor"
+        assert seed_record(base2, sdk.MutationRecord { version: 1, state: "COMPLETED" })
+        let wrong_actor = approved_request("REVIEWED", 1, "key-actor", 2, 8, "2026-12-28T13:00:00Z")
+        assert run_detailed(host, p, s, wrong_actor, base2, "ok").outcome == .ApprovalMismatch
+        assert state_unmodified(base2, 1, "COMPLETED")
+
+        let base3 = "/m-approved-version"
+        assert seed_record(base3, sdk.MutationRecord { version: 1, state: "COMPLETED" })
+        let wrong_version = approved_request("REVIEWED", 1, "key-version", 3, 7, "2026-12-28T13:00:00Z")
+        assert run_detailed(host, p, s, wrong_version, base3, "ok").outcome == .ApprovalMismatch
+        assert state_unmodified(base3, 1, "COMPLETED")
+
+        let base4 = "/m-approved-resource"
+        assert seed_record(base4, sdk.MutationRecord { version: 1, state: "COMPLETED" })
+        let wrong_resource = approved_request("REVIEWED", 1, "key-resource", 2, 7, "2026-12-28T13:00:00Z")
+        wrong_resource.approval = .Some(approval_token(
+            "work_order.transition", "W2", 2, 7, "2026-12-28T13:00:00Z"
+        ))
+        assert run_detailed(host, p, s, wrong_resource, base4, "ok").outcome == .ApprovalMismatch
+        assert state_unmodified(base4, 1, "COMPLETED")
+    }
+}
+
+test "failed required audit or outbox leaves no mutation idempotency or success result" {
+    provide { std.sys.MemFs } {
+        let s = full_session()
+        let p = policy()
+        for mode in ["audit_fail", "outbox_fail", "rollback_fail"] {
+            let base = "/m-$mode"
+            assert seed_record(base, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+            let req = transition_request("COMPLETED", 1, "key-$mode")
+            let failed = run_detailed(orders_host(), p, s, req, base, mode)
+            assert failed.outcome == .CommitFailed && failed.data.is_none()
+            assert failed.record_version == 0
+            let public = run_public(orders_host(), p, s, req, base, mode)
+            assert public.outcome == .Unavailable && public.data.is_none()
+            assert state_unmodified(base, 1, "IN_PROGRESS")
+            // No idempotency record was stored, so a later successful retry
+            // performs the first and only change.
+            let retry = run_detailed(orders_host(), p, s, req, base, "ok")
+            assert retry.outcome == .Committed
+            let .Some(record) = load_record(base) else { assert false; return }
+            assert record.version == 2 && record.state == "COMPLETED"
+            assert audit_lines(base).len() == 1 && outbox_lines(base).len() == 1
+        }
+    }
+}
+
+test "public mutation outcomes hide detailed refusal reasons while success matches" {
+    provide { std.sys.MemFs } {
+        let s = full_session()
+        let p = policy()
+
+        let base_ok = "/m-public-ok"
+        assert seed_record(base_ok, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let ok_req = transition_request("COMPLETED", 1, "key-public-ok")
+        let public_ok = run_public(orders_host(), p, s, ok_req, base_ok, "ok")
+        assert public_ok.outcome == .Found && public_ok.data.is_some()
+
+        let conflict_base = "/m-public-conflict"
+        assert seed_record(conflict_base, sdk.MutationRecord { version: 2, state: "IN_PROGRESS" })
+        let conflict_req = transition_request("COMPLETED", 1, "key-public-conflict")
+        let conflict_detailed = run_detailed(orders_host(), p, s, conflict_req, conflict_base, "ok")
+        assert conflict_detailed.outcome == .Conflict
+        let conflict_public = run_public(orders_host(), p, s, conflict_req, conflict_base, "ok")
+        assert conflict_public.outcome == .Unavailable && conflict_public.data.is_none()
+
+        let invalid_base = "/m-public-invalid-transition"
+        assert seed_record(invalid_base, sdk.MutationRecord { version: 1, state: "DRAFT" })
+        let invalid_req = transition_request("CLOSED", 1, "key-public-invalid-transition")
+        let invalid_detailed = run_detailed(orders_host(), p, s, invalid_req, invalid_base, "ok")
+        assert invalid_detailed.outcome == .InvalidTransition
+        let invalid_public = run_public(orders_host(), p, s, invalid_req, invalid_base, "ok")
+        assert invalid_public.outcome == .Unavailable && invalid_public.data.is_none()
+
+        let approval_base = "/m-public-approval"
+        assert seed_record(approval_base, sdk.MutationRecord { version: 1, state: "COMPLETED" })
+        let approval_req = transition_request("REVIEWED", 1, "key-public-approval")
+        let approval_detailed = run_detailed(trap_host(), p, s, approval_req, approval_base, "ok")
+        assert approval_detailed.outcome == .ApprovalRequired
+        let approval_public = run_public(trap_host(), p, s, approval_req, approval_base, "ok")
+        assert approval_public.outcome == .Unavailable && approval_public.data.is_none()
+
+        let denied = full_session()
+        denied.permissions = ["asset:read", "work_order:read"]
+        let denied_base = "/m-public-denied"
+        assert seed_record(denied_base, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let denied_req = transition_request("COMPLETED", 1, "key-public-denied")
+        let denied_detailed = run_detailed(trap_host(), p, denied, denied_req, denied_base, "ok")
+        assert denied_detailed.outcome == .Denied
+        let denied_public = run_public(trap_host(), p, denied, denied_req, denied_base, "ok")
+        assert denied_public.outcome == .Unavailable && denied_public.data.is_none()
+
+        let stale = full_session()
+        stale.current_epoch = 2
+        let stale_base = "/m-public-stale"
+        assert seed_record(stale_base, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let stale_req = transition_request("COMPLETED", 1, "key-public-stale")
+        let stale_detailed = run_detailed(trap_host(), p, stale, stale_req, stale_base, "ok")
+        assert stale_detailed.outcome == .StaleSession
+        let stale_public = run_public(trap_host(), p, stale, stale_req, stale_base, "ok")
+        assert stale_public.outcome == .Unavailable && stale_public.data.is_none()
+
+        let fail_base = "/m-public-fail"
+        assert seed_record(fail_base, sdk.MutationRecord { version: 1, state: "IN_PROGRESS" })
+        let fail_req = transition_request("COMPLETED", 1, "key-public-fail")
+        let fail_detailed = run_detailed(orders_host(), p, s, fail_req, fail_base, "audit_fail")
+        assert fail_detailed.outcome == .CommitFailed
+        let fail_public = run_public(orders_host(), p, s, fail_req, fail_base, "audit_fail")
+        assert fail_public.outcome == .Unavailable && fail_public.data.is_none()
+    }
+}
+
+test "orders fixture record helper preserves existing lookup and supports both tenants" {
+    provide { std.sys.MemFs } {
+        let lookup = orders.binding().lookup
+        assert lookup("north", "W1").is_some() && lookup("south", "W1").is_some()
+        assert lookup("unknown", "W1").is_none()
+        let .Some(north) = fixture_record("north", "W1") else { assert false; return }
+        assert north.version == 1 && north.state == "IN_PROGRESS"
+        let .Some(south) = fixture_record("south", "W1") else { assert false; return }
+        assert south.version == 1 && south.state == "ON_HOLD"
+        assert fixture_record("north", "W2").is_none()
+        let binding = orders.binding()
+        let .Some(m) = binding.mutation else { assert false; return }
+        assert m.capability == "sip_work_orders_transition"
+        assert sdk.mutation_binding_valid(orders.mutation_binding())
+    }
+}

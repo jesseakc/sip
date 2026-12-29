@@ -1,0 +1,394 @@
+namespace kernel
+
+// Generic host mutation-contract tests with synthetic handlers. Domain rules
+// stay in plugins; these cases exercise kernel authorization, validation,
+// approval binding, idempotency and atomic commit semantics.
+
+priv fn mut_health() -> sdk.Health { sdk.healthy() }
+priv fn mut_error_text(code: sdk.ErrorCode) -> str { sdk.error_text(code) }
+priv fn mut_log(sink: sdk.Sink, code: str) -> bool { sdk.emit_log(sink, code) }
+priv fn mut_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+priv fn mut_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+priv fn mut_audit(sink: sdk.AuditSink, code: str) -> bool { sdk.emit_audit(sink, code) }
+
+priv fn mut_telemetry() -> sdk.Telemetry {
+    sdk.Telemetry {
+        interface_version: 1, health: mut_health, errors: mut_error_text,
+        log: mut_log, metric: mut_metric, trace: mut_trace, audit: mut_audit
+    }
+}
+
+priv fn mut_lookup(_organization: str, _key: str) -> Option<str> {
+    .Some("{\"probe\":true}")
+}
+
+priv fn probe_approval_policy(request: sdk.MutationRequest) -> sdk.ApprovalNeed {
+    if request.payload == "needs-approval" { .Required }
+    else if request.payload == "invalid" { .InvalidPayload }
+    else { .None }
+}
+
+priv fn probe_handle(
+    context: sdk.MutationContext, record: sdk.MutationRecord,
+    request: sdk.MutationRequest
+) -> sdk.MutationProposal {
+    let _ = record
+    let _ = request
+    let output = "{\"result\":\"ok\",\"tenant\":${context.tenant_ref},\"version\":${context.expected_version + 1}}"
+    sdk.MutationProposal {
+        status: .Applied,
+        next_state: "done",
+        output: output,
+        event_type: "probe.updated",
+        event_data: "{\"event\":\"probe.updated\"}"
+    }
+}
+
+priv fn probe_trap_handle(
+    _context: sdk.MutationContext, _record: sdk.MutationRecord,
+    _request: sdk.MutationRequest
+) -> sdk.MutationProposal {
+    assert false
+    sdk.MutationProposal {
+        status: .Rejected, next_state: "", output: "", event_type: "", event_data: ""
+    }
+}
+
+priv fn probe_binding_with(handle: fn(sdk.MutationContext, sdk.MutationRecord, sdk.MutationRequest) -> sdk.MutationProposal) -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "probe-mutation", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["probe:read"], capabilities: ["probe_get"],
+            dependencies: []
+        },
+        lookup: mut_lookup,
+        telemetry: .Some(mut_telemetry()),
+        mutation: .Some(sdk.MutationBinding {
+            capability: "probe_update",
+            operation: "probe.update",
+            permission: "probe:update",
+            approval_policy: probe_approval_policy,
+            handle
+        })
+    }
+}
+
+priv fn probe_binding() -> sdk.Binding {
+    probe_binding_with(probe_handle)
+}
+
+priv fn probe_host(binding: sdk.Binding) -> Host {
+    Host {
+        installed: [Installation {
+            binding: binding.clone(),
+            discovered: .Some(binding.expected.clone()),
+            healthy: true
+        }],
+        enabled: ["probe-mutation"]
+    }
+}
+
+priv fn probe_policy() -> Policy {
+    Policy { organization: "north", enabled: ["probe-mutation"] }
+}
+
+priv fn probe_session() -> Session {
+    Session {
+        organization: "north",
+        actor: "probe-actor",
+        active: true,
+        epoch: 1,
+        current_epoch: 1,
+        permissions: ["probe:read", "probe:update"],
+        membership_active: true,
+        revoked: false,
+        purpose: "access",
+        tenant_ref: 3,
+        actor_ref: 9
+    }
+}
+
+priv fn probe_now() -> std.time.Timestamp {
+    std.time.parse_rfc3339("2026-12-28T12:00:00Z") ?? assert false
+}
+
+priv fn probe_request(payload: str, key: str, expected: u64) -> sdk.MutationRequest {
+    sdk.MutationRequest {
+        capability: "probe_update",
+        operation: "probe.update",
+        resource_key: "R1",
+        expected_version: expected,
+        idempotency_key: key.clone(),
+        payload: payload.clone(),
+        payload_digest: sdk.mutation_payload_digest(payload),
+        approval: .None
+    }
+}
+
+priv fn probe_record(version: u64) -> sdk.MutationRecord {
+    sdk.MutationRecord { version, state: "ready" }
+}
+
+test "kernel mutation positive commits through atomic callback and public success matches" {
+    let committed = false
+    let audit_ok = false
+    let host = probe_host(probe_binding())
+    let req = probe_request("go", "probe-key", 1)
+    let detailed = invoke_mutation_detailed(
+        host, probe_policy(), probe_session(), req, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { commit: MutationCommit => committed = true; audit_ok = audit_draft_valid(commit.audit) && commit.outbox.event_type == "probe.updated"; true }
+    )
+    assert committed && audit_ok
+    assert detailed.outcome == .Committed && !detailed.replayed
+    assert detailed.record_version == 2
+    assert (detailed.data ?? "") == "{\"result\":\"ok\",\"tenant\":3,\"version\":2}"
+
+    let public_committed = false
+    let public = invoke_mutation(
+        host, probe_policy(), probe_session(), probe_request("go", "probe-public", 1), probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _commit: MutationCommit => public_committed = true; true }
+    )
+    assert public_committed
+    assert public.outcome == .Found && public.data == detailed.data
+}
+
+test "kernel mutation denial after discovery executes zero handler and matches public refusal" {
+    let host = probe_host(probe_binding_with(probe_trap_handle))
+    let allowed = probe_session()
+    assert discover_mutations(host, probe_policy(), allowed) == ["probe_update"]
+
+    let denied = probe_session()
+    denied.permissions = ["probe:read"]
+    assert discover_mutations(host, probe_policy(), denied).is_empty()
+    let req = probe_request("go", "probe-denied", 1)
+    let detailed = invoke_mutation_detailed(
+        host, probe_policy(), denied, req, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    let public = invoke_mutation(
+        host, probe_policy(), denied, probe_request("go", "probe-denied", 1), probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert detailed.outcome == .Denied && detailed.data.is_none()
+    assert public.outcome == public_mutation_outcome(.Denied) && public.outcome == .Unavailable && public.data.is_none()
+
+    let stale = probe_session()
+    stale.current_epoch = 2
+    let stale_reply = invoke_mutation_detailed(
+        host, probe_policy(), stale, probe_request("go", "probe-stale", 1), probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert stale_reply.outcome == .StaleSession
+    let revoked = probe_session()
+    revoked.revoked = true
+    let revoked_reply = invoke_mutation_detailed(
+        host, probe_policy(), revoked, probe_request("go", "probe-revoked", 1), probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert revoked_reply.outcome == .StaleSession
+    assert mutation_outcome_code(stale_reply.outcome) == "stale_session"
+    assert mutation_outcome_code(detailed.outcome) == "denied"
+}
+
+test "kernel mutation validates request bounds digest and optimistic record version" {
+    let host = probe_host(probe_binding_with(probe_trap_handle))
+    let s = probe_session()
+    let p = probe_policy()
+    let base = invoke_mutation_detailed(
+        host, p, s, probe_request("go", "probe-valid", 1), probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(2)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert base.outcome == .Conflict
+
+    let bad_digest = probe_request("go", "probe-digest", 1)
+    bad_digest.payload_digest = "bad"
+    let digest_reply = invoke_mutation_detailed(
+        host, p, s, bad_digest, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert digest_reply.outcome == .InvalidRequest
+
+    let payload = "x".repeat(sdk.MAX_MUTATION_PAYLOAD_BYTES + 1)
+    let too_large = probe_request(payload, "probe-large", 1)
+    let large_reply = invoke_mutation_detailed(
+        host, p, s, too_large, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert large_reply.outcome == .InvalidRequest
+
+    let missing = invoke_mutation_detailed(
+        probe_host(probe_binding_with(probe_trap_handle)), p, s,
+        probe_request("go", "probe-missing", 1), probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .None },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert missing.outcome == .NotFound
+
+    let invalid_payload = invoke_mutation_detailed(
+        probe_host(probe_binding_with(probe_trap_handle)), p, s,
+        probe_request("invalid", "probe-invalid-payload", 1), probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert invalid_payload.outcome == .InvalidRequest
+}
+
+test "kernel mutation idempotency replays original outcome and rejects changed payload" {
+    let host = probe_host(probe_binding_with(probe_trap_handle))
+    let s = probe_session()
+    let p = probe_policy()
+    let same = probe_request("go", "probe-idem", 1)
+    let digest = sdk.mutation_request_digest("probe.update", "R1", 1, same.payload_digest)
+    let existing = sdk.IdempotencyRecord {
+        schema_version: 1,
+        tenant_ref: 3,
+        operation: "probe.update",
+        idempotency_key: "probe-idem",
+        resource_key: "R1",
+        request_digest: digest,
+        payload_digest: same.payload_digest.clone(),
+        record_version: 2,
+        output: "{\"result\":\"original\"}",
+        event_id: sdk.mutation_event_id(3, "probe.update", "probe-idem")
+    }
+    let committed = false
+    let replay = invoke_mutation_detailed(
+        host, p, s, same, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(2)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .Some(existing.clone()) },
+        { _c: MutationCommit => committed = true; true }
+    )
+    assert !committed
+    assert replay.outcome == .Committed && replay.replayed
+    assert replay.record_version == 2 && (replay.data ?? "") == "{\"result\":\"original\"}"
+
+    let changed = probe_request("different", "probe-idem", 1)
+    let mismatch = invoke_mutation_detailed(
+        host, p, s, changed, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(2)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .Some(existing.clone()) },
+        { _c: MutationCommit => committed = true; true }
+    )
+    assert !committed
+    assert mismatch.outcome == .PayloadMismatch && mismatch.data.is_none()
+}
+
+test "kernel mutation approval binding checks expiry actor and proposed version" {
+    let host = probe_host(probe_binding())
+    let s = probe_session()
+    let p = probe_policy()
+    let req = probe_request("needs-approval", "probe-approval", 1)
+    let required = invoke_mutation_detailed(
+        host, p, s, req, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert required.outcome == .ApprovalRequired
+
+    let expired_req = probe_request("needs-approval", "probe-expired", 1)
+    expired_req.approval = .Some(sdk.ApprovalToken {
+        id: "approval-1", operation: "probe.update", resource_key: "R1",
+        proposed_version: 2, actor_ref: 9, expires_at: "2026-12-28T11:59:59Z"
+    })
+    let expired = invoke_mutation_detailed(
+        host, p, s, expired_req, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert expired.outcome == .ApprovalExpired
+
+    let wrong_actor_req = probe_request("needs-approval", "probe-wrong-actor", 1)
+    wrong_actor_req.approval = .Some(sdk.ApprovalToken {
+        id: "approval-1", operation: "probe.update", resource_key: "R1",
+        proposed_version: 2, actor_ref: 8, expires_at: "2026-12-28T13:00:00Z"
+    })
+    let wrong_actor = invoke_mutation_detailed(
+        host, p, s, wrong_actor_req, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert wrong_actor.outcome == .ApprovalMismatch
+
+    let wrong_version_req = probe_request("needs-approval", "probe-wrong-version", 1)
+    wrong_version_req.approval = .Some(sdk.ApprovalToken {
+        id: "approval-1", operation: "probe.update", resource_key: "R1",
+        proposed_version: 3, actor_ref: 9, expires_at: "2026-12-28T13:00:00Z"
+    })
+    let wrong_version = invoke_mutation_detailed(
+        host, p, s, wrong_version_req, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => true }
+    )
+    assert wrong_version.outcome == .ApprovalMismatch
+
+    let valid_req = probe_request("needs-approval", "probe-approved", 1)
+    valid_req.approval = .Some(sdk.ApprovalToken {
+        id: "approval-1", operation: "probe.update", resource_key: "R1",
+        proposed_version: 2, actor_ref: 9, expires_at: "2026-12-28T13:00:00Z"
+    })
+    let committed = false
+    let valid = invoke_mutation_detailed(
+        host, p, s, valid_req, probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => committed = true; true }
+    )
+    assert committed
+    assert valid.outcome == .Committed
+}
+
+test "kernel mutation failed atomic commit never returns success and all refusals share public shape" {
+    let host = probe_host(probe_binding())
+    let s = probe_session()
+    let p = probe_policy()
+    let failed = invoke_mutation_detailed(
+        host, p, s, probe_request("go", "probe-fail", 1), probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => false }
+    )
+    let public = invoke_mutation(
+        host, p, s, probe_request("go", "probe-fail-public", 1), probe_now(),
+        { (_t: u64, _o: str, _r: str) -> Option<sdk.MutationRecord> => .Some(probe_record(1)) },
+        { (_t: u64, _o: str, _k: str) -> Option<sdk.IdempotencyRecord> => .None },
+        { _c: MutationCommit => false }
+    )
+    assert failed.outcome == .CommitFailed && failed.data.is_none() && failed.record_version == 0
+    assert public.outcome == .Unavailable && public.data.is_none()
+    assert public_mutation_outcome(.CommitFailed) == .Unavailable
+    assert public_mutation_outcome(.Conflict) == .Unavailable
+    assert public_mutation_outcome(.InvalidTransition) == .Unavailable
+    assert public_mutation_outcome(.ApprovalRequired) == .Unavailable
+    assert public_mutation_outcome(.Denied) == .Unavailable
+    assert public_mutation_outcome(.StaleSession) == .Unavailable
+    assert public_mutation_outcome(.Committed) == .Found
+}

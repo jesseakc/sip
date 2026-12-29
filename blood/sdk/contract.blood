@@ -62,4 +62,5 @@ pub struct Binding {
     pub expected: Descriptor
     pub lookup: fn(str, str) -> Option<str>
     pub telemetry: Option<Telemetry> = .None
+    pub mutation: Option<MutationBinding> = .None
 }

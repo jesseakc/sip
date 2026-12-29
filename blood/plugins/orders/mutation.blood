@@ -1,0 +1,128 @@
+namespace orders
+
+// Reference write operation for work orders. Domain rules stay in this plugin;
+// the host enforces session, permission, dependency, version, approval,
+// idempotency and atomic state+audit+outbox commit.
+
+@derive(std.Json)
+priv struct TransitionPayload {
+    to: str
+}
+
+@derive(std.Json)
+priv struct HistoryEntry {
+    from: str
+    to: str
+    version: u64
+    actor_ref: u64
+}
+
+@derive(std.Json)
+priv struct TransitionOutput {
+    id: str
+    from: str
+    to: str
+    status: str
+    version: u64
+    history: HistoryEntry
+}
+
+@derive(std.Json)
+priv struct TransitionEvent {
+    schema_version: u64
+    event_type: str
+    tenant_ref: u64
+    actor_ref: u64
+    work_order_id: str
+    from: str
+    to: str
+    version: u64
+    history: HistoryEntry
+}
+
+priv fn privileged(state: Status) -> bool {
+    state is .Reviewed | .Cancelled
+}
+
+priv fn approval_policy(request: sdk.MutationRequest) -> sdk.ApprovalNeed {
+    let decoded = try std.json.decode<TransitionPayload>(request.payload)
+    let .Ok(payload) = decoded else { return .InvalidPayload }
+    let .Some(next) = parse_wire(payload.to) else { return .InvalidPayload }
+    if privileged(next) { .Required } else { .None }
+}
+
+priv fn rejected() -> sdk.MutationProposal {
+    sdk.MutationProposal {
+        status: .Rejected, next_state: "", output: "", event_type: "", event_data: ""
+    }
+}
+
+priv fn invalid_transition() -> sdk.MutationProposal {
+    sdk.MutationProposal {
+        status: .InvalidTransition, next_state: "",
+        output: "", event_type: "", event_data: ""
+    }
+}
+
+priv fn handle_transition(
+    context: sdk.MutationContext, record: sdk.MutationRecord,
+    request: sdk.MutationRequest
+) -> sdk.MutationProposal {
+    let decoded = try std.json.decode<TransitionPayload>(request.payload)
+    let .Ok(payload) = decoded else { return rejected() }
+    let .Some(current) = parse_wire(record.state) else { return rejected() }
+    let .Some(next) = parse_wire(payload.to) else { return rejected() }
+    if !can_transition(current, next) { return invalid_transition() }
+    if privileged(next) && !context.approved { return rejected() }
+    let from = wire(current)
+    let to = wire(next)
+    let next_version = record.version + 1
+    let history = HistoryEntry {
+        from: from.clone(), to: to.clone(),
+        version: next_version, actor_ref: context.actor_ref
+    }
+    let output = TransitionOutput {
+        id: request.resource_key.clone(),
+        from: from.clone(), to: to.clone(), status: to.clone(),
+        version: next_version, history: history.clone()
+    }
+    let event = TransitionEvent {
+        schema_version: 1,
+        event_type: "work_order.transitioned",
+        tenant_ref: context.tenant_ref,
+        actor_ref: context.actor_ref,
+        work_order_id: request.resource_key.clone(),
+        from: from.clone(), to: to.clone(),
+        version: next_version, history: history.clone()
+    }
+    sdk.MutationProposal {
+        status: .Applied,
+        next_state: to.clone(),
+        output: std.json.encode(output),
+        event_type: "work_order.transitioned",
+        event_data: std.json.encode(event)
+    }
+}
+
+pub fn mutation_binding() -> sdk.MutationBinding {
+    sdk.MutationBinding {
+        capability: "sip_work_orders_transition",
+        operation: "work_order.transition",
+        permission: "work_order:update",
+        approval_policy,
+        handle: handle_transition
+    }
+}
+
+// Synthetic fixture record matching the existing read lookup for convenience in
+// adapter composition and tests. The read binding remains unchanged.
+pub fn fixture_record(organization: str, key: str) -> Option<sdk.MutationRecord> {
+    if key != "W1" { return .None }
+    let state: Option<Status> = match organization {
+        "north" => .Some(.InProgress),
+        "south" => .Some(.OnHold),
+        _ => .None
+    }
+    let .Some(current) = state else { return .None }
+    .Some(sdk.MutationRecord { version: 1, state: wire(current) })
+}

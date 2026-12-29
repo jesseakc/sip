@@ -41,7 +41,8 @@ pub fn binding() -> sdk.Binding {
             metric: emit_metric,
             trace: emit_trace,
             audit: emit_audit
-        })
+        }),
+        mutation: .Some(mutation_binding())
     }
 }
 
