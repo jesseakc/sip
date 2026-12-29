@@ -2,6 +2,52 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 28 December 2026 · Service-domain plugins (locations and parts)
+
+Added removable [locations](plugins/locations/lib.blood) and
+[parts](plugins/parts/lib.blood) plugins alongside the existing assets and
+work-order packages, and wired all four into the demo composition, tenant
+selection and fixture permissions. No kernel rule changed: tenant isolation,
+permission checks, descriptor matching and dependency ordering remain host
+policy, while only the plugins own response fields, tenant fixtures and domain
+transitions.
+
+Each new package depends only on `sdk`, declares `enabled_by_default = false`
+and matches its compiled descriptor to its manifest. Locations use
+`sip_locations_get` with `asset:read`, mirroring the Rust `LocationService`
+grant, and return the Rust API `data` envelope with id, name, uppercase type,
+parent, coordinates, metadata and timestamps. Parts use `sip_parts_get` with
+`part:read` and return the Rust API `data` envelope with part fields and
+decimal strings. Assets remain flat and work orders keep the `data` wrapper.
+Synthetic north/south fixtures reuse the same local IDs with distinct values
+and return `.None` for absent keys or unknown organizations.
+
+Work-order parity now also exposes `is_terminal`, alongside the ten canonical
+wire states and the 18 allowed transitions out of all 100 ordered pairs.
+
+### What we tested
+
+Tested revision: working tree based on `79cefa6` on
+`blood/service-domain-conversion`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 57 passed, including positive tenant-shaped reads for all four plugins, missing `.None` behavior, direct denial after discovery after grant or selection changes, dependency failure, conformance for both new bindings, and the 10-state/100-pair work-order matrix |
+| [Contract tests](tests/contracts.py) | 22 passed, including location/part response shapes, manifest descriptor fields, partial installs, tampered manifests, absent keys, denied/partial sessions and four-plugin conformance output |
+| `blood build app.main -o out/sip` | succeeded |
+
+Limitations: the new plugins remain read-only synthetic single-record lookups.
+They do not implement list, hierarchy traversal, pagination, writes, inventory
+updates or database persistence, and part decimal values are fixed strings.
+Locations reuse `asset:read` as the Rust service does; no separate
+`location:read` grant is introduced.
+
 ## 26 December 2026 · OBS-005 durable security audit
 
 Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable

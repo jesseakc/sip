@@ -49,6 +49,12 @@ priv struct CollectorStressResult {
     remaining_events: u64
 }
 
+priv fn conform_result(binding: sdk.Binding) -> ConformanceResult {
+    let id = binding.expected.id.clone()
+    let report = sdk.check_conformance(binding)
+    ConformanceResult { id, ok: report.failed.is_empty(), passed: report.passed, failed: report.failed }
+}
+
 // The composition root is the only package that knows concrete implementations.
 priv fn install(binding: sdk.Binding, path: str) -> kernel.Installation needs { std.sys.Fs } {
     let source = std.sys.Fs.read_text(path) ?? ""
@@ -59,16 +65,18 @@ priv fn demo() -> kernel.Host needs { std.sys.Fs } {
     kernel.Host {
         installed: [
             install(orders.binding(), "plugins/orders/plugin.toml"),
+            install(parts.binding(), "plugins/parts/plugin.toml"),
+            install(locations.binding(), "plugins/locations/plugin.toml"),
             install(assets.binding(), "plugins/assets/plugin.toml")
         ],
-        enabled: ["sip-assets", "sip-work-orders"]
+        enabled: ["sip-assets", "sip-locations", "sip-parts", "sip-work-orders"]
     }
 }
 
 priv fn fixture(org: str) -> kernel.Session {
     kernel.Session {
         organization: org.clone(), actor: "demo", active: true, epoch: 1, current_epoch: 1,
-        permissions: ["asset:read", "work_order:read"]
+        permissions: ["asset:read", "work_order:read", "part:read"]
     }
 }
 
@@ -107,7 +115,10 @@ priv fn session_for(org: str) -> kernel.Session needs { std.sys.Env } {
 }
 
 priv fn policy(org: str) -> kernel.Policy {
-    kernel.Policy { organization: org.clone(), enabled: ["sip-assets", "sip-work-orders"] }
+    kernel.Policy {
+        organization: org.clone(),
+        enabled: ["sip-assets", "sip-locations", "sip-parts", "sip-work-orders"]
+    }
 }
 
 priv fn print_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -312,25 +323,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         return 0
     }
     if args.len() == 1 && args[0] == "conform" {
-        let results: Vec<ConformanceResult> = []
-        let assets_binding = assets.binding()
-        let assets_id = assets_binding.expected.id.clone()
-        let assets_report = sdk.check_conformance(assets_binding)
-        let assets_ok = assets_report.failed.is_empty()
-        results.push(ConformanceResult {
-            id: assets_id, ok: assets_ok,
-            passed: assets_report.passed, failed: assets_report.failed
-        })
-        let orders_binding = orders.binding()
-        let orders_id = orders_binding.expected.id.clone()
-        let orders_report = sdk.check_conformance(orders_binding)
-        let orders_ok = orders_report.failed.is_empty()
-        results.push(ConformanceResult {
-            id: orders_id, ok: orders_ok,
-            passed: orders_report.passed, failed: orders_report.failed
-        })
+        let assets_result = conform_result(assets.binding())
+        let locations_result = conform_result(locations.binding())
+        let parts_result = conform_result(parts.binding())
+        let orders_result = conform_result(orders.binding())
+        let all_ok = assets_result.ok && locations_result.ok &&
+            parts_result.ok && orders_result.ok
+        let results: Vec<ConformanceResult> = [
+            assets_result, locations_result, parts_result, orders_result
+        ]
         print_line(std.json.encode(results))?
-        if assets_ok && orders_ok { return 0 }
+        if all_ok { return 0 }
         return 1
     }
     if (args.len() == 2 && args[0] == "list") || (args.len() == 4 && args[0] == "get") {

@@ -118,14 +118,140 @@ class Contracts(unittest.TestCase):
                 run("get", "north", "sip_assets_get", "A1", cwd=tmp, rc=1)
 
     def test_fixture_reads(self):
-        for org, name, status in (("north", "North pump", "IN_PROGRESS"),
-                                  ("south", "South fan", "ON_HOLD")):
-            self.assertEqual(json.loads(run("list", org).stdout), ["sip_assets_get", "sip_work_orders_get"])
+        fixtures = {
+            "north": {
+                "asset_name": "North pump",
+                "order_status": "IN_PROGRESS",
+                "location_name": "North Depot",
+                "latitude": 45.5231,
+                "longitude": -122.6765,
+                "part_name": "North pump seal",
+                "part_number": "NP-100",
+                "quantity_on_hand": "12",
+                "storage_location": "Aisle N1",
+            },
+            "south": {
+                "asset_name": "South fan",
+                "order_status": "ON_HOLD",
+                "location_name": "South Depot",
+                "latitude": -33.8688,
+                "longitude": 151.2093,
+                "part_name": "South fan bearing",
+                "part_number": "SF-200",
+                "quantity_on_hand": "4",
+                "storage_location": "Aisle S2",
+            },
+        }
+        for org, fixture in fixtures.items():
+            self.assertEqual(json.loads(run("list", org).stdout), [
+                "sip_assets_get", "sip_locations_get",
+                "sip_parts_get", "sip_work_orders_get",
+            ])
             asset = json.loads(run("get", org, "sip_assets_get", "A1").stdout)
             order = json.loads(run("get", org, "sip_work_orders_get", "W1").stdout)["data"]
-            self.assertEqual(asset, {"id": "A1", "name": name})
-            self.assertEqual(order, {"id": "W1", "asset_id": asset["id"], "status": status})
+            location = json.loads(run("get", org, "sip_locations_get", "L1").stdout)
+            part = json.loads(run("get", org, "sip_parts_get", "P1").stdout)
+            self.assertEqual(asset, {"id": "A1", "name": fixture["asset_name"]})
+            self.assertEqual(order, {
+                "id": "W1", "asset_id": asset["id"], "status": fixture["order_status"],
+            })
+            self.assertEqual(location["data"], {
+                "id": "L1",
+                "name": fixture["location_name"],
+                "type": "SITE",
+                "parent_id": None,
+                "latitude": fixture["latitude"],
+                "longitude": fixture["longitude"],
+                "metadata": None,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+            })
+            self.assertEqual(part["data"]["id"], "P1")
+            self.assertEqual(part["data"]["name"], fixture["part_name"])
+            self.assertEqual(part["data"]["part_number"], fixture["part_number"])
+            self.assertEqual(part["data"]["quantity_on_hand"], fixture["quantity_on_hand"])
+            self.assertEqual(part["data"]["storage_location"], fixture["storage_location"])
         run("list", "unknown", rc=2)
+
+    def test_service_plugin_manifests_match_contract(self):
+        expected = {
+            "assets": ("sip-assets", "asset:read", "sip_assets_get", []),
+            "locations": ("sip-locations", "asset:read", "sip_locations_get", []),
+            "parts": ("sip-parts", "part:read", "sip_parts_get", []),
+            "orders": ("sip-work-orders", "work_order:read",
+                       "sip_work_orders_get", ["sip-assets"]),
+        }
+        for folder, (plugin_id, permission, capability, dependencies) in expected.items():
+            with self.subTest(plugin=plugin_id):
+                path = ROOT / "plugins" / folder / "plugin.toml"
+                parsed = tomllib.loads(path.read_text())
+                self.assertEqual(parsed["id"], plugin_id)
+                self.assertEqual(parsed["version"], "0.1.0")
+                self.assertEqual(parsed["sip_version"], "0.1.0")
+                self.assertEqual(parsed["plugin_type"], "functional")
+                self.assertIs(parsed["enabled_by_default"], False)
+                self.assertEqual(parsed["permissions"], [permission])
+                self.assertEqual(parsed["capabilities"], [capability])
+                self.assertEqual(parsed["dependencies"], dependencies)
+                inspected = json.loads(run("inspect", path).stdout)
+                self.assertEqual(inspected, {
+                    "id": plugin_id, "version": "0.1.0", "sip_version": "0.1.0",
+                    "plugin_type": "functional", "enabled_by_default": False,
+                    "permissions": [permission], "capabilities": [capability],
+                    "dependencies": dependencies,
+                })
+
+    def test_locations_and_parts_partial_install_and_tampering(self):
+        for folder, capability, permission, key in (
+            ("locations", "sip_locations_get", "asset:read", "L1"),
+            ("parts", "sip_parts_get", "part:read", "P1"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp, self.subTest(plugin=folder):
+                path = Path(tmp) / f"plugins/{folder}/plugin.toml"
+                path.parent.mkdir(parents=True)
+                source = (ROOT / f"plugins/{folder}/plugin.toml").read_text()
+                path.write_text(source)
+                self.assertEqual(json.loads(run("list", "north", cwd=tmp).stdout),
+                                 [capability])
+                self.assertIn("data", json.loads(run("get", "north", capability, key, cwd=tmp).stdout))
+                for bad in ("[", source.replace(permission, "other:read"),
+                            source.replace("false", "true"),
+                            source.replace("0.1.0", "1.0.0"),
+                            source.replace(capability, "sip_admin")):
+                    path.write_text(bad)
+                    self.assertEqual(json.loads(run("list", "north", cwd=tmp).stdout), [])
+                    run("get", "north", capability, key, cwd=tmp, rc=1)
+
+    def test_service_denied_missing_and_failure_cases(self):
+        self.assertEqual(json.loads(run("list", "north").stdout), [
+            "sip_assets_get", "sip_locations_get",
+            "sip_parts_get", "sip_work_orders_get",
+        ])
+        # Partial permissions retain asset:read, so locations stay readable
+        # while parts and work orders are denied directly after discovery.
+        partial_location = json.loads(run(
+            "get", "north", "sip_locations_get", "L1",
+            env={"SIP_DEMO_SESSION": "partial"}).stdout)
+        self.assertEqual(partial_location["data"]["id"], "L1")
+        for capability, key in (("sip_parts_get", "P1"),
+                                ("sip_work_orders_get", "W1")):
+            with self.subTest(denied=capability):
+                p = run("get", "north", capability, key, rc=1,
+                        env={"SIP_DEMO_SESSION": "partial"})
+                self.assertEqual(p.stdout, "")
+                check_event(parse_stderr(p), EVENTS["events"]["public_refusal"])
+        for capability, key in (("sip_locations_get", "L9"),
+                                ("sip_parts_get", "P9"),
+                                ("sip_work_orders_get", "W9"),
+                                ("sip_assets_get", "A9")):
+            with self.subTest(missing=capability):
+                p = run("get", "north", capability, key, rc=1)
+                self.assertEqual(p.stdout, "")
+                check_event(parse_stderr(p), EVENTS["events"]["public_refusal"])
+        for mode in ("denied", "stale", "inactive", "foreign"):
+            with self.subTest(mode=mode):
+                self.assertEqual(json.loads(
+                    run("list", "north", env={"SIP_DEMO_SESSION": mode}).stdout), [])
 
     def test_sessions_and_discovery_fail_closed(self):
         for mode in ("denied", "stale", "inactive", "foreign"):
@@ -134,7 +260,7 @@ class Contracts(unittest.TestCase):
                     run("list", "north", env={"SIP_DEMO_SESSION": mode}).stdout), [])
         partial = json.loads(
             run("list", "north", env={"SIP_DEMO_SESSION": "partial"}).stdout)
-        self.assertEqual(partial, ["sip_assets_get"])
+        self.assertEqual(partial, ["sip_assets_get", "sip_locations_get"])
         # Unknown synthetic modes fail closed rather than granting access.
         self.assertEqual(json.loads(
             run("list", "north", env={"SIP_DEMO_SESSION": "unknown"}).stdout), [])
@@ -449,7 +575,7 @@ class Contracts(unittest.TestCase):
         proc = run("conform")
         reports = json.loads(proc.stdout)
         self.assertEqual([r["id"] for r in reports],
-                         ["sip-assets", "sip-work-orders"])
+                         ["sip-assets", "sip-locations", "sip-parts", "sip-work-orders"])
         expected_checks = {
             "descriptor", "capability", "permissions", "dependencies", "lookup",
             "telemetry_interface", "health", "errors", "logs", "metrics",
