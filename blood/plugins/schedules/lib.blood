@@ -1,0 +1,674 @@
+namespace schedules
+
+// Removable preventive-maintenance scheduling plugin. Business rules live here:
+// schedule validation, bounded deterministic UTC due calculation, pause/resume
+// and deduplicated tick proposals. No kernel, storage, network or clock
+// dependency is required; every fixture and test value is synthetic.
+
+pub const MAX_RULE_LEN: u64 = 64
+pub const MAX_TOKEN_LEN: u64 = 64
+pub const MAX_NAME_LEN: u64 = 120
+pub const MAX_SCHEDULES: u64 = 256
+pub const MAX_EXISTING_KEYS: u64 = 1024
+pub const MAX_FIELD_ITEMS: u64 = 16
+pub const MAX_SEARCH_DAYS: u64 = 1830
+pub const MIN_EPOCH: i64 = 946684800
+pub const MAX_EPOCH: i64 = 4102444800
+
+@derive(Copy, Eq)
+pub enum ScheduleError {
+    InvalidId,
+    InvalidAssetId,
+    InvalidName,
+    InvalidCadence,
+    InvalidTimezone,
+    InvalidTimestamp,
+    OutOfRange,
+    InvalidOrganization,
+    AlreadyPaused,
+    NotPaused,
+    TooMany
+}
+
+pub fn error_code(error: ScheduleError) -> str {
+    match error {
+        .InvalidId => "invalid_id",
+        .InvalidAssetId => "invalid_asset_id",
+        .InvalidName => "invalid_name",
+        .InvalidCadence => "invalid_cadence",
+        .InvalidTimezone => "invalid_timezone",
+        .InvalidTimestamp => "invalid_timestamp",
+        .OutOfRange => "out_of_range",
+        .InvalidOrganization => "invalid_organization",
+        .AlreadyPaused => "already_paused",
+        .NotPaused => "not_paused",
+        .TooMany => "too_many"
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct Schedule {
+    pub id: str
+    pub asset_id: str
+    pub name: str
+    pub cadence: str
+    pub timezone: str
+    pub next_due_at: str
+    pub enabled: bool
+    pub last_completed_at: Option<str>
+    pub paused_at: Option<str>
+}
+
+@derive(Eq, std.Json)
+pub struct Proposal {
+    pub organization: str
+    pub schedule_id: str
+    pub asset_id: str
+    pub name: str
+    pub due_at: str
+    pub dedup_key: str
+}
+
+@derive(std.Json)
+pub struct Detail { pub data: Schedule }
+
+@derive(Eq)
+pub struct CronSpec {
+    pub minute: Vec<u64>
+    pub hour: Vec<u64>
+    pub day: Vec<u64>
+    pub month: Vec<u64>
+    pub weekday: Vec<u64>
+    pub day_any: bool
+    pub weekday_any: bool
+}
+
+pub enum Rule {
+    Interval { seconds: u64 },
+    Cron(CronSpec)
+}
+
+priv fn token_byte_ok(b: u8) -> bool {
+    let letter = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+    let digit = b >= 48 && b <= 57
+    letter || digit || b == 95 || b == 45 || b == 46 || b == 58
+}
+
+pub fn token_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_TOKEN_LEN { return false }
+    for i in 0..value.len() {
+        if !token_byte_ok(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn name_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_NAME_LEN { return false }
+    if value != value.trim() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+pub fn cadence_valid(rule: str) -> bool {
+    parse_rule(rule).is_some()
+}
+
+priv fn digits_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > 3 { return false }
+    if text.len() > 1 && text.byte(0) == 48 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn parse_small(text: str, lo: u64, hi: u64) -> Option<u64> {
+    if !digits_valid(text) { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(value) = parsed else { return .None }
+    if value < lo || value > hi { return .None }
+    .Some(value)
+}
+
+priv fn parse_seconds(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 6 { return .None }
+    if text.len() > 1 && text.byte(0) == 48 { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(value) = parsed else { return .None }
+    if value == 0 { return .None }
+    .Some(value)
+}
+
+priv fn parse_interval(rule: str) -> Option<Rule> {
+    if rule.len() <= 6 || rule.len() > MAX_RULE_LEN { return .None }
+    let body = rule[6..rule.len()]
+    if body.len() < 2 { return .None }
+    let unit = body.byte(body.len() - 1)
+    let digits = body[0..body.len() - 1]
+    let .Some(amount) = parse_seconds(digits) else { return .None }
+    let multiplier: u64 = match unit {
+        115 => 1,
+        109 => 60,
+        104 => 3600,
+        100 => 86400,
+        _ => { return .None }
+    }
+    if amount > 366 && multiplier == 86400 { return .None }
+    if amount > 31536000 / multiplier { return .None }
+    let seconds = amount * multiplier
+    if seconds == 0 || seconds > 31536000 { return .None }
+    .Some(.Interval { seconds })
+}
+
+priv fn parse_field_item(item: str, lo: u64, hi: u64) -> Option<Vec<u64>> {
+    if item.is_empty() || item.len() > 16 { return .None }
+    let slash = item.split("/")
+    if slash.len() > 2 { return .None }
+    let base = slash[0]
+    let step: u64 = 1
+    let has_step = slash.len() == 2
+    if has_step {
+        let .Some(value) = parse_small(slash[1], 1, 64) else { return .None }
+        step = value
+    }
+    if base == "*" {
+        let values: Vec<u64> = []
+        let v = lo
+        while v <= hi {
+            if (v - lo) % step == 0 { values.push(v) }
+            v += 1
+        }
+        return .Some(values)
+    }
+    let range = base.split("-")
+    if range.len() > 2 { return .None }
+    let .Some(first) = parse_small(range[0], lo, hi) else { return .None }
+    let last = if range.len() == 2 {
+        let .Some(value) = parse_small(range[1], lo, hi) else { return .None }
+        value
+    } else {
+        if has_step { return .None }
+        first
+    }
+    if last < first { return .None }
+    let values: Vec<u64> = []
+    let v = first
+    while v <= last {
+        if (v - first) % step == 0 { values.push(v) }
+        v += 1
+    }
+    .Some(values)
+}
+
+priv fn push_unique(mut values: Vec<u64>, value: u64) {
+    if !values.contains(value) { values.push(value) }
+}
+
+priv fn parse_field(text: str, lo: u64, hi: u64) -> Option<Vec<u64>> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    if text == "*" {
+        let values: Vec<u64> = []
+        let v = lo
+        while v <= hi {
+            values.push(v)
+            v += 1
+        }
+        return .Some(values)
+    }
+    let items = text.split(",")
+    if items.is_empty() || items.len() > MAX_FIELD_ITEMS {
+        return .None
+    }
+    let values: Vec<u64> = []
+    for item in items {
+        let .Some(part) = parse_field_item(item, lo, hi) else { return .None }
+        for value in part {
+            push_unique(mut values, value)
+        }
+        if values.len() > 64 { return .None }
+    }
+    if values.is_empty() { return .None }
+    values.sort()
+    .Some(values)
+}
+
+priv fn normalize_weekday(values: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for value in values {
+        let day = if value == 7 { 0 } else { value }
+        push_unique(mut out, day)
+    }
+    out.sort()
+    out
+}
+
+priv fn cron_printable(rule: str) -> bool {
+    if rule.is_empty() || rule.len() > MAX_RULE_LEN { return false }
+    if rule != rule.trim() { return false }
+    for i in 0..rule.len() {
+        let b = rule.byte(i)
+        if b < 32 || b > 126 { return false }
+    }
+    true
+}
+
+pub fn parse_rule(rule: str) -> Option<Rule> {
+    if rule.is_empty() || rule.len() > MAX_RULE_LEN { return .None }
+    if rule.starts_with("every:") {
+        return parse_interval(rule)
+    }
+    if !cron_printable(rule) { return .None }
+    let fields = rule.split(" ")
+    if fields.len() != 5 { return .None }
+    for field in fields {
+        if field.is_empty() { return .None }
+    }
+    let .Some(minute) = parse_field(fields[0], 0, 59) else { return .None }
+    let .Some(hour) = parse_field(fields[1], 0, 23) else { return .None }
+    let .Some(day) = parse_field(fields[2], 1, 31) else { return .None }
+    let .Some(month) = parse_field(fields[3], 1, 12) else { return .None }
+    let .Some(raw_weekday) = parse_field(fields[4], 0, 7) else { return .None }
+    let weekday = normalize_weekday(raw_weekday)
+    .Some(.Cron(CronSpec {
+        minute, hour, day, month, weekday,
+        day_any: fields[2] == "*",
+        weekday_any: fields[4] == "*"
+    }))
+}
+
+priv fn parse_canonical_utc(text: str) -> Option<std.time.Timestamp> {
+    if text.is_empty() || text.len() > 40 { return .None }
+    let parsed = try std.time.parse_rfc3339(text)
+    let .Ok(timestamp) = parsed else { return .None }
+    if std.time.format_rfc3339(timestamp) != text { return .None }
+    .Some(timestamp)
+}
+
+priv fn bounded_epoch(timestamp: std.time.Timestamp) -> Option<i64> {
+    if timestamp.ns % 1000000000 != 0 { return .None }
+    let seconds = timestamp.ns / 1000000000
+    if seconds < MIN_EPOCH || seconds > MAX_EPOCH { return .None }
+    .Some(seconds)
+}
+
+priv fn parse_bounded_utc(text: str) -> Option<i64> {
+    let .Some(timestamp) = parse_canonical_utc(text) else { return .None }
+    bounded_epoch(timestamp)
+}
+
+priv fn format_epoch(seconds: i64) -> Option<str> {
+    if seconds < MIN_EPOCH || seconds > MAX_EPOCH { return .None }
+    .Some(std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 }))
+}
+
+pub fn timestamp_valid(value: str) -> bool {
+    parse_bounded_utc(value).is_some()
+}
+
+pub fn validate_schedule(schedule: Schedule) -> Result<(), ScheduleError> {
+    if !token_valid(schedule.id) { return .Err(.InvalidId) }
+    if !token_valid(schedule.asset_id) { return .Err(.InvalidAssetId) }
+    if !name_valid(schedule.name) { return .Err(.InvalidName) }
+    if parse_rule(schedule.cadence).is_none() { return .Err(.InvalidCadence) }
+    if schedule.timezone != "UTC" { return .Err(.InvalidTimezone) }
+    if !timestamp_valid(schedule.next_due_at) { return .Err(.InvalidTimestamp) }
+    if schedule.last_completed_at.is_some() {
+        let .Some(completed) = schedule.last_completed_at else { return .Err(.InvalidTimestamp) }
+        if !timestamp_valid(completed) { return .Err(.InvalidTimestamp) }
+    }
+    if schedule.paused_at.is_some() {
+        let .Some(paused) = schedule.paused_at else { return .Err(.InvalidTimestamp) }
+        if !timestamp_valid(paused) { return .Err(.InvalidTimestamp) }
+    }
+    .Ok(())
+}
+
+pub fn error_result_valid(result: Result<(), ScheduleError>, expected: ScheduleError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+pub fn schedule_valid(schedule: Schedule) -> bool {
+    match validate_schedule(schedule) {
+        .Ok(_) => true,
+        .Err(_) => false
+    }
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+    (year, month, day)
+}
+
+priv fn next_interval(from_secs: i64, interval: i64) -> Option<i64> {
+    if interval <= 0 { return .None }
+    let next = from_secs + interval
+    if next < MIN_EPOCH || next > MAX_EPOCH { return .None }
+    .Some(next)
+}
+
+priv fn next_cron(spec: CronSpec, from_secs: i64) -> Option<i64> {
+    if from_secs < MIN_EPOCH || from_secs > MAX_EPOCH { return .None }
+    let start_minute = from_secs / 60 + 1
+    let start_day = start_minute / 1440
+    let start_minute_of_day = start_minute - start_day * 1440
+    let offset: u64 = 0
+    while offset < MAX_SEARCH_DAYS {
+        let day_num = start_day + offset.to_i64()
+        let civil = civil_from_days(day_num)
+        let month = civil.1
+        let day = civil.2
+        if spec.month.contains(month.to_u64()) {
+            let dom_ok = spec.day.contains(day.to_u64())
+            let weekday_raw = (day_num + 4) % 7
+            let weekday = if weekday_raw < 0 { weekday_raw + 7 } else { weekday_raw }
+            let dow_ok = spec.weekday.contains(weekday.to_u64())
+            let day_matches = if spec.day_any && spec.weekday_any {
+                true
+            } else if spec.day_any {
+                dow_ok
+            } else if spec.weekday_any {
+                dom_ok
+            } else {
+                dom_ok || dow_ok
+            }
+            if day_matches {
+                let lower = if offset == 0 { start_minute_of_day } else { 0 }
+                for hour in spec.hour {
+                    for minute in spec.minute {
+                        let minute_mod = hour.to_i64() * 60 + minute.to_i64()
+                        if minute_mod >= lower {
+                            let candidate = (day_num * 1440 + minute_mod) * 60
+                            if candidate < MIN_EPOCH { continue }
+                            if candidate > MAX_EPOCH { return .None }
+                            return .Some(candidate)
+                        }
+                    }
+                }
+            }
+        }
+        offset += 1
+    }
+    .None
+}
+
+// Strictly next UTC occurrence after `from_utc`. Intervals add their period;
+// calendar rules return the next matching cron minute. Both are bounded.
+pub fn next_due(rule_text: str, from_utc: str) -> Option<str> {
+    let .Some(rule) = parse_rule(rule_text) else { return .None }
+    let .Some(from_secs) = parse_bounded_utc(from_utc) else { return .None }
+    let due = match rule {
+        .Interval { seconds } => {
+            let .Some(value) = next_interval(from_secs, seconds.to_i64()) else { return .None }
+            value
+        },
+        .Cron(spec) => {
+            let .Some(value) = next_cron(spec, from_secs) else { return .None }
+            value
+        }
+    }
+    format_epoch(due)
+}
+
+// Advance a schedule to its next cadence window without mutating stored state.
+pub fn advance(schedule: Schedule) -> Result<Schedule, ScheduleError> {
+    match validate_schedule(schedule) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let .Some(next) = next_due(schedule.cadence, schedule.next_due_at) else {
+        return .Err(.InvalidCadence)
+    }
+    .Ok(Schedule {
+        id: schedule.id.clone(),
+        asset_id: schedule.asset_id.clone(),
+        name: schedule.name.clone(),
+        cadence: schedule.cadence.clone(),
+        timezone: schedule.timezone.clone(),
+        next_due_at: next,
+        enabled: schedule.enabled,
+        last_completed_at: schedule.last_completed_at.clone(),
+        paused_at: schedule.paused_at.clone()
+    })
+}
+
+pub fn dedup_key(organization: str, schedule_id: str, due_at: str) -> str {
+    "$organization|$schedule_id|$due_at"
+}
+
+// One proposal per tenant + schedule + due window. Disabled and paused
+// schedules are ignored; duplicate rows and previously proposed keys dedup.
+pub fn tick(
+    organization: str,
+    schedules: Vec<Schedule>,
+    now_utc: str,
+    existing_keys: Vec<str>
+) -> Result<Vec<Proposal>, ScheduleError> {
+    if !token_valid(organization) { return .Err(.InvalidOrganization) }
+    let .Some(now_secs) = parse_bounded_utc(now_utc) else {
+        return .Err(.InvalidTimestamp)
+    }
+    if schedules.len() > MAX_SCHEDULES { return .Err(.TooMany) }
+    if existing_keys.len() > MAX_EXISTING_KEYS { return .Err(.TooMany) }
+    let proposals: Vec<Proposal> = []
+    let seen: Vec<str> = []
+    for schedule in schedules {
+        match validate_schedule(schedule) {
+            .Ok(_) => {},
+            .Err(error) => { return .Err(error) }
+        }
+        if !schedule.enabled { continue }
+        if schedule.paused_at.is_some() { continue }
+        let .Some(due_secs) = parse_bounded_utc(schedule.next_due_at) else {
+            return .Err(.InvalidTimestamp)
+        }
+        if due_secs > now_secs { continue }
+        let key = dedup_key(organization, schedule.id, schedule.next_due_at)
+        if existing_keys.contains(key.clone()) || seen.contains(key.clone()) { continue }
+        seen.push(key.clone())
+        proposals.push(Proposal {
+            organization: organization.clone(),
+            schedule_id: schedule.id.clone(),
+            asset_id: schedule.asset_id.clone(),
+            name: schedule.name.clone(),
+            due_at: schedule.next_due_at.clone(),
+            dedup_key: key
+        })
+    }
+    .Ok(proposals)
+}
+
+pub fn pause(schedule: Schedule, at_utc: str) -> Result<Schedule, ScheduleError> {
+    match validate_schedule(schedule) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let .Some(at_secs) = parse_bounded_utc(at_utc) else {
+        return .Err(.InvalidTimestamp)
+    }
+    if at_secs < MIN_EPOCH || at_secs > MAX_EPOCH { return .Err(.OutOfRange) }
+    if schedule.paused_at.is_some() { return .Err(.AlreadyPaused) }
+    .Ok(Schedule {
+        id: schedule.id.clone(),
+        asset_id: schedule.asset_id.clone(),
+        name: schedule.name.clone(),
+        cadence: schedule.cadence.clone(),
+        timezone: schedule.timezone.clone(),
+        next_due_at: schedule.next_due_at.clone(),
+        enabled: schedule.enabled,
+        last_completed_at: schedule.last_completed_at.clone(),
+        paused_at: .Some(at_utc.clone())
+    })
+}
+
+priv fn next_after_pause(
+    rule_text: str,
+    due_text: str,
+    now_text: str
+) -> Option<str> {
+    let .Some(rule) = parse_rule(rule_text) else { return .None }
+    let .Some(due_secs) = parse_bounded_utc(due_text) else { return .None }
+    let .Some(now_secs) = parse_bounded_utc(now_text) else { return .None }
+    if due_secs > now_secs { return .Some(due_text.clone()) }
+    match rule {
+        .Interval { seconds } => {
+            let interval = seconds.to_i64()
+            if interval <= 0 { return .None }
+            let steps = (now_secs - due_secs) / interval + 1
+            format_epoch(due_secs + steps * interval)
+        },
+        .Cron(_) => next_due(rule_text, now_text)
+    }
+}
+
+// Resume clears the pause. A stale due time skips missed windows in one step
+// so resuming does not replay every missed occurrence.
+pub fn resume(schedule: Schedule, now_utc: str) -> Result<Schedule, ScheduleError> {
+    match validate_schedule(schedule) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let .Some(now_secs) = parse_bounded_utc(now_utc) else {
+        return .Err(.InvalidTimestamp)
+    }
+    if now_secs < MIN_EPOCH || now_secs > MAX_EPOCH { return .Err(.OutOfRange) }
+    if schedule.paused_at.is_none() { return .Err(.NotPaused) }
+    let .Some(next) = next_after_pause(
+        schedule.cadence, schedule.next_due_at, now_utc)
+    else {
+        return .Err(.InvalidCadence)
+    }
+    .Ok(Schedule {
+        id: schedule.id.clone(),
+        asset_id: schedule.asset_id.clone(),
+        name: schedule.name.clone(),
+        cadence: schedule.cadence.clone(),
+        timezone: schedule.timezone.clone(),
+        next_due_at: next,
+        enabled: schedule.enabled,
+        last_completed_at: schedule.last_completed_at.clone(),
+        paused_at: .None
+    })
+}
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-schedules", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["schedule:read"], capabilities: ["sip_schedules_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+// Deliberately reuse local IDs and asset IDs across synthetic organizations.
+pub fn fixture(organization: str, key: str) -> Option<Schedule> {
+    if !token_valid(key) { return .None }
+    let schedule = match organization {
+        "north" => match key {
+            "S1" => Schedule {
+                id: "S1", asset_id: "A1", name: "North pump weekly service",
+                cadence: "0 8 * * 1", timezone: "UTC",
+                next_due_at: "2026-01-05T08:00:00Z", enabled: true,
+                last_completed_at: .Some("2025-12-29T08:12:00Z"),
+                paused_at: .None
+            },
+            "S2" => Schedule {
+                id: "S2", asset_id: "A1", name: "North legacy belt check",
+                cadence: "every:24h", timezone: "UTC",
+                next_due_at: "2026-01-01T00:00:00Z", enabled: false,
+                last_completed_at: .None, paused_at: .None
+            },
+            _ => { return .None }
+        },
+        "south" => match key {
+            "S1" => Schedule {
+                id: "S1", asset_id: "A1", name: "South fan monthly service",
+                cadence: "0 6 1 * *", timezone: "UTC",
+                next_due_at: "2026-02-01T06:00:00Z", enabled: true,
+                last_completed_at: .Some("2026-01-01T06:05:00Z"),
+                paused_at: .None
+            },
+            "S2" => Schedule {
+                id: "S2", asset_id: "A1", name: "South quarterly seal check",
+                cadence: "every:90d", timezone: "UTC",
+                next_due_at: "2026-03-01T00:00:00Z", enabled: true,
+                last_completed_at: .None,
+                paused_at: .Some("2026-01-15T00:00:00Z")
+            },
+            _ => { return .None }
+        },
+        _ => { return .None }
+    }
+    if !schedule_valid(schedule.clone()) { return .None }
+    .Some(schedule)
+}
+
+priv fn find(organization: str, key: str) -> Option<str> {
+    let .Some(schedule) = fixture(organization, key) else { return .None }
+    .Some(std.json.encode(Detail { data: schedule }))
+}
