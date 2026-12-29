@@ -1,0 +1,2439 @@
+namespace dispatch
+
+// Native tests for the removable dispatch board and technician availability
+// plugin. All fixtures and assertions use synthetic data only.
+
+priv fn at(text: str) -> i64 {
+    parse_utc(text) ?? 0
+}
+
+priv fn t_shift(weekday: u64, start_minute: u64, end_minute: u64) -> Shift {
+    Shift { weekday, start_minute, end_minute }
+}
+
+priv fn t_interval(start_text: str, end_text: str) -> TimeInterval {
+    TimeInterval { start: at(start_text), end: at(end_text) }
+}
+
+priv fn base_cert() -> Certification {
+    Certification {
+        code: "EPA608", expires_at: .Some(at("2027-01-01T00:00:00Z"))
+    }
+}
+
+priv fn base_tech() -> Technician {
+    Technician {
+        id: "T1",
+        organization: "north",
+        branch_id: "north-main",
+        display_name: "Nora North",
+        active: true,
+        timezone: "UTC",
+        service_types: ["hvac", "plumbing"],
+        territory_ids: ["north-metro"],
+        skills: ["diagnostics", "epa608"],
+        certifications: [base_cert()],
+        shifts: [t_shift(0, 480, 1020)],
+        blocks: [],
+        breaks: [],
+        calendars: [],
+        scheduled_minutes_week: 600,
+        max_weekly_minutes: 2400,
+        overtime_cap_minutes: 120,
+        base_node: "yard-n",
+        contact_phone: "555-010-1001",
+        contact_email: "nora.north@example.test",
+        internal_notes: "Synthetic private note",
+        prior_customer_ids: ["C1"],
+        prior_asset_ids: ["A1"]
+    }
+}
+
+priv fn base_visit() -> Visit {
+    Visit {
+        id: "V1",
+        organization: "north",
+        branch_id: "north-main",
+        customer_id: "C1",
+        asset_id: "A1",
+        service_type: "hvac",
+        territory_id: "north-metro",
+        required_skills: ["diagnostics"],
+        required_certifications: ["EPA608"],
+        site_node: "site-n1",
+        start: at("2026-01-05T09:00:00Z"),
+        end: at("2026-01-05T10:00:00Z"),
+        technician_id: .None,
+        status: .Scheduled,
+        parts_ready: true,
+        version: 1,
+        sla_deadline: .Some(at("2026-01-05T17:00:00Z"))
+    }
+}
+
+priv fn base_hold() -> Hold {
+    Hold {
+        id: "H1",
+        organization: "north",
+        branch_id: "north-main",
+        visit_id: "V1",
+        technician_id: "T1",
+        start: at("2026-01-05T09:00:00Z"),
+        end: at("2026-01-05T10:00:00Z"),
+        expires_at: at("2026-01-05T09:00:00Z"),
+        version: 1,
+        created_by: "dispatcher-n",
+        created_at: at("2026-01-05T08:00:00Z")
+    }
+}
+
+priv fn base_request() -> ServiceRequest {
+    ServiceRequest {
+        organization: "north",
+        branch_id: "north-main",
+        customer_id: "C1",
+        asset_id: "A1",
+        service_type: "hvac",
+        territory_id: "north-metro",
+        required_skills: ["diagnostics"],
+        required_certifications: ["EPA608"],
+        site_node: "site-n1",
+        window_start: at("2026-01-05T08:00:00Z"),
+        window_end: at("2026-01-05T17:00:00Z"),
+        duration_seconds: 3600,
+        parts_ready: true,
+        sla_deadline: .Some(at("2026-01-05T16:00:00Z")),
+        max_travel_minutes: 60,
+        allow_overtime: false
+    }
+}
+
+priv fn base_travel() -> Vec<TravelLeg> {
+    [
+        TravelLeg { from: "yard-n", to: "site-n1", minutes: 15 },
+        TravelLeg { from: "yard-n", to: "site-n2", minutes: 20 }
+    ]
+}
+
+priv fn base_state() -> DispatchState {
+    DispatchState {
+        organization: "north",
+        branch_id: "north-main",
+        version: 1,
+        visits: [base_visit()],
+        holds: [],
+        idempotency: [],
+        audit: [],
+        next_hold: 1
+    }
+}
+
+priv fn base_context() -> DispatchContext {
+    DispatchContext {
+        organization: "north",
+        branch_id: "north-main",
+        now: at("2026-01-05T08:00:00Z"),
+        technicians: [base_tech()],
+        travel: base_travel()
+    }
+}
+
+priv fn base_action() -> DispatchAction {
+    DispatchAction {
+        kind: .QuickAssign,
+        organization: "north",
+        branch_id: "north-main",
+        actor_id: "dispatcher-n",
+        actor_role: .Dispatcher,
+        visit_id: "V1",
+        technician_id: .Some("T1"),
+        start: .None,
+        end: .None,
+        hold_id: .None,
+        hold_expires_at: .None,
+        expected_version: 1,
+        idempotency_key: "act-1",
+        now: at("2026-01-05T08:00:00Z"),
+        allow_overtime: false,
+        approval: .None
+    }
+}
+
+priv fn base_approval() -> OverrideApproval {
+    OverrideApproval {
+        approval_id: "AP1",
+        organization: "north",
+        branch_id: "north-main",
+        visit_id: "V1",
+        technician_id: "T1",
+        action: .QuickAssign,
+        for_actor: "dispatcher-n",
+        reasons: [.OverlapVisit],
+        expected_version: 1,
+        issued_by: "manager-n",
+        issued_at: at("2026-01-05T07:30:00Z"),
+        expires_at: at("2026-01-05T10:00:00Z")
+    }
+}
+
+priv fn base_entry() -> DirectoryEntry {
+    DirectoryEntry {
+        id: "D1",
+        organization: "north",
+        branch_id: "north-main",
+        customer_id: "C1",
+        customer_name: "Acme Bakery",
+        customer_phone: "555-010-1234",
+        customer_email: "frontdesk@acme.test",
+        address: "12 Harbor Street",
+        asset_id: "A1",
+        asset_name: "Rooftop Unit",
+        asset_serial: "SN-7781",
+        service_type: "hvac",
+        assigned_technician_id: .Some("T1"),
+        internal_notes: "Gate code 4411 - private"
+    }
+}
+
+priv fn base_query() -> BoardQuery {
+    BoardQuery {
+        organization: "north",
+        branch_id: "north-main",
+        actor_id: "dispatcher-n",
+        role: .Dispatcher,
+        start: at("2026-01-05T08:00:00Z"),
+        end: at("2026-01-05T18:00:00Z"),
+        territory_id: .None,
+        service_type: .None,
+        required_skills: [],
+        limit: 8
+    }
+}
+
+priv fn expect_tech_err(result: Result<(), DispatchError>, expected: DispatchError) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_board_err(result: Result<Board, DispatchError>, expected: DispatchError) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_ranking_err(result: Result<Ranking, DispatchError>, expected: DispatchError) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_next_err(result: Result<Option<NextAvailable>, DispatchError>, expected: DispatchError) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn preview_error(result: Result<ConflictPreview, DispatchError>) -> DispatchError {
+    match result {
+        .Ok(_) => { assert false; return .InvalidAction },
+        .Err(error) => error
+    }
+}
+
+priv fn preview_ok(result: Result<ConflictPreview, DispatchError>) -> ConflictPreview {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(_) => {
+            assert false
+            ConflictPreview {
+                action: .QuickAssign, visit_id: "".clone(), technician_id: .None,
+                allowed: false, conflicts: [], override_required: [],
+                approval_valid: false, warnings: [], confirmation_ready: false
+            }
+        }
+    }
+}
+
+priv fn apply_error(result: Result<DispatchOutcome, DispatchFailure>) -> DispatchError {
+    match result {
+        .Ok(_) => { assert false; return .InvalidAction },
+        .Err(failure) => failure.error
+    }
+}
+
+priv fn apply_ok(result: Result<DispatchOutcome, DispatchFailure>) -> DispatchOutcome {
+    match result {
+        .Ok(outcome) => outcome.clone(),
+        .Err(_) => {
+            assert false
+            DispatchOutcome {
+                state: base_state(),
+                replayed: false,
+                summary: ActionSummary {
+                    kind: .QuickAssign, visit_id: "".clone(), technician_id: .None,
+                    hold_id: .None, start: 0, end: 0, record_version: 0, state_version: 0
+                },
+                audit: [],
+                confirmation: .None
+            }
+        }
+    }
+}
+
+priv fn result_count_items(result: Result<SearchResults, DispatchError>) -> SearchResults {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(_) => {
+            assert false
+            SearchResults {
+                organization: "".clone(), branch_id: "".clone(), role: .Dispatcher,
+                items: [], truncated: false, limit: 0
+            }
+        }
+    }
+}
+
+priv fn expect_search_err(result: Result<SearchResults, DispatchError>, expected: DispatchError) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn contains_reason(reasons: Vec<ReasonCode>, expected: ReasonCode) -> bool {
+    reasons.contains(expected)
+}
+
+test "dispatch binding matches manifest and passes SDK telemetry conformance" {
+    let b = binding()
+    let descriptor = b.expected
+    assert descriptor.id == "sip-dispatch"
+    assert descriptor.version == "0.1.0"
+    assert descriptor.sip_version == "0.1.0"
+    assert descriptor.plugin_type == "functional"
+    assert !descriptor.enabled_by_default
+    assert descriptor.permissions == ["dispatch:read"]
+    assert descriptor.capabilities == ["sip_dispatch_get"]
+    assert descriptor.dependencies.is_empty()
+    assert sdk.plugin_descriptor_valid(descriptor)
+    let report = sdk.check_conformance(b)
+    assert sdk.report_ok(report)
+    assert report.failed.is_empty()
+    assert report.passed.len() == 12
+    for name in [
+        "descriptor", "capability", "permissions", "dependencies", "lookup",
+        "telemetry_interface", "health", "errors", "logs", "metrics",
+        "traces", "audit"
+    ] {
+        assert report.passed.contains(name)
+    }
+    assert error_code(.TenantMismatch) == "tenant_mismatch"
+    assert error_code(.DoubleBooking) == "double_booking"
+    assert error_code(.StaleVersion) == "stale_version"
+    assert error_code(.HoldExpired) == "hold_expired"
+    assert role_wire(.Receptionist) == "receptionist"
+    assert parse_role("technician") == .Some(.Technician)
+    assert parse_role("owner") == .None
+    assert action_wire(.QuickAssign) == "quick_assign"
+    assert parse_action("reschedule") == .Some(.Reschedule)
+    assert visit_status_wire(.OnJob) == "on_job"
+    assert parse_visit_status("traveling") == .Some(.Traveling)
+    assert availability_wire(.UnknownBusy) == "unknown_busy"
+    assert board_view_wire(.Week) == "week"
+    assert reason_code(.MissingCertification) == "missing_certification"
+    assert reason_overridable(.MissingCertification)
+    assert !reason_overridable(.WindowTooShort)
+    assert !reason_overridable(.EarliestArrival)
+    assert reason_codes([.EarliestArrival, .Proximity]) == ["earliest_arrival", "proximity"]
+}
+
+test "synthetic B1 fixture isolates north and south and exposes board and availability" {
+    let lookup = binding().lookup
+    let .Some(north_raw) = lookup("north", "B1") else { assert false; return }
+    let .Some(north_again) = lookup("north", "B1") else { assert false; return }
+    let .Some(south_raw) = lookup("south", "B1") else { assert false; return }
+    assert north_raw == north_again
+    assert north_raw != south_raw
+    assert north_raw.contains("\"key\":\"B1\"")
+    assert north_raw.contains("\"organization\":\"north\"")
+    assert north_raw.contains("\"branch_id\":\"north-main\"")
+    assert north_raw.contains("\"view\":\"day\"")
+    assert north_raw.contains("\"role\":\"dispatcher\"")
+    assert north_raw.contains("\"state\":\"assigned\"")
+    assert north_raw.contains("\"state\":\"tentative\"")
+    assert north_raw.contains("\"state\":\"break\"")
+    assert north_raw.contains("\"state\":\"unknown_busy\"")
+    assert north_raw.contains("\"state\":\"unavailable\"")
+    assert north_raw.contains("\"available_seconds\":")
+    assert !north_raw.contains("south")
+    assert !north_raw.contains("Sofia South")
+    assert !north_raw.contains("555-010-1001")
+    assert !north_raw.contains("Synthetic north dispatch note")
+    let south_decoded = try std.json.decode<Detail>(south_raw.clone())
+    let .Ok(south_detail) = south_decoded else { assert false; return }
+    assert south_detail.data.organization == "south"
+    assert south_detail.data.branch_id == "south-main"
+    assert south_detail.data.board.entries.len() == 2
+    assert south_detail.data.availability.len() == 2
+    assert south_detail.data.availability[0].technician_id == "T1"
+    assert south_detail.data.availability[1].technician_id == "T2"
+    assert south_detail.data.board.entries[0].display_name == "Sofia South"
+    for entry in south_detail.data.board.entries {
+        assert entry.state != ""
+        assert entry.segments.len() > 0
+    }
+    let .Some(week_raw) = lookup("north", "B2") else { assert false; return }
+    assert week_raw.contains("\"key\":\"B2\"")
+    assert week_raw.contains("\"view\":\"week\"")
+    assert lookup("north", "B9").is_none()
+    assert lookup("east", "B1").is_none()
+    assert lookup("", "B1").is_none()
+    assert lookup("north", "").is_none()
+    let snapshot = fixture_snapshot("north", "B1")
+    assert snapshot.is_some()
+    let snapshot_again = fixture_snapshot("north", "B1")
+    assert snapshot == snapshot_again
+    assert fixture_snapshot("north", "B3").is_none()
+    assert fixture_snapshot("east", "B1").is_none()
+    assert fixture_travel().len() == 6
+}
+
+test "timestamps, timezones, DST and shift conversion are deterministic" {
+    let noon = at("2026-01-05T12:00:00Z")
+    assert format_utc(noon) == .Some("2026-01-05T12:00:00Z")
+    assert parse_utc("2026-01-05T12:00:00Z") == .Some(noon)
+    assert parse_utc("2026-01-05T12:00:00+00:00").is_none()
+    assert parse_utc("2026-01-05T12:00:00.000Z").is_none()
+    assert parse_utc("2026-01-05T12:00:00").is_none()
+    assert parse_utc("not-a-time").is_none()
+    assert parse_utc("1999-12-31T23:59:59Z").is_none()
+    assert parse_utc("2100-01-01T00:00:01Z").is_none()
+    assert format_utc(0).is_none()
+    assert timestamp_valid(noon)
+    assert !timestamp_valid(0)
+    assert zone_offset_minutes("UTC", noon) == .Some(0)
+    assert zone_offset_minutes("America/New_York", noon) == .Some(-300)
+    assert zone_offset_minutes("America/New_York", at("2026-07-06T12:00:00Z")) == .Some(-240)
+    assert zone_offset_minutes("America/Chicago", noon) == .Some(-360)
+    assert zone_offset_minutes("America/Denver", noon) == .Some(-420)
+    assert zone_offset_minutes("America/Los_Angeles", noon) == .Some(-480)
+    assert zone_offset_minutes("Europe/London", noon) == .Some(0)
+    assert zone_offset_minutes("Europe/London", at("2026-07-06T12:00:00Z")) == .Some(60)
+    assert zone_offset_minutes("Europe/Berlin", noon) == .Some(60)
+    assert zone_offset_minutes("Europe/Berlin", at("2026-07-06T12:00:00Z")) == .Some(120)
+    assert zone_offset_minutes("Asia/Tokyo", noon) == .Some(540)
+    assert zone_offset_minutes("Australia/Sydney", noon) == .Some(660)
+    assert zone_offset_minutes("Australia/Sydney", at("2026-07-06T12:00:00Z")) == .Some(600)
+    assert zone_offset_minutes("Mars/Base", noon).is_none()
+    assert timezone_valid("America/New_York")
+    assert !timezone_valid("Mars/Base")
+    assert !timezone_valid("")
+    let local_ny = at("2026-01-05T08:00:00Z")
+    assert local_to_utc("America/New_York", local_ny) == .Some(at("2026-01-05T13:00:00Z"))
+    let local_ny_summer = at("2026-07-06T08:00:00Z")
+    assert local_to_utc("America/New_York", local_ny_summer) == .Some(at("2026-07-06T12:00:00Z"))
+    assert local_to_utc("UTC", local_ny) == .Some(local_ny)
+    assert local_to_utc("Mars/Base", local_ny).is_none()
+
+    let tech = base_tech()
+    assert outside_shift_minutes(tech, at("2026-01-05T08:00:00Z"),
+        at("2026-01-05T09:00:00Z")) == 0
+    assert outside_shift_minutes(tech, at("2026-01-05T07:00:00Z"),
+        at("2026-01-05T09:00:00Z")) == 60
+    assert outside_shift_minutes(tech, at("2026-01-05T16:00:00Z"),
+        at("2026-01-05T18:00:00Z")) == 60
+    assert outside_shift_minutes(tech, at("2026-01-06T08:00:00Z"),
+        at("2026-01-06T09:00:00Z")) == 60
+    let shifts = shift_intervals(tech, at("2026-01-05T00:00:00Z"),
+        at("2026-01-06T00:00:00Z"))
+    assert shifts.len() == 1
+    assert shifts[0].start == at("2026-01-05T08:00:00Z") && shifts[0].end == at("2026-01-05T17:00:00Z")
+    let ny_tech = base_tech()
+    ny_tech.timezone = "America/New_York"
+    let ny_shifts = shift_intervals(ny_tech, at("2026-01-05T00:00:00Z"),
+        at("2026-01-06T00:00:00Z"))
+    assert ny_shifts.len() == 1
+    assert ny_shifts[0].start == at("2026-01-05T13:00:00Z")
+    assert ny_shifts[0].end == at("2026-01-05T22:00:00Z")
+    assert outside_shift_minutes(ny_tech, at("2026-01-05T12:00:00Z"),
+        at("2026-01-05T13:00:00Z")) == 60
+    assert outside_shift_minutes(ny_tech, at("2026-01-05T13:00:00Z"),
+        at("2026-01-05T14:00:00Z")) == 0
+    assert overlap(0, 10, 9, 20)
+    assert !overlap(0, 10, 10, 20)
+    assert !overlap(0, 10, -10, 0)
+}
+
+test "technician validation rejects malformed availability inputs" {
+    assert technician_valid(base_tech())
+    let t = base_tech()
+    t.id = "bad id"
+    expect_tech_err(validate_technician(t), .InvalidIdentifier)
+    let t = base_tech()
+    t.organization = "bad org"
+    expect_tech_err(validate_technician(t), .InvalidOrganization)
+    let t = base_tech()
+    t.branch_id = ""
+    expect_tech_err(validate_technician(t), .InvalidBranch)
+    let t = base_tech()
+    t.display_name = " "
+    expect_tech_err(validate_technician(t), .InvalidName)
+    let t = base_tech()
+    t.timezone = "Mars/Base"
+    expect_tech_err(validate_technician(t), .InvalidTimezone)
+    let t = base_tech()
+    t.service_types = []
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    let t = base_tech()
+    t.service_types = ["hvac", "hvac"]
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    let t = base_tech()
+    t.territory_ids = []
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    let t = base_tech()
+    t.skills = ["epa608", "epa608"]
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    let t = base_tech()
+    t.skills = ["bad skill"]
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    let t = base_tech()
+    t.certifications = [base_cert(), base_cert()]
+    expect_tech_err(validate_technician(t), .InvalidCertification)
+    let t = base_tech()
+    t.certifications = [Certification { code: "EPA608", expires_at: .Some(0) }]
+    expect_tech_err(validate_technician(t), .InvalidCertification)
+    let t = base_tech()
+    t.certifications = [Certification { code: "bad code", expires_at: .None }]
+    expect_tech_err(validate_technician(t), .InvalidCertification)
+    let t = base_tech()
+    t.shifts = []
+    expect_tech_err(validate_technician(t), .InvalidShift)
+    let t = base_tech()
+    t.shifts = [t_shift(7, 480, 1020)]
+    expect_tech_err(validate_technician(t), .InvalidShift)
+    let t = base_tech()
+    t.shifts = [t_shift(0, 600, 600)]
+    expect_tech_err(validate_technician(t), .InvalidShift)
+    let t = base_tech()
+    t.shifts = [t_shift(0, 480, 1020), t_shift(0, 540, 660)]
+    expect_tech_err(validate_technician(t), .InvalidShift)
+    let t = base_tech()
+    t.shifts = [t_shift(0, 480, 1441)]
+    expect_tech_err(validate_technician(t), .InvalidShift)
+    let t = base_tech()
+    t.blocks = [Block {
+        id: "P1", kind: .Pto,
+        interval: t_interval("2026-01-05T10:00:00Z", "2026-01-05T09:00:00Z"),
+        reason_code: "vacation"
+    }]
+    expect_tech_err(validate_technician(t), .InvalidInterval)
+    let t = base_tech()
+    t.blocks = [Block {
+        id: "P1", kind: .Pto,
+        interval: t_interval("2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"),
+        reason_code: "vacation"
+    }, Block {
+        id: "P1", kind: .Blackout,
+        interval: t_interval("2026-01-05T11:00:00Z", "2026-01-05T12:00:00Z"),
+        reason_code: "training"
+    }]
+    expect_tech_err(validate_technician(t), .InvalidInterval)
+    let t = base_tech()
+    t.breaks = [t_interval("2026-01-05T12:00:00Z", "2026-01-05T12:00:00Z")]
+    expect_tech_err(validate_technician(t), .InvalidInterval)
+    let t = base_tech()
+    t.calendars = [CalendarFeed {
+        source: "outlook", fetched_at: at("2026-01-05T08:00:00Z"),
+        stale_after_seconds: 0, intervals: []
+    }]
+    expect_tech_err(validate_technician(t), .InvalidCalendar)
+    let t = base_tech()
+    t.calendars = [CalendarFeed {
+        source: "outlook", fetched_at: at("2026-01-05T08:00:00Z"),
+        stale_after_seconds: 3600, intervals: []
+    }, CalendarFeed {
+        source: "outlook", fetched_at: at("2026-01-05T08:00:00Z"),
+        stale_after_seconds: 3600, intervals: []
+    }]
+    expect_tech_err(validate_technician(t), .InvalidCalendar)
+    let t = base_tech()
+    t.calendars = [CalendarFeed {
+        source: "outlook", fetched_at: at("2026-01-05T08:00:00Z"),
+        stale_after_seconds: 3600,
+        intervals: [FreeBusy {
+            start: at("2026-01-05T10:00:00Z"), end: at("2026-01-05T09:00:00Z"), kind: .Busy
+        }]
+    }]
+    expect_tech_err(validate_technician(t), .InvalidCalendar)
+    let t = base_tech()
+    t.max_weekly_minutes = 0
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    let t = base_tech()
+    t.max_weekly_minutes = 10081
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    let t = base_tech()
+    t.overtime_cap_minutes = 1441
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    let t = base_tech()
+    t.base_node = "bad node"
+    expect_tech_err(validate_technician(t), .InvalidIdentifier)
+    let t = base_tech()
+    t.contact_phone = "abc"
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    let t = base_tech()
+    t.contact_email = "not-an-email"
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    let t = base_tech()
+    t.internal_notes = "line\u{0001}break"
+    expect_tech_err(validate_technician(t), .InvalidName)
+    let t = base_tech()
+    t.prior_customer_ids = ["C1", "C1"]
+    expect_tech_err(validate_technician(t), .InvalidTechnician)
+    assert error_code(.InvalidShift) == "invalid_shift"
+    assert error_code(.InvalidCalendar) == "invalid_calendar"
+    assert error_code(.InvalidCertification) == "invalid_certification"
+    assert calendar_kind_wire(.Busy) == "busy"
+    assert block_kind_wire(.Blackout) == "blackout"
+    assert token_valid("north-main_1")
+    assert !token_valid("")
+    assert !token_valid("has space")
+    assert token_list_valid(["a", "b"], 2, false)
+    assert !token_list_valid(["a", "a"], 2, false)
+    assert !token_list_valid([], 2, false)
+}
+
+priv fn fresh_feed(start_text: str, end_text: str) -> CalendarFeed {
+    CalendarFeed {
+        source: "outlook",
+        fetched_at: at("2026-01-05T08:00:00Z"),
+        stale_after_seconds: 3600,
+        intervals: [FreeBusy {
+            start: at(start_text), end: at(end_text), kind: .Busy
+        }]
+    }
+}
+
+test "availability states cover shifts, PTO, breaks, holds, visits and calendar freshness" {
+    let tech = base_tech()
+    let now = at("2026-01-05T08:00:00Z")
+    let empty_visits: Vec<Visit> = []
+    let empty_holds: Vec<Hold> = []
+    let at_nine = at("2026-01-05T09:00:00Z")
+    assert availability_at(tech, empty_visits, empty_holds, now, at_nine) == .Available
+    assert availability_reason_at(tech, empty_visits, empty_holds, now, at_nine).is_none()
+    assert availability_at(tech, empty_visits, empty_holds, now,
+        at("2026-01-05T07:00:00Z")) == .OffShift
+    assert availability_reason_at(tech, empty_visits, empty_holds, now,
+        at("2026-01-05T07:00:00Z")) == .Some(.OffShift)
+
+    let inactive = base_tech()
+    inactive.active = false
+    assert availability_at(inactive, empty_visits, empty_holds, now, at_nine) == .Unavailable
+    assert availability_reason_at(inactive, empty_visits, empty_holds, now, at_nine) == .Some(.InactiveTechnician)
+
+    let pto = base_tech()
+    pto.blocks = [Block {
+        id: "P1", kind: .Pto,
+        interval: t_interval("2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"),
+        reason_code: "vacation"
+    }]
+    assert availability_at(pto, empty_visits, empty_holds, now, at_nine) == .Unavailable
+    assert availability_reason_at(pto, empty_visits, empty_holds, now, at_nine) == .Some(.Pto)
+
+    let blackout = base_tech()
+    blackout.blocks = [Block {
+        id: "B1", kind: .Blackout,
+        interval: t_interval("2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"),
+        reason_code: "training"
+    }]
+    assert availability_at(blackout, empty_visits, empty_holds, now, at_nine) == .Unavailable
+    assert availability_reason_at(blackout, empty_visits, empty_holds, now, at_nine) == .Some(.Blackout)
+
+    let on_break = base_tech()
+    on_break.breaks = [t_interval("2026-01-05T09:00:00Z", "2026-01-05T09:30:00Z")]
+    assert availability_at(on_break, empty_visits, empty_holds, now, at_nine) == .Break
+    assert availability_reason_at(on_break, empty_visits, empty_holds, now, at_nine) == .Some(.Break)
+
+    let scheduled = base_visit()
+    scheduled.technician_id = .Some("T1")
+    assert availability_at(tech, [scheduled.clone()], empty_holds, now, at_nine) == .Assigned
+    let traveling = scheduled.clone()
+    traveling.status = .Traveling
+    assert availability_at(tech, [traveling], empty_holds, now, at_nine) == .Traveling
+    let on_job = scheduled.clone()
+    on_job.status = .OnJob
+    assert availability_at(tech, [on_job], empty_holds, now, at_nine) == .OnJob
+    let complete = scheduled.clone()
+    complete.status = .Complete
+    assert availability_at(tech, [complete], empty_holds, now, at_nine) == .Available
+    let cancelled = scheduled.clone()
+    cancelled.status = .Cancelled
+    assert availability_at(tech, [cancelled], empty_holds, now, at_nine) == .Available
+
+    let late_visit = base_visit()
+    late_visit.technician_id = .Some("T1")
+    late_visit.start = at("2026-01-05T18:00:00Z")
+    late_visit.end = at("2026-01-05T19:00:00Z")
+    assert availability_at(tech, [late_visit.clone()], empty_holds, now,
+        at("2026-01-05T18:30:00Z")) == .Overtime
+    assert availability_reason_at(tech, [late_visit], empty_holds, now,
+        at("2026-01-05T18:30:00Z")) == .Some(.Overtime)
+
+    let hold = base_hold()
+    hold.expires_at = at("2026-01-05T09:00:00Z")
+    assert availability_at(tech, empty_visits, [hold.clone()], now, at_nine) == .Tentative
+    assert availability_reason_at(tech, empty_visits, [hold.clone()], now, at_nine) == .Some(.Hold)
+    let expired_hold = base_hold()
+    expired_hold.expires_at = now
+    assert availability_at(tech, empty_visits, [expired_hold.clone()], now, at_nine) == .Available
+    assert active_holds([expired_hold.clone(), hold.clone()], now).len() == 1
+
+    let fresh = base_tech()
+    fresh.calendars = [fresh_feed("2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z")]
+    assert availability_at(fresh, empty_visits, empty_holds, now, at_nine) == .UnknownBusy
+    assert availability_reason_at(fresh, empty_visits, empty_holds, now, at_nine) == .Some(.CalendarBusy)
+    assert calendar_fresh(fresh_feed("2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"), now)
+    assert calendar_fresh(fresh_feed("2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"), at("2026-01-05T09:00:00Z"))
+    assert !calendar_fresh(fresh_feed("2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"), at("2026-01-05T09:00:01Z"))
+    assert !calendar_fresh(fresh_feed("2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"), at("2026-01-05T07:59:59Z"))
+
+    let stale = base_tech()
+    stale.calendars = [CalendarFeed {
+        source: "google",
+        fetched_at: at("2026-01-05T06:00:00Z"),
+        stale_after_seconds: 3600,
+        intervals: [FreeBusy {
+            start: at("2026-01-05T09:00:00Z"), end: at("2026-01-05T10:00:00Z"), kind: .Tentative
+        }]
+    }]
+    assert availability_at(stale, empty_visits, empty_holds, now, at_nine) == .UnknownBusy
+    assert availability_reason_at(stale, [], [], now, at_nine) == .Some(.CalendarStale)
+}
+
+test "board query projects day and week views with deterministic bounded segments" {
+    let t1 = base_tech()
+    t1.breaks = [t_interval("2026-01-05T12:00:00Z", "2026-01-05T12:30:00Z")]
+    t1.calendars = [fresh_feed("2026-01-05T10:30:00Z", "2026-01-05T11:00:00Z")]
+    let t2 = base_tech()
+    t2.id = "T2"
+    t2.display_name = "Nate North"
+    t2.territory_ids = ["north-west"]
+    t2.service_types = ["hvac"]
+    t2.skills = ["diagnostics"]
+    t2.shifts = [t_shift(0, 540, 1080)]
+    t2.scheduled_minutes_week = 1500
+    t2.contact_phone = "555-010-1002"
+    t2.contact_email = "nate.north@example.test"
+    t2.internal_notes = "Second private note"
+    t2.blocks = [Block {
+        id: "P2", kind: .Pto,
+        interval: t_interval("2026-01-05T14:00:00Z", "2026-01-05T15:00:00Z"),
+        reason_code: "vacation"
+    }]
+    t2.calendars = [fresh_feed("2026-01-05T11:00:00Z", "2026-01-05T12:00:00Z")]
+    let v1 = base_visit()
+    v1.technician_id = .Some("T1")
+    let v2 = base_visit()
+    v2.id = "V2"
+    v2.technician_id = .Some("T2")
+    v2.start = at("2026-01-05T12:00:00Z")
+    v2.end = at("2026-01-05T13:00:00Z")
+    v2.status = .Traveling
+    let hold = base_hold()
+    hold.visit_id = "V3"
+    hold.technician_id = "T2"
+    hold.start = at("2026-01-05T10:00:00Z")
+    hold.end = at("2026-01-05T11:00:00Z")
+    hold.expires_at = at("2026-01-05T10:00:00Z")
+    let now = at("2026-01-05T09:00:00Z")
+    let query = base_query()
+    let board = match board_query(query, [t1.clone(), t2.clone()], [v1.clone(), v2.clone()], [hold.clone()], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert board.organization == "north" && board.branch_id == "north-main"
+    assert board.view == .Day
+    assert board.role == .Dispatcher
+    assert board.entries.len() == 2
+    assert board.entries[0].technician_id == "T1"
+    assert board.entries[1].technician_id == "T2"
+    let e1 = board.entries[0].clone()
+    assert e1.state == .Assigned
+    assert e1.assigned_minutes == 60
+    assert e1.overtime_minutes == 0
+    assert e1.available_seconds > 0 && e1.available_seconds < 36000
+    assert e1.workload_percent == .Some(25)
+    assert e1.contact_phone == .Some("555-010-1001")
+    assert e1.contact_email == .Some("nora.north@example.test")
+    assert e1.internal_notes == .Some("Synthetic private note")
+    assert e1.calendar_sources == ["outlook"]
+    assert e1.certifications.len() == 1
+    assert e1.certifications[0] == "EPA608:2027-01-01T00:00:00Z"
+    let total: i64 = 0
+    let expected_available: u64 = 0
+    let prev_end = at("2026-01-05T08:00:00Z")
+    for segment in e1.segments.clone() {
+        assert segment.end > segment.start
+        assert segment.start == prev_end
+        prev_end = segment.end
+        total += segment.end - segment.start
+        if segment.state == .Available { expected_available += (segment.end - segment.start).to_u64() }
+    }
+    assert prev_end == at("2026-01-05T18:00:00Z")
+    assert total == 36000
+    assert e1.available_seconds == expected_available
+    let has_break = false
+    let has_unknown = false
+    for segment in e1.segments.clone() {
+        if segment.state == .Break { has_break = true }
+        if segment.state == .UnknownBusy { has_unknown = true }
+    }
+    assert has_break && has_unknown
+    assert e1.visits.len() == 1 && e1.visits[0].visit_id == "V1"
+    let e2 = board.entries[1].clone()
+    assert e2.state == .Available
+    assert e2.visits.len() == 1 && e2.visits[0].visit_id == "V2" && e2.visits[0].status == .Traveling
+    let has_tentative = false
+    let has_pto = false
+    let has_traveling = false
+    let has_t2_calendar = false
+    for segment in e2.segments.clone() {
+        if segment.state == .Tentative { has_tentative = true }
+        if segment.state == .Unavailable && segment.reason == .Some(.Pto) { has_pto = true }
+        if segment.state == .Traveling { has_traveling = true }
+        if segment.state == .UnknownBusy { has_t2_calendar = true }
+    }
+    assert has_tentative && has_pto && has_traveling && has_t2_calendar
+
+    let week = base_query()
+    week.start = at("2026-01-05T00:00:00Z")
+    week.end = at("2026-01-12T00:00:00Z")
+    let week_board = match board_query(week, [t1.clone(), t2.clone()], [v1.clone(), v2.clone()], [hold.clone()], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert week_board.view == .Week
+    assert week_board.entries.len() == 2
+
+    let one = base_query()
+    one.limit = 1
+    let limited = match board_query(one, [t1.clone(), t2.clone()], [v1.clone(), v2.clone()], [hold.clone()], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert limited.entries.len() == 1 && limited.truncated
+    assert limited.entries[0].technician_id == "T1"
+
+    let west = base_query()
+    west.territory_id = .Some("north-west")
+    let west_board = match board_query(west, [t1.clone(), t2.clone()], [v1.clone(), v2.clone()], [hold.clone()], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert west_board.entries.len() == 1 && west_board.entries[0].technician_id == "T2"
+
+    let plumbing = base_query()
+    plumbing.service_type = .Some("plumbing")
+    let plumb_board = match board_query(plumbing, [t1.clone(), t2.clone()], [v1.clone(), v2.clone()], [hold.clone()], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert plumb_board.entries.len() == 1 && plumb_board.entries[0].technician_id == "T1"
+
+    let skill = base_query()
+    skill.required_skills = ["epa608"]
+    let skill_board = match board_query(skill, [t1.clone(), t2.clone()], [v1.clone(), v2.clone()], [hold.clone()], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert skill_board.entries.len() == 1 && skill_board.entries[0].technician_id == "T1"
+
+    let t3 = base_tech()
+    t3.id = "T3"
+    t3.display_name = "West Tech"
+    t3.branch_id = "north-west"
+    t3.territory_ids = ["north-west"]
+    let t4 = base_tech()
+    t4.id = "T4"
+    t4.organization = "south"
+    t4.display_name = "South Invader"
+    let west_branch = base_query()
+    west_branch.branch_id = "north-west"
+    let west_branch_board = match board_query(west_branch, [t1.clone(), t2.clone(), t3.clone(), t4.clone()], [], [], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert west_branch_board.entries.len() == 1
+    assert west_branch_board.entries[0].technician_id == "T3"
+    let south = base_query()
+    south.organization = "south"
+    south.actor_id = "dispatcher-s"
+    let south_board = match board_query(south, [t1.clone(), t2.clone(), t3.clone(), t4.clone()], [], [], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert south_board.entries.len() == 1 && south_board.entries[0].technician_id == "T4"
+    assert south_board.entries[0].display_name == "South Invader"
+
+    let role_rec = base_query()
+    role_rec.role = .Receptionist
+    role_rec.actor_id = "receptionist-n"
+    let rec_board = match board_query(role_rec, [t1.clone(), t2.clone()], [v1.clone(), v2.clone()], [hold.clone()], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    let rec1 = rec_board.entries[0].clone()
+    assert rec1.contact_phone == .Some("***-***-1001")
+    assert rec1.contact_email == .Some("n***@example.test")
+    assert rec1.internal_notes.is_none()
+    assert rec1.calendar_sources.is_empty()
+    assert rec1.certifications == ["EPA608"]
+    assert rec1.workload_percent.is_none()
+
+    let role_tech = base_query()
+    role_tech.role = .Technician
+    role_tech.actor_id = "T1"
+    let tech_board = match board_query(role_tech, [t1.clone(), t2.clone()], [v1.clone(), v2.clone()], [hold.clone()], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert tech_board.entries.len() == 1
+    let own = tech_board.entries[0].clone()
+    assert own.technician_id == "T1"
+    assert own.contact_phone.is_none() && own.contact_email.is_none()
+    assert own.internal_notes.is_none()
+    assert own.calendar_sources.is_empty()
+    assert own.workload_percent.is_none()
+    assert own.visits.len() == 1 && own.visits[0].visit_id == "V1"
+
+    let role_other = base_query()
+    role_other.role = .Technician
+    role_other.actor_id = "T9"
+    let no_board = match board_query(role_other, [t1.clone(), t2.clone()], [v1.clone(), v2.clone()], [hold.clone()], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    assert no_board.entries.is_empty()
+
+    let bad_window = base_query()
+    bad_window.end = at("2026-01-13T08:00:00Z")
+    expect_board_err(board_query(bad_window, [t1.clone()], [], [], now), .WindowTooLarge)
+    let short = base_query()
+    short.end = at("2026-01-05T08:10:00Z")
+    expect_board_err(board_query(short, [t1.clone()], [], [], now), .WindowTooSmall)
+    let inverted = base_query()
+    inverted.end = inverted.start
+    expect_board_err(board_query(inverted, [t1.clone()], [], [], now), .InvalidWindow)
+    let no_limit = base_query()
+    no_limit.limit = 0
+    expect_board_err(board_query(no_limit, [t1.clone()], [], [], now), .InvalidLimit)
+    let big_limit = base_query()
+    big_limit.limit = 65
+    expect_board_err(board_query(big_limit, [t1.clone()], [], [], now), .InvalidLimit)
+    let bad_org = base_query()
+    bad_org.organization = "bad org"
+    expect_board_err(board_query(bad_org, [t1.clone()], [], [], now), .InvalidOrganization)
+    let bad_branch = base_query()
+    bad_branch.branch_id = ""
+    expect_board_err(board_query(bad_branch, [t1.clone()], [], [], now), .InvalidBranch)
+    let bad_actor = base_query()
+    bad_actor.actor_id = "bad actor"
+    expect_board_err(board_query(bad_actor, [t1.clone()], [], [], now), .InvalidIdentifier)
+    expect_board_err(board_query(base_query(), [t1.clone()], [], [], 0), .InvalidTimestamp)
+    let many: Vec<Technician> = []
+    for _ in 0..65 { many.push(base_tech()) }
+    expect_board_err(board_query(base_query(), many, [], [], now), .TooMany)
+}
+
+priv fn expect_request_err(result: Result<(), DispatchError>, expected: DispatchError) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn ranking_ok(result: Result<Ranking, DispatchError>) -> Ranking {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(_) => {
+            assert false
+            Ranking {
+                organization: "".clone(), branch_id: "".clone(),
+                window_start: 0, window_end: 0, eligible_count: 0, candidates: []
+            }
+        }
+    }
+}
+
+priv fn first_candidate(ranking: Ranking) -> CandidateEvaluation {
+    if ranking.candidates.is_empty() {
+        assert false
+        return CandidateEvaluation {
+            technician_id: "".clone(), display_name: "".clone(), eligible: false,
+            score: 0, arrival_start: .None, arrival_end: .None, travel_minutes: 0,
+            workload_minutes_after: 0, overtime_minutes: 0, reasons: []
+        }
+    }
+    ranking.candidates[0].clone()
+}
+
+test "service request validation rejects malformed fit inputs" {
+    assert service_request_valid(base_request())
+    let r = base_request()
+    r.organization = "bad org"
+    expect_request_err(validate_service_request(r), .InvalidOrganization)
+    let r = base_request()
+    r.branch_id = ""
+    expect_request_err(validate_service_request(r), .InvalidBranch)
+    let r = base_request()
+    r.customer_id = "bad id"
+    expect_request_err(validate_service_request(r), .InvalidIdentifier)
+    let r = base_request()
+    r.service_type = "bad type"
+    expect_request_err(validate_service_request(r), .InvalidIdentifier)
+    let r = base_request()
+    r.required_skills = ["diagnostics", "diagnostics"]
+    expect_request_err(validate_service_request(r), .InvalidIdentifier)
+    let r = base_request()
+    r.required_certifications = ["bad cert"]
+    expect_request_err(validate_service_request(r), .InvalidIdentifier)
+    let r = base_request()
+    r.window_end = r.window_start
+    expect_request_err(validate_service_request(r), .InvalidWindow)
+    let r = base_request()
+    r.window_start = 0
+    expect_request_err(validate_service_request(r), .InvalidTimestamp)
+    let r = base_request()
+    r.duration_seconds = 0
+    expect_request_err(validate_service_request(r), .InvalidRequest)
+    let r = base_request()
+    r.duration_seconds = 43201
+    expect_request_err(validate_service_request(r), .InvalidRequest)
+    let r = base_request()
+    r.max_travel_minutes = 241
+    expect_request_err(validate_service_request(r), .InvalidRequest)
+    let r = base_request()
+    r.sla_deadline = .Some(0)
+    expect_request_err(validate_service_request(r), .InvalidTimestamp)
+    let r = base_request()
+    r.site_node = ""
+    expect_request_err(validate_service_request(r), .InvalidIdentifier)
+
+    let now = at("2026-01-05T08:00:00Z")
+    let r = base_request()
+    r.organization = "bad org"
+    expect_ranking_err(rank_candidates(r, [base_tech()], [], [], base_travel(), now), .InvalidOrganization)
+    let wide = base_request()
+    wide.window_end = at("2026-01-20T08:00:00Z")
+    expect_ranking_err(rank_candidates(wide, [base_tech()], [], [], base_travel(), now), .WindowTooLarge)
+    let bad_leg = TravelLeg { from: "yard-n", to: "site-n1", minutes: 241 }
+    expect_ranking_err(rank_candidates(base_request(), [base_tech()], [], [], [bad_leg], now), .InvalidRequest)
+    expect_ranking_err(rank_candidates(base_request(), [base_tech()], [], [], base_travel(), 0), .InvalidTimestamp)
+}
+
+test "candidate fit explains hard constraints deterministically" {
+    let now = at("2026-01-05T08:00:00Z")
+    let request = base_request()
+    let base_rank = ranking_ok(rank_candidates(request, [base_tech()], [], [], base_travel(), now))
+    assert base_rank.eligible_count == 1
+    let base_eval = first_candidate(base_rank)
+    assert base_eval.eligible
+    assert base_eval.arrival_start == .Some(at("2026-01-05T08:15:00Z"))
+    assert base_eval.arrival_end == .Some(at("2026-01-05T09:15:00Z"))
+    assert base_eval.travel_minutes == 15
+    assert base_eval.workload_minutes_after == 675
+    assert base_eval.overtime_minutes == 0
+    assert base_eval.score > 0
+    assert contains_reason(base_eval.reasons, .EarliestArrival)
+    assert contains_reason(base_eval.reasons, .LowWorkload)
+    assert contains_reason(base_eval.reasons, .ContinuityCustomer)
+    assert contains_reason(base_eval.reasons, .ContinuityAsset)
+    assert contains_reason(base_eval.reasons, .Proximity)
+    assert !contains_reason(base_eval.reasons, .OvertimePenalty)
+
+    let inactive = base_tech()
+    inactive.active = false
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        request, [inactive], [], [], base_travel(), now)))
+    assert !evaluated.eligible
+    assert evaluated.reasons.contains(.InactiveTechnician)
+
+    let territory = base_tech()
+    territory.territory_ids = ["north-west"]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        request, [territory], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.OutOfTerritory)
+
+    let service = base_tech()
+    service.service_types = ["plumbing"]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        request, [service], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.ServiceTypeUnsupported)
+
+    let skill_request = base_request()
+    skill_request.required_skills = ["brazing"]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        skill_request, [base_tech()], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.MissingSkill)
+
+    let cert_request = base_request()
+    cert_request.required_certifications = ["OSHA30"]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        cert_request, [base_tech()], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.MissingCertification)
+
+    let expired = base_tech()
+    expired.certifications = [Certification {
+        code: "EPA608", expires_at: .Some(at("2026-01-05T07:00:00Z"))
+    }]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        request, [expired], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.CertificationExpired)
+
+    let parts = base_request()
+    parts.parts_ready = false
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        parts, [base_tech()], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.PartsNotReady)
+
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        request, [base_tech()], [], [], [], now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.TravelInfeasible)
+    let slow = TravelLeg { from: "yard-n", to: "site-n1", minutes: 61 }
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        request, [base_tech()], [], [], [slow], now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.TravelInfeasible)
+
+    let off_shift = base_tech()
+    off_shift.shifts = [t_shift(1, 480, 1020)]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        request, [off_shift], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.OffShift)
+
+    let pto = base_tech()
+    pto.shifts = [t_shift(0, 420, 1080)]
+    pto.blocks = [Block {
+        id: "P1", kind: .Pto,
+        interval: t_interval("2026-01-05T08:00:00Z", "2026-01-05T17:00:00Z"),
+        reason_code: "vacation"
+    }]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        request, [pto], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.Pto)
+
+    let blackout = base_tech()
+    blackout.shifts = [t_shift(0, 420, 1080)]
+    blackout.blocks = [Block {
+        id: "B1", kind: .Blackout,
+        interval: t_interval("2026-01-05T08:00:00Z", "2026-01-05T17:00:00Z"),
+        reason_code: "training"
+    }]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        request, [blackout], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.Blackout)
+
+    let on_break = base_tech()
+    on_break.shifts = [t_shift(0, 420, 1080)]
+    on_break.breaks = [t_interval("2026-01-05T08:00:00Z", "2026-01-05T17:00:00Z")]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        request, [on_break], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.Break)
+
+    let short_request = base_request()
+    short_request.window_end = at("2026-01-05T11:00:00Z")
+    let shift_long = base_tech()
+    shift_long.shifts = [t_shift(0, 420, 1080)]
+    let busy_visit = base_visit()
+    busy_visit.technician_id = .Some("T1")
+    busy_visit.start = at("2026-01-05T08:30:00Z")
+    busy_visit.end = at("2026-01-05T10:00:00Z")
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        short_request, [shift_long.clone()], [busy_visit.clone()], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.OverlapVisit)
+
+    let hold = base_hold()
+    hold.visit_id = "V2"
+    hold.technician_id = "T1"
+    hold.start = at("2026-01-05T08:30:00Z")
+    hold.end = at("2026-01-05T10:00:00Z")
+    hold.expires_at = at("2026-01-05T09:00:00Z")
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        short_request, [shift_long.clone()], [], [hold.clone()], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.OverlapHold)
+    let expired_hold = hold.clone()
+    expired_hold.expires_at = now
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        short_request, [shift_long.clone()], [], [expired_hold], base_travel(), now)))
+    assert evaluated.eligible
+
+    let busy_cal = base_tech()
+    busy_cal.shifts = [t_shift(0, 420, 1080)]
+    busy_cal.calendars = [CalendarFeed {
+        source: "outlook",
+        fetched_at: at("2026-01-05T07:30:00Z"),
+        stale_after_seconds: 3600,
+        intervals: [FreeBusy {
+            start: at("2026-01-05T08:30:00Z"), end: at("2026-01-05T10:00:00Z"), kind: .Busy
+        }]
+    }]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        short_request, [busy_cal.clone()], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.CalendarBusy)
+    let stale_cal = base_tech()
+    stale_cal.shifts = [t_shift(0, 420, 1080)]
+    stale_cal.calendars = [CalendarFeed {
+        source: "google",
+        fetched_at: at("2026-01-05T06:00:00Z"),
+        stale_after_seconds: 3600,
+        intervals: [FreeBusy {
+            start: at("2026-01-05T08:30:00Z"), end: at("2026-01-05T10:00:00Z"), kind: .Busy
+        }]
+    }]
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        short_request, [stale_cal], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.CalendarStale)
+
+    let sla_request = base_request()
+    sla_request.sla_deadline = .Some(at("2026-01-05T07:30:00Z"))
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        sla_request, [base_tech()], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.SlaMissed)
+
+    let tiny_request = base_request()
+    tiny_request.window_end = at("2026-01-05T08:30:00Z")
+    let evaluated = first_candidate(ranking_ok(rank_candidates(
+        tiny_request, [base_tech()], [], [], base_travel(), now)))
+    assert !evaluated.eligible && evaluated.reasons.contains(.WindowTooShort)
+}
+
+test "overtime allowance and explainable soft ranking order candidates deterministically" {
+    let now = at("2026-01-05T08:00:00Z")
+    let overtime_request = base_request()
+    overtime_request.window_start = at("2026-01-05T12:00:00Z")
+    overtime_request.window_end = at("2026-01-05T14:00:00Z")
+    overtime_request.sla_deadline = .None
+    let short_shift = base_tech()
+    short_shift.shifts = [t_shift(0, 480, 660)]
+    short_shift.overtime_cap_minutes = 120
+    let denied = first_candidate(ranking_ok(rank_candidates(
+        overtime_request, [short_shift.clone()], [], [], base_travel(), now)))
+    assert !denied.eligible && denied.reasons.contains(.OffShift)
+    let allowed_request = overtime_request.clone()
+    allowed_request.allow_overtime = true
+    let allowed = first_candidate(ranking_ok(rank_candidates(
+        allowed_request, [short_shift.clone()], [], [], base_travel(), now)))
+    assert allowed.eligible
+    assert allowed.arrival_start == .Some(at("2026-01-05T12:00:00Z"))
+    assert allowed.overtime_minutes == 75
+    assert allowed.reasons.contains(.OvertimePenalty)
+    let tiny_cap = short_shift.clone()
+    tiny_cap.overtime_cap_minutes = 30
+    let capped = first_candidate(ranking_ok(rank_candidates(
+        allowed_request, [tiny_cap], [], [], base_travel(), now)))
+    assert !capped.eligible && capped.reasons.contains(.OffShift)
+
+    let request = base_request()
+    let tech_a = base_tech()
+    tech_a.id = "TA"
+    tech_a.display_name = "Alice Available"
+    tech_a.base_node = "yard-a"
+    tech_a.scheduled_minutes_week = 600
+    let tech_b = base_tech()
+    tech_b.id = "TB"
+    tech_b.display_name = "Bob Busy"
+    tech_b.base_node = "yard-b"
+    tech_b.scheduled_minutes_week = 2100
+    tech_b.prior_customer_ids = []
+    tech_b.prior_asset_ids = []
+    let travel: Vec<TravelLeg> = [
+        TravelLeg { from: "yard-a", to: "site-n1", minutes: 15 },
+        TravelLeg { from: "yard-b", to: "site-n1", minutes: 45 }
+    ]
+    let ranking = ranking_ok(rank_candidates(
+        request, [tech_b.clone(), tech_a.clone()], [], [], travel, now))
+    assert ranking.eligible_count == 2
+    assert ranking.candidates.len() == 2
+    let first = ranking.candidates[0].clone()
+    let second = ranking.candidates[1].clone()
+    assert first.technician_id == "TA" && second.technician_id == "TB"
+    assert first.score > second.score
+    assert first.arrival_start == .Some(at("2026-01-05T08:15:00Z"))
+    assert second.arrival_start == .Some(at("2026-01-05T08:45:00Z"))
+    assert first.travel_minutes == 15 && second.travel_minutes == 45
+    assert contains_reason(first.reasons, .EarliestArrival)
+    assert contains_reason(first.reasons, .LowWorkload)
+    assert contains_reason(first.reasons, .ContinuityCustomer)
+    assert contains_reason(first.reasons, .ContinuityAsset)
+    assert contains_reason(first.reasons, .Proximity)
+    assert contains_reason(second.reasons, .HighWorkload)
+    assert contains_reason(second.reasons, .Distant)
+    assert !contains_reason(second.reasons, .ContinuityCustomer)
+
+    let tie_a = base_tech()
+    tie_a.id = "TZ"
+    let tie_b = base_tech()
+    tie_b.id = "TA"
+    let tie_rank = ranking_ok(rank_candidates(
+        request, [tie_a.clone(), tie_b.clone()], [], [], base_travel(), now))
+    assert tie_rank.candidates[0].technician_id == "TA"
+    assert tie_rank.candidates[1].technician_id == "TZ"
+    assert tie_rank.candidates[0].score == tie_rank.candidates[1].score
+
+    let inactive = base_tech()
+    inactive.id = "T0"
+    inactive.active = false
+    let mixed = ranking_ok(rank_candidates(
+        request, [inactive.clone(), tech_a.clone()], [], [], travel, now))
+    assert mixed.eligible_count == 1
+    assert mixed.candidates[0].technician_id == "TA"
+    assert mixed.candidates[1].technician_id == "T0"
+    assert !mixed.candidates[1].eligible
+    assert mixed.candidates[1].reasons.contains(.InactiveTechnician)
+
+    let foreign = base_tech()
+    foreign.id = "TS"
+    foreign.organization = "south"
+    let isolated = ranking_ok(rank_candidates(
+        request, [foreign.clone(), tech_a.clone()], [], [], travel, now))
+    assert isolated.candidates.len() == 1
+    assert isolated.candidates[0].technician_id == "TA"
+    assert isolated.eligible_count == 1
+
+    let one = ranking_ok(rank_candidates(
+        request, [tech_a.clone()], [], [], travel, now))
+    assert one.candidates[0].eligible
+    let walk = evaluate_candidate(request, tech_a, [], [], travel, now)
+    match walk {
+        .Ok(value) => assert value.eligible && value.technician_id == "TA",
+        .Err(_) => assert false
+    }
+    let foreign_eval = evaluate_candidate(request, foreign, [], [], base_travel(), now)
+    match foreign_eval {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .TenantMismatch
+    }
+    let wrong_branch = base_tech()
+    wrong_branch.branch_id = "north-west"
+    let branch_eval = evaluate_candidate(request, wrong_branch, [], [], base_travel(), now)
+    match branch_eval {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .BranchMismatch
+    }
+}
+
+test "next available skips visits, PTO, weekends and respects overtime and bounds" {
+    let now = at("2026-01-05T08:00:00Z")
+    let request = base_request()
+    let tech = base_tech()
+    let next = match next_available(
+        request, tech, [], [], base_travel(), now,
+        at("2026-01-05T08:00:00Z"), 2) {
+        .Ok(.Some(value)) => value.clone(),
+        _ => { assert false; return }
+    }
+    assert next.technician_id == "T1"
+    assert format_utc(next.start) == .Some("2026-01-05T08:15:00Z")
+    assert format_utc(next.end) == .Some("2026-01-05T09:15:00Z")
+    assert next.travel_minutes == 15
+    assert next.overtime_minutes == 0
+    assert next.score > 0
+
+    let blocker = base_visit()
+    blocker.technician_id = .Some("T1")
+    blocker.start = at("2026-01-05T08:15:00Z")
+    blocker.end = at("2026-01-05T09:30:00Z")
+    let after_visit = match next_available(
+        request, tech, [blocker], [], base_travel(), now,
+        at("2026-01-05T08:00:00Z"), 2) {
+        .Ok(.Some(value)) => value.clone(),
+        _ => { assert false; return }
+    }
+    assert format_utc(after_visit.start) == .Some("2026-01-05T09:45:00Z")
+    assert format_utc(after_visit.end) == .Some("2026-01-05T10:45:00Z")
+
+    let open_request = base_request()
+    open_request.sla_deadline = .None
+    let multi_day = base_tech()
+    multi_day.shifts = [t_shift(0, 480, 1020), t_shift(1, 480, 1020)]
+    multi_day.blocks = [Block {
+        id: "P1", kind: .Pto,
+        interval: t_interval("2026-01-05T08:00:00Z", "2026-01-05T17:00:00Z"),
+        reason_code: "vacation"
+    }]
+    let next_day = match next_available(
+        open_request, multi_day, [], [], base_travel(), now,
+        at("2026-01-05T08:00:00Z"), 2) {
+        .Ok(.Some(value)) => value.clone(),
+        _ => { assert false; return }
+    }
+    assert format_utc(next_day.start) == .Some("2026-01-06T08:15:00Z")
+    assert format_utc(next_day.end) == .Some("2026-01-06T09:15:00Z")
+
+    let weekday_tech = base_tech()
+    weekday_tech.shifts = [
+        t_shift(0, 480, 1020), t_shift(1, 480, 1020), t_shift(2, 480, 1020),
+        t_shift(3, 480, 1020), t_shift(4, 480, 1020)
+    ]
+    let weekend = match next_available(
+        open_request, weekday_tech, [], [], base_travel(), now,
+        at("2026-01-09T16:30:00Z"), 4) {
+        .Ok(.Some(value)) => value.clone(),
+        _ => { assert false; return }
+    }
+    assert format_utc(weekend.start) == .Some("2026-01-12T08:15:00Z")
+
+    let overtime_request = base_request()
+    overtime_request.window_start = at("2026-01-05T12:00:00Z")
+    overtime_request.window_end = at("2026-01-05T14:00:00Z")
+    overtime_request.sla_deadline = .None
+    overtime_request.allow_overtime = true
+    let overtime_tech = base_tech()
+    overtime_tech.shifts = [t_shift(0, 480, 660)]
+    overtime_tech.overtime_cap_minutes = 120
+    let overtime = match next_available(
+        overtime_request, overtime_tech, [], [], base_travel(), now,
+        at("2026-01-05T12:00:00Z"), 1) {
+        .Ok(.Some(value)) => value.clone(),
+        _ => { assert false; return }
+    }
+    assert format_utc(overtime.start) == .Some("2026-01-05T12:00:00Z")
+    assert overtime.overtime_minutes == 75
+
+    let none = next_available(
+        request, tech, [], [], base_travel(), now,
+        at("2026-01-06T08:00:00Z"), 2)
+    match none {
+        .Ok(.None) => {},
+        _ => assert false
+    }
+    let sla_request = base_request()
+    sla_request.sla_deadline = .Some(at("2026-01-05T07:30:00Z"))
+    let sla_none = next_available(
+        sla_request, tech, [], [], base_travel(), now,
+        at("2026-01-05T08:00:00Z"), 2)
+    match sla_none {
+        .Ok(.None) => {},
+        _ => assert false
+    }
+    expect_next_err(next_available(
+        request, tech, [], [], base_travel(), now,
+        at("2026-01-05T08:00:00Z"), 0), .InvalidWindow)
+    expect_next_err(next_available(
+        request, tech, [], [], base_travel(), now,
+        at("2026-01-05T08:00:00Z"), 32), .InvalidWindow)
+    expect_next_err(next_available(
+        request, tech, [], [], base_travel(), now, 0, 2), .InvalidTimestamp)
+    let foreign = base_tech()
+    foreign.organization = "south"
+    expect_next_err(next_available(
+        request, foreign, [], [], base_travel(), now,
+        at("2026-01-05T08:00:00Z"), 2), .TenantMismatch)
+    let other_branch = base_tech()
+    other_branch.branch_id = "north-west"
+    expect_next_err(next_available(
+        request, other_branch, [], [], base_travel(), now,
+        at("2026-01-05T08:00:00Z"), 2), .BranchMismatch)
+}
+
+test "quick assign is optimistic, idempotent, audited and role restricted" {
+    let state = base_state()
+    let context = base_context()
+    let action = base_action()
+    let preview = preview_ok(preview_action(state, context, action))
+    assert preview.allowed
+    assert preview.conflicts.is_empty()
+    assert preview.override_required.is_empty()
+    assert preview.approval_valid
+    assert preview.warnings.is_empty()
+    assert preview.confirmation_ready
+    let outcome = apply_ok(apply_action(state, context, action))
+    assert !outcome.replayed
+    assert outcome.summary.kind == .QuickAssign
+    assert outcome.summary.visit_id == "V1"
+    assert outcome.summary.technician_id == .Some("T1")
+    assert outcome.summary.hold_id.is_none()
+    assert outcome.summary.start == at("2026-01-05T09:00:00Z")
+    assert outcome.summary.end == at("2026-01-05T10:00:00Z")
+    assert outcome.summary.record_version == 2
+    assert outcome.summary.state_version == 2
+    assert outcome.state.version == 2
+    assert outcome.state.visits[0].technician_id == .Some("T1")
+    assert outcome.state.visits[0].version == 2
+    assert outcome.audit.len() == 1
+    assert outcome.audit[0].code == "dispatch.assign"
+    assert outcome.audit[0].actor_id == "dispatcher-n"
+    assert outcome.audit[0].visit_id == "V1"
+    assert outcome.audit[0].technician_id == .Some("T1")
+    assert outcome.audit[0].approval_id.is_none()
+    assert outcome.state.audit.len() == 1
+    assert outcome.state.idempotency.len() == 1
+    match outcome.confirmation.clone() {
+        .Some(handoff) => {
+            assert handoff.reference == "confirm:north:V1:2"
+            assert handoff.visit_id == "V1"
+            assert handoff.customer_id == "C1"
+            assert handoff.technician_id == "T1"
+            assert handoff.technician_display == "Nora North"
+            assert handoff.start == at("2026-01-05T09:00:00Z")
+            assert handoff.end == at("2026-01-05T10:00:00Z")
+            assert handoff.timezone == "UTC"
+            assert handoff.technician_phone_masked == "***-***-1001"
+            assert handoff.technician_email_masked == "n***@example.test"
+        },
+        .None => assert false
+    }
+    let replay = apply_ok(apply_action(outcome.state, context, action))
+    assert replay.replayed
+    assert replay.state.version == 2
+    assert replay.summary.record_version == 2
+    assert replay.audit.is_empty()
+    assert replay.confirmation.is_some()
+    assert replay.state.idempotency.len() == 1
+    assert replay.state.audit.len() == 1
+    let changed = action.clone()
+    changed.expected_version = 2
+    assert apply_error(apply_action(outcome.state, context, changed)) == .IdempotencyConflict
+    let stale = base_action()
+    stale.expected_version = 0
+    let stale_preview = preview_ok(preview_action(state, context, stale))
+    assert stale_preview.allowed
+    assert apply_error(apply_action(state, context, stale)) == .StaleVersion
+    let bad_key = base_action()
+    bad_key.idempotency_key = "bad key"
+    assert apply_error(apply_action(state, context, bad_key)) == .InvalidIdempotencyKey
+
+    let receptionist = base_action()
+    receptionist.actor_role = .Receptionist
+    receptionist.actor_id = "receptionist-n"
+    receptionist.idempotency_key = "rec-1"
+    let rec_outcome = apply_ok(apply_action(state, context, receptionist))
+    assert rec_outcome.state.visits[0].technician_id == .Some("T1")
+    assert rec_outcome.audit[0].actor_role == .Receptionist
+
+    let forbidden = base_action()
+    forbidden.kind = .Unassign
+    forbidden.actor_role = .Receptionist
+    forbidden.actor_id = "receptionist-n"
+    forbidden.idempotency_key = "rec-u"
+    assert preview_error(preview_action(outcome.state, context, forbidden)) == .ForbiddenRole
+    assert apply_error(apply_action(outcome.state, context, forbidden)) == .ForbiddenRole
+
+    let technician = base_action()
+    technician.actor_role = .Technician
+    technician.actor_id = "T1"
+    assert preview_error(preview_action(state, context, technician)) == .ForbiddenRole
+    assert apply_error(apply_action(state, context, technician)) == .ForbiddenRole
+
+    let assigned_context = context.clone()
+    assigned_context.now = at("2026-01-05T08:05:00Z")
+    let again = base_action()
+    again.expected_version = 2
+    again.idempotency_key = "act-2"
+    again.now = assigned_context.now
+    assert preview_error(preview_action(outcome.state, assigned_context, again)) == .AlreadyAssigned
+    assert apply_error(apply_action(outcome.state, assigned_context, again)) == .AlreadyAssigned
+
+    let missing_tech = base_action()
+    missing_tech.technician_id = .None
+    assert preview_error(preview_action(state, context, missing_tech)) == .MissingTechnician
+    assert apply_error(apply_action(state, context, missing_tech)) == .MissingTechnician
+    let unknown_tech = base_action()
+    unknown_tech.technician_id = .Some("T9")
+    assert preview_error(preview_action(state, context, unknown_tech)) == .TechnicianNotFound
+    assert apply_error(apply_action(state, context, unknown_tech)) == .TechnicianNotFound
+    let unknown_visit = base_action()
+    unknown_visit.visit_id = "V9"
+    assert preview_error(preview_action(state, context, unknown_visit)) == .VisitNotFound
+    assert apply_error(apply_action(state, context, unknown_visit)) == .VisitNotFound
+    let wrong_tenant = base_action()
+    wrong_tenant.organization = "south"
+    assert apply_error(apply_action(state, context, wrong_tenant)) == .TenantMismatch
+    let wrong_branch = base_action()
+    wrong_branch.branch_id = "north-west"
+    assert apply_error(apply_action(state, context, wrong_branch)) == .BranchMismatch
+    let wrong_ctx_org = context.clone()
+    wrong_ctx_org.organization = "south"
+    assert apply_error(apply_action(state, wrong_ctx_org, base_action())) == .TenantMismatch
+    let wrong_ctx_branch = context.clone()
+    wrong_ctx_branch.branch_id = "north-west"
+    assert apply_error(apply_action(state, wrong_ctx_branch, base_action())) == .BranchMismatch
+    let wrong_actor = base_action()
+    wrong_actor.actor_id = "bad actor"
+    assert apply_error(apply_action(state, context, wrong_actor)) == .InvalidIdentifier
+    let cancelled_state = base_state()
+    cancelled_state.visits[0].status = .Cancelled
+    assert apply_error(apply_action(cancelled_state, context, base_action())) == .VisitClosed
+    let on_job_state = base_state()
+    on_job_state.visits[0].status = .OnJob
+    assert apply_error(apply_action(on_job_state, context, base_action())) == .VisitClosed
+}
+
+priv fn two_tech_context(now_text: str) -> DispatchContext {
+    let t2 = base_tech()
+    t2.id = "T2"
+    t2.display_name = "Nate North"
+    t2.contact_phone = "555-010-1002"
+    t2.contact_email = "nate.north@example.test"
+    DispatchContext {
+        organization: "north",
+        branch_id: "north-main",
+        now: at(now_text),
+        technicians: [base_tech(), t2],
+        travel: base_travel()
+    }
+}
+
+test "reassign, unassign and reschedule preserve versions and confirmations" {
+    let base_ctx = two_tech_context("2026-01-05T08:00:00Z")
+    let assigned = apply_ok(apply_action(base_state(), base_ctx, base_action()))
+    assert assigned.state.visits[0].version == 2
+
+    let ctx_re = two_tech_context("2026-01-05T08:05:00Z")
+    let reassign = base_action()
+    reassign.kind = .Reassign
+    reassign.technician_id = .Some("T2")
+    reassign.expected_version = 2
+    reassign.idempotency_key = "act-re"
+    reassign.now = ctx_re.now
+    let reassign_preview = preview_ok(preview_action(assigned.state, ctx_re, reassign))
+    assert reassign_preview.allowed && reassign_preview.confirmation_ready
+    let reassigned = apply_ok(apply_action(assigned.state, ctx_re, reassign))
+    assert reassigned.state.visits[0].technician_id == .Some("T2")
+    assert reassigned.state.visits[0].version == 3
+    assert reassigned.state.version == 3
+    assert reassigned.summary.kind == .Reassign
+    assert reassigned.summary.technician_id == .Some("T2")
+    assert reassigned.audit[0].code == "dispatch.reassign"
+    match reassigned.confirmation.clone() {
+        .Some(handoff) => {
+            assert handoff.technician_id == "T2"
+            assert handoff.technician_display == "Nate North"
+            assert handoff.technician_phone_masked == "***-***-1002"
+            assert handoff.reference == "confirm:north:V1:3"
+        },
+        .None => assert false
+    }
+    let ctx_same = two_tech_context("2026-01-05T08:10:00Z")
+    let same = base_action()
+    same.kind = .Reassign
+    same.technician_id = .Some("T2")
+    same.expected_version = 3
+    same.idempotency_key = "act-same"
+    same.now = ctx_same.now
+    assert preview_error(preview_action(reassigned.state, ctx_same, same)) == .NoChange
+    assert apply_error(apply_action(reassigned.state, ctx_same, same)) == .NoChange
+
+    let ctx_unassigned = two_tech_context("2026-01-05T08:02:00Z")
+    let unassign_unassigned = base_action()
+    unassign_unassigned.kind = .Unassign
+    unassign_unassigned.idempotency_key = "act-u0"
+    unassign_unassigned.now = ctx_unassigned.now
+    assert preview_error(preview_action(base_state(), ctx_unassigned, unassign_unassigned)) == .VisitNotAssigned
+    assert apply_error(apply_action(base_state(), ctx_unassigned, unassign_unassigned)) == .VisitNotAssigned
+    let reassign_unassigned = base_action()
+    reassign_unassigned.kind = .Reassign
+    reassign_unassigned.technician_id = .Some("T2")
+    reassign_unassigned.now = ctx_re.now
+    assert preview_error(preview_action(base_state(), ctx_re, reassign_unassigned)) == .VisitNotAssigned
+    assert apply_error(apply_action(base_state(), ctx_re, reassign_unassigned)) == .VisitNotAssigned
+
+    let ctx_rec_u = two_tech_context("2026-01-05T08:12:00Z")
+    let rec_unassign = base_action()
+    rec_unassign.kind = .Unassign
+    rec_unassign.actor_role = .Receptionist
+    rec_unassign.actor_id = "receptionist-n"
+    rec_unassign.expected_version = 3
+    rec_unassign.idempotency_key = "act-u-rec"
+    rec_unassign.now = ctx_rec_u.now
+    assert apply_error(apply_action(reassigned.state, ctx_rec_u, rec_unassign)) == .ForbiddenRole
+
+    let ctx_u = two_tech_context("2026-01-05T08:15:00Z")
+    let unassign = base_action()
+    unassign.kind = .Unassign
+    unassign.expected_version = 3
+    unassign.idempotency_key = "act-u1"
+    unassign.now = ctx_u.now
+    let unassigned = apply_ok(apply_action(reassigned.state, ctx_u, unassign))
+    assert unassigned.state.visits[0].technician_id.is_none()
+    assert unassigned.state.visits[0].version == 4
+    assert unassigned.state.version == 4
+    assert unassigned.summary.technician_id.is_none()
+    assert unassigned.audit[0].code == "dispatch.unassign"
+    assert unassigned.confirmation.is_none()
+
+    let reschedule = base_action()
+    reschedule.kind = .Reschedule
+    reschedule.start = .Some(at("2026-01-05T10:00:00Z"))
+    reschedule.end = .Some(at("2026-01-05T11:00:00Z"))
+    reschedule.idempotency_key = "act-res"
+    let rescheduled = apply_ok(apply_action(base_state(), base_ctx, reschedule))
+    assert rescheduled.state.visits[0].start == at("2026-01-05T10:00:00Z")
+    assert rescheduled.state.visits[0].end == at("2026-01-05T11:00:00Z")
+    assert rescheduled.state.visits[0].version == 2
+    assert rescheduled.state.visits[0].technician_id.is_none()
+    assert rescheduled.summary.start == at("2026-01-05T10:00:00Z")
+    assert rescheduled.summary.end == at("2026-01-05T11:00:00Z")
+    assert rescheduled.audit[0].code == "dispatch.reschedule"
+    assert rescheduled.confirmation.is_none()
+    let missing = reschedule.clone()
+    missing.start = .None
+    missing.idempotency_key = "act-res-m"
+    assert apply_error(apply_action(base_state(), base_ctx, missing)) == .MissingRescheduleWindow
+    let inverted = reschedule.clone()
+    inverted.start = .Some(at("2026-01-05T11:00:00Z"))
+    inverted.idempotency_key = "act-res-i"
+    assert apply_error(apply_action(base_state(), base_ctx, inverted)) == .InvalidWindow
+    let too_long = reschedule.clone()
+    too_long.end = .Some(at("2026-01-05T23:30:00Z"))
+    too_long.idempotency_key = "act-res-l"
+    assert apply_error(apply_action(base_state(), base_ctx, too_long)) == .InvalidRequest
+    let stale_resched = reschedule.clone()
+    stale_resched.expected_version = 0
+    stale_resched.idempotency_key = "act-res-s"
+    assert apply_error(apply_action(base_state(), base_ctx, stale_resched)) == .StaleVersion
+
+    let busy_state = assigned.state.clone()
+    let v2 = base_visit()
+    v2.id = "V2"
+    v2.technician_id = .Some("T1")
+    v2.start = at("2026-01-05T10:00:00Z")
+    v2.end = at("2026-01-05T11:00:00Z")
+    busy_state.visits.push(v2)
+    let ctx_res_c = two_tech_context("2026-01-05T08:05:00Z")
+    let conflict_resched = base_action()
+    conflict_resched.kind = .Reschedule
+    conflict_resched.technician_id = .Some("T1")
+    conflict_resched.start = .Some(at("2026-01-05T10:00:00Z"))
+    conflict_resched.end = .Some(at("2026-01-05T11:00:00Z"))
+    conflict_resched.expected_version = 2
+    conflict_resched.idempotency_key = "act-res-c"
+    conflict_resched.now = ctx_res_c.now
+    let conflict_preview = preview_ok(preview_action(busy_state, ctx_res_c, conflict_resched))
+    assert !conflict_preview.allowed
+    assert conflict_preview.override_required.contains(.OverlapVisit)
+    let failure = match apply_action(busy_state, ctx_res_c, conflict_resched) {
+        .Err(value) => value.clone(),
+        .Ok(_) => { assert false; return }
+    }
+    assert failure.error == .DoubleBooking
+    assert failure.preview.conflicts.len() > 0
+    let approval = base_approval()
+    approval.action = .Reschedule
+    approval.expected_version = 2
+    approval.reasons = [.OverlapVisit]
+    conflict_resched.approval = .Some(approval)
+    let overridden = apply_ok(apply_action(busy_state, ctx_res_c, conflict_resched))
+    assert overridden.state.visits[0].start == at("2026-01-05T10:00:00Z")
+    assert overridden.audit.len() == 2
+    assert overridden.audit[1].code == "dispatch.override.applied"
+    assert overridden.audit[1].approval_id == .Some("AP1")
+
+    let late_state = assigned.state.clone()
+    late_state.visits[0].sla_deadline = .None
+    let late = base_action()
+    late.kind = .Reschedule
+    late.technician_id = .Some("T1")
+    late.start = .Some(at("2026-01-05T17:30:00Z"))
+    late.end = .Some(at("2026-01-05T18:30:00Z"))
+    late.expected_version = 2
+    late.idempotency_key = "act-res-late"
+    late.now = ctx_res_c.now
+    let late_preview = preview_ok(preview_action(late_state, ctx_res_c, late))
+    assert !late_preview.allowed
+    assert late_preview.conflicts[0].reason == .OffShift
+    assert apply_error(apply_action(late_state, ctx_res_c, late)) == .OffShiftDenied
+    let overtime = late.clone()
+    overtime.allow_overtime = true
+    overtime.approval = .None
+    overtime.idempotency_key = "act-res-ot"
+    let ot_preview = preview_ok(preview_action(late_state, ctx_res_c, overtime))
+    assert ot_preview.allowed
+    assert ot_preview.warnings.contains(.Overtime)
+    let ot = apply_ok(apply_action(late_state, ctx_res_c, overtime))
+    assert ot.state.visits[0].start == at("2026-01-05T17:30:00Z")
+    assert ot.state.visits[0].end == at("2026-01-05T18:30:00Z")
+}
+
+test "double booking, missing cert and out of territory reject unless authorized" {
+    let state = base_state()
+    let context = base_context()
+    let action = base_action()
+    let busy = state.clone()
+    let v2 = base_visit()
+    v2.id = "V2"
+    v2.technician_id = .Some("T1")
+    v2.start = at("2026-01-05T09:30:00Z")
+    v2.end = at("2026-01-05T10:30:00Z")
+    busy.visits.push(v2)
+    let busy_preview = preview_ok(preview_action(busy, context, action))
+    assert !busy_preview.allowed
+    assert busy_preview.conflicts.len() == 1
+    assert busy_preview.conflicts[0].reason == .OverlapVisit
+    assert busy_preview.override_required == [.OverlapVisit]
+    assert !busy_preview.confirmation_ready
+    let failure = match apply_action(busy, context, action) {
+        .Err(value) => value.clone(),
+        .Ok(_) => { assert false; return }
+    }
+    assert failure.error == .DoubleBooking
+    assert failure.preview.conflicts[0].reason == .OverlapVisit
+    let authorized = action.clone()
+    authorized.approval = .Some(base_approval())
+    let overridden = apply_ok(apply_action(busy, context, authorized))
+    assert overridden.state.visits[0].technician_id == .Some("T1")
+    assert overridden.audit.len() == 2
+    assert overridden.audit[0].code == "dispatch.assign"
+    assert overridden.audit[0].approval_id == .Some("AP1")
+    assert overridden.audit[1].code == "dispatch.override.applied"
+    assert overridden.audit[1].approval_id == .Some("AP1")
+    assert overridden.state.audit.len() == 2
+
+    let wrong_reason = action.clone()
+    wrong_reason.approval = .Some(base_approval())
+    wrong_reason.approval = .Some(OverrideApproval {
+        approval_id: "AP2", organization: "north",
+        branch_id: "north-main", visit_id: "V1",
+        technician_id: "T1", action: .QuickAssign,
+        for_actor: "dispatcher-n", reasons: [.Pto], expected_version: 1,
+        issued_by: "manager-n", issued_at: at("2026-01-05T07:30:00Z"),
+        expires_at: at("2026-01-05T10:00:00Z")
+    })
+    assert apply_error(apply_action(busy, context, wrong_reason)) == .ApprovalInvalid
+
+    let expired = action.clone()
+    let expired_appr = base_approval()
+    expired_appr.expires_at = context.now
+    expired.approval = .Some(expired_appr)
+    assert apply_error(apply_action(busy, context, expired)) == .ApprovalInvalid
+
+    let future = action.clone()
+    let future_appr = base_approval()
+    future_appr.issued_at = at("2026-01-05T08:30:00Z")
+    future_appr.expires_at = at("2026-01-05T10:00:00Z")
+    future.approval = .Some(future_appr)
+    assert apply_error(apply_action(busy, context, future)) == .ApprovalInvalid
+
+    let wrong_actor = action.clone()
+    let actor_appr = base_approval()
+    actor_appr.for_actor = "other-actor"
+    wrong_actor.approval = .Some(actor_appr)
+    assert apply_error(apply_action(busy, context, wrong_actor)) == .ApprovalInvalid
+
+    let wrong_visit = action.clone()
+    let visit_appr = base_approval()
+    visit_appr.visit_id = "V2"
+    wrong_visit.approval = .Some(visit_appr)
+    assert apply_error(apply_action(busy, context, wrong_visit)) == .ApprovalInvalid
+
+    let wrong_version = action.clone()
+    let version_appr = base_approval()
+    version_appr.expected_version = 0
+    wrong_version.approval = .Some(version_appr)
+    assert apply_error(apply_action(busy, context, wrong_version)) == .ApprovalInvalid
+
+    let wrong_action = action.clone()
+    let action_appr = base_approval()
+    action_appr.action = .Hold
+    wrong_action.approval = .Some(action_appr)
+    assert apply_error(apply_action(busy, context, wrong_action)) == .ApprovalInvalid
+
+    let long_appr = action.clone()
+    let long_value = base_approval()
+    long_value.issued_at = context.now
+    long_value.expires_at = context.now + MAX_HOLD_SECONDS + 1
+    long_appr.approval = .Some(long_value)
+    assert apply_error(apply_action(busy, context, long_appr)) == .ApprovalInvalid
+
+    let receptionist = action.clone()
+    receptionist.actor_role = .Receptionist
+    receptionist.actor_id = "receptionist-n"
+    receptionist.approval = .Some(base_approval())
+    let rec_preview = preview_ok(preview_action(busy, context, receptionist))
+    assert !rec_preview.allowed
+    assert apply_error(apply_action(busy, context, receptionist)) == .ApprovalInvalid
+
+    let cert_state = base_state()
+    cert_state.visits[0].required_certifications = ["OSHA30"]
+    let cert_preview = preview_ok(preview_action(cert_state, context, action))
+    assert !cert_preview.allowed
+    assert cert_preview.override_required == [.MissingCertification]
+    assert apply_error(apply_action(cert_state, context, action)) == .MissingCertification
+    let cert_ok = action.clone()
+    let cert_appr = base_approval()
+    cert_appr.reasons = [.MissingCertification]
+    cert_ok.approval = .Some(cert_appr)
+    let cert_overridden = apply_ok(apply_action(cert_state, context, cert_ok))
+    assert cert_overridden.audit[1].code == "dispatch.override.applied"
+
+    let expired_ctx = context.clone()
+    let expired_tech = base_tech()
+    expired_tech.certifications = [Certification {
+        code: "EPA608", expires_at: .Some(at("2026-01-05T07:00:00Z"))
+    }]
+    expired_ctx.technicians = [expired_tech]
+    let expired_preview = preview_ok(preview_action(state, expired_ctx, action))
+    assert !expired_preview.allowed
+    assert expired_preview.override_required == [.CertificationExpired]
+    assert apply_error(apply_action(state, expired_ctx, action)) == .CertificationExpired
+
+    let territory_state = base_state()
+    territory_state.visits[0].territory_id = "north-west"
+    let territory_preview = preview_ok(preview_action(territory_state, context, action))
+    assert !territory_preview.allowed
+    assert territory_preview.override_required == [.OutOfTerritory]
+    assert apply_error(apply_action(territory_state, context, action)) == .TerritoryDenied
+    let territory_ok = action.clone()
+    let territory_appr = base_approval()
+    territory_appr.reasons = [.OutOfTerritory]
+    territory_ok.approval = .Some(territory_appr)
+    let territory_overridden = apply_ok(apply_action(territory_state, context, territory_ok))
+    assert territory_overridden.audit.len() == 2
+
+    let inactive_ctx = context.clone()
+    let inactive_tech = base_tech()
+    inactive_tech.active = false
+    inactive_ctx.technicians = [inactive_tech]
+    assert apply_error(apply_action(state, inactive_ctx, action)) == .TechnicianInactive
+
+    let late_state = base_state()
+    late_state.visits[0].start = at("2026-01-05T17:30:00Z")
+    late_state.visits[0].end = at("2026-01-05T18:30:00Z")
+    late_state.visits[0].sla_deadline = .None
+    let late_preview = preview_ok(preview_action(late_state, context, action))
+    assert late_preview.override_required == [.OffShift]
+    assert apply_error(apply_action(late_state, context, action)) == .OffShiftDenied
+
+    let pto_ctx = context.clone()
+    let pto_tech = base_tech()
+    pto_tech.blocks = [Block {
+        id: "P1", kind: .Pto,
+        interval: t_interval("2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"),
+        reason_code: "vacation"
+    }]
+    pto_ctx.technicians = [pto_tech]
+    assert apply_error(apply_action(state, pto_ctx, action)) == .PtoConflict
+
+    let blackout_ctx = context.clone()
+    let blackout_tech = base_tech()
+    blackout_tech.blocks = [Block {
+        id: "B1", kind: .Blackout,
+        interval: t_interval("2026-01-05T09:00:00Z", "2026-01-05T10:00:00Z"),
+        reason_code: "training"
+    }]
+    blackout_ctx.technicians = [blackout_tech]
+    assert apply_error(apply_action(state, blackout_ctx, action)) == .BlackoutConflict
+
+    let break_ctx = context.clone()
+    let break_tech = base_tech()
+    break_tech.breaks = [t_interval("2026-01-05T09:30:00Z", "2026-01-05T10:00:00Z")]
+    break_ctx.technicians = [break_tech]
+    assert apply_error(apply_action(state, break_ctx, action)) == .BreakConflict
+
+    let busy_cal_ctx = context.clone()
+    let busy_cal_tech = base_tech()
+    busy_cal_tech.calendars = [CalendarFeed {
+        source: "outlook",
+        fetched_at: at("2026-01-05T07:50:00Z"),
+        stale_after_seconds: 3600,
+        intervals: [FreeBusy {
+            start: at("2026-01-05T09:15:00Z"), end: at("2026-01-05T09:45:00Z"), kind: .Busy
+        }]
+    }]
+    busy_cal_ctx.technicians = [busy_cal_tech]
+    let cal_preview = preview_ok(preview_action(state, busy_cal_ctx, action))
+    assert cal_preview.override_required == [.CalendarBusy]
+    assert apply_error(apply_action(state, busy_cal_ctx, action)) == .CalendarConflict
+
+    let stale_cal_ctx = context.clone()
+    let stale_cal_tech = base_tech()
+    stale_cal_tech.calendars = [CalendarFeed {
+        source: "google",
+        fetched_at: at("2026-01-05T06:00:00Z"),
+        stale_after_seconds: 3600,
+        intervals: [FreeBusy {
+            start: at("2026-01-05T09:15:00Z"), end: at("2026-01-05T09:45:00Z"), kind: .Busy
+        }]
+    }]
+    stale_cal_ctx.technicians = [stale_cal_tech]
+    let stale_preview = preview_ok(preview_action(state, stale_cal_ctx, action))
+    assert stale_preview.override_required == [.CalendarStale]
+    assert apply_error(apply_action(state, stale_cal_ctx, action)) == .CalendarStaleConflict
+
+    let parts_state = base_state()
+    parts_state.visits[0].parts_ready = false
+    assert apply_error(apply_action(parts_state, context, action)) == .PartsNotReady
+
+    let sla_state = base_state()
+    sla_state.visits[0].sla_deadline = .Some(at("2026-01-05T08:30:00Z"))
+    assert apply_error(apply_action(sla_state, context, action)) == .SlaMissed
+
+    let no_travel_ctx = context.clone()
+    no_travel_ctx.travel = []
+    assert apply_error(apply_action(state, no_travel_ctx, action)) == .TravelDenied
+
+    let hold_busy = state.clone()
+    let existing_hold = base_hold()
+    existing_hold.visit_id = "V2"
+    existing_hold.technician_id = "T1"
+    existing_hold.expires_at = at("2026-01-05T09:00:00Z")
+    hold_busy.holds = [existing_hold]
+    let hold_preview = preview_ok(preview_action(hold_busy, context, action))
+    assert hold_preview.override_required == [.OverlapHold]
+    assert apply_error(apply_action(hold_busy, context, action)) == .HoldOverlap
+}
+
+test "holds reserve tentative slots, expire deterministically and release cleanly" {
+    let state = base_state()
+    let context = base_context()
+    let hold_action = base_action()
+    hold_action.kind = .Hold
+    hold_action.hold_expires_at = .Some(at("2026-01-05T09:00:00Z"))
+    hold_action.idempotency_key = "hold-1"
+    let preview = preview_ok(preview_action(state, context, hold_action))
+    assert preview.allowed && preview.confirmation_ready == false
+    let held = apply_ok(apply_action(state, context, hold_action))
+    assert held.state.holds.len() == 1
+    assert held.state.holds[0].id == "H1"
+    assert held.state.holds[0].visit_id == "V1"
+    assert held.state.holds[0].technician_id == "T1"
+    assert held.state.holds[0].expires_at == at("2026-01-05T09:00:00Z")
+    assert held.state.holds[0].version == 1
+    assert held.state.holds[0].created_by == "dispatcher-n"
+    assert held.state.visits[0].version == 1
+    assert held.state.version == 2
+    assert held.state.next_hold == 2
+    assert held.summary.kind == .Hold
+    assert held.summary.hold_id == .Some("H1")
+    assert held.summary.record_version == 1
+    assert held.summary.state_version == 2
+    assert held.audit[0].code == "dispatch.hold"
+    assert held.confirmation.is_none()
+    assert availability_at(base_tech(), held.state.visits, held.state.holds,
+        at("2026-01-05T08:00:00Z"), at("2026-01-05T09:30:00Z")) == .Tentative
+
+    let duplicate = hold_action.clone()
+    duplicate.idempotency_key = "hold-2"
+    assert preview_error(preview_action(held.state, context, duplicate)) == .DuplicateHold
+    assert apply_error(apply_action(held.state, context, duplicate)) == .DuplicateHold
+
+    let assigned = apply_ok(apply_action(base_state(), context, base_action()))
+    let ctx_later = context.clone()
+    ctx_later.now = at("2026-01-05T08:05:00Z")
+    let hold_assigned = hold_action.clone()
+    hold_assigned.expected_version = 2
+    hold_assigned.idempotency_key = "hold-3"
+    hold_assigned.now = ctx_later.now
+    assert preview_error(preview_action(assigned.state, ctx_later, hold_assigned)) == .AlreadyAssigned
+    assert apply_error(apply_action(assigned.state, ctx_later, hold_assigned)) == .AlreadyAssigned
+
+    let expired_hold = hold_action.clone()
+    expired_hold.hold_expires_at = .Some(context.now)
+    expired_hold.idempotency_key = "hold-exp"
+    assert preview_error(preview_action(state, context, expired_hold)) == .InvalidHoldExpiry
+    assert apply_error(apply_action(state, context, expired_hold)) == .InvalidHoldExpiry
+    let too_long = hold_action.clone()
+    too_long.hold_expires_at = .Some(context.now + MAX_HOLD_SECONDS + 1)
+    too_long.idempotency_key = "hold-long"
+    assert apply_error(apply_action(state, context, too_long)) == .InvalidHoldExpiry
+    let missing_expiry = hold_action.clone()
+    missing_expiry.hold_expires_at = .None
+    missing_expiry.idempotency_key = "hold-miss"
+    assert apply_error(apply_action(state, context, missing_expiry)) == .InvalidHoldExpiry
+
+    let conflict_state = base_state()
+    let v2 = base_visit()
+    v2.id = "V2"
+    v2.technician_id = .Some("T1")
+    v2.start = at("2026-01-05T09:30:00Z")
+    v2.end = at("2026-01-05T10:30:00Z")
+    conflict_state.visits.push(v2)
+    let conflict_preview = preview_ok(preview_action(conflict_state, context, hold_action))
+    assert !conflict_preview.allowed
+    assert conflict_preview.override_required == [.OverlapVisit]
+    assert apply_error(apply_action(conflict_state, context, hold_action)) == .DoubleBooking
+    let hold_override = hold_action.clone()
+    let hold_approval = base_approval()
+    hold_approval.action = .Hold
+    hold_approval.reasons = [.OverlapVisit]
+    hold_override.approval = .Some(hold_approval)
+    hold_override.idempotency_key = "hold-over"
+    let hold_overridden = apply_ok(apply_action(conflict_state, context, hold_override))
+    assert hold_overridden.state.holds.len() == 1
+    assert hold_overridden.audit[1].code == "dispatch.override.applied"
+
+    let hold_blocks_state = held.state.clone()
+    let v2 = base_visit()
+    v2.id = "V2"
+    v2.start = at("2026-01-05T09:00:00Z")
+    v2.end = at("2026-01-05T10:00:00Z")
+    hold_blocks_state.visits.push(v2)
+    let ctx_blocks = context.clone()
+    ctx_blocks.now = at("2026-01-05T08:10:00Z")
+    let assign_v2 = base_action()
+    assign_v2.visit_id = "V2"
+    assign_v2.expected_version = 1
+    assign_v2.idempotency_key = "assign-v2"
+    assign_v2.now = ctx_blocks.now
+    let block_preview = preview_ok(preview_action(hold_blocks_state, ctx_blocks, assign_v2))
+    assert !block_preview.allowed && block_preview.override_required == [.OverlapHold]
+    assert apply_error(apply_action(hold_blocks_state, ctx_blocks, assign_v2)) == .HoldOverlap
+
+    let ctx_expired = context.clone()
+    ctx_expired.now = at("2026-01-05T09:00:00Z")
+    let assign_late = base_action()
+    assign_late.visit_id = "V2"
+    assign_late.expected_version = 1
+    assign_late.idempotency_key = "assign-v2-late"
+    assign_late.now = ctx_expired.now
+    let late_preview = preview_ok(preview_action(hold_blocks_state, ctx_expired, assign_late))
+    assert late_preview.allowed
+    assert active_holds(held.state.holds, ctx_expired.now).is_empty()
+    assert prune_expired_holds(held.state, ctx_expired.now).holds.is_empty()
+    assert held.state.holds.len() == 1
+    assert availability_at(base_tech(), held.state.visits, held.state.holds,
+        ctx_expired.now, at("2026-01-05T09:30:00Z")) == .Available
+    let late_outcome = apply_ok(apply_action(hold_blocks_state, ctx_expired, assign_late))
+    assert late_outcome.state.holds.is_empty()
+    assert late_outcome.state.visits[1].technician_id == .Some("T1")
+
+    let ctx_release = context.clone()
+    ctx_release.now = at("2026-01-05T08:30:00Z")
+    let release = base_action()
+    release.kind = .Release
+    release.hold_id = .Some("H1")
+    release.technician_id = .None
+    release.expected_version = 1
+    release.idempotency_key = "rel-1"
+    release.now = ctx_release.now
+    release.actor_role = .Receptionist
+    release.actor_id = "receptionist-n"
+    let release_preview = preview_ok(preview_action(held.state, ctx_release, release))
+    assert release_preview.allowed && !release_preview.confirmation_ready
+    let released = apply_ok(apply_action(held.state, ctx_release, release))
+    assert released.state.holds.is_empty()
+    assert released.state.visits[0].version == 1
+    assert released.state.version == 3
+    assert released.summary.kind == .Release
+    assert released.summary.hold_id == .Some("H1")
+    assert released.summary.record_version == 1
+    assert released.audit[0].code == "dispatch.release"
+    assert released.confirmation.is_none()
+
+    let rel_expired = release.clone()
+    rel_expired.idempotency_key = "rel-exp"
+    let ctx_late_release = context.clone()
+    ctx_late_release.now = at("2026-01-05T09:00:00Z")
+    rel_expired.now = ctx_late_release.now
+    assert preview_error(preview_action(held.state, ctx_late_release, rel_expired)) == .HoldExpired
+    assert apply_error(apply_action(held.state, ctx_late_release, rel_expired)) == .HoldExpired
+
+    let rel_stale = release.clone()
+    rel_stale.expected_version = 0
+    rel_stale.idempotency_key = "rel-stale"
+    assert preview_ok(preview_action(held.state, ctx_release, rel_stale)).allowed
+    assert apply_error(apply_action(held.state, ctx_release, rel_stale)) == .StaleVersion
+
+    let rel_missing = release.clone()
+    rel_missing.hold_id = .Some("H9")
+    rel_missing.idempotency_key = "rel-miss"
+    assert preview_error(preview_action(held.state, ctx_release, rel_missing)) == .HoldNotFound
+    assert apply_error(apply_action(held.state, ctx_release, rel_missing)) == .HoldNotFound
+
+    let rel_wrong_visit = release.clone()
+    rel_wrong_visit.visit_id = "V2"
+    rel_wrong_visit.idempotency_key = "rel-wrong"
+    assert preview_error(preview_action(held.state, ctx_release, rel_wrong_visit)) == .HoldNotFound
+    assert apply_error(apply_action(held.state, ctx_release, rel_wrong_visit)) == .HoldNotFound
+}
+
+priv fn s_query(role: Role, actor: str, text: str, limit: u64) -> SearchQuery {
+    SearchQuery {
+        organization: "north",
+        branch_id: "north-main",
+        actor_id: actor.clone(),
+        role,
+        text: text.clone(),
+        limit
+    }
+}
+
+priv fn directory_entries() -> Vec<DirectoryEntry> {
+    let d2 = base_entry()
+    d2.id = "D2"
+    d2.customer_id = "C2"
+    d2.customer_name = "Beta Cafe"
+    d2.customer_phone = "(555) 020-5678"
+    d2.customer_email = "hello@beta.test"
+    d2.address = "88 Market Avenue"
+    d2.asset_id = "A2"
+    d2.asset_name = "Walk-in Freezer"
+    d2.asset_serial = "SN-9902"
+    d2.assigned_technician_id = .Some("T2")
+    d2.internal_notes = "Use rear entrance"
+    let d3 = base_entry()
+    d3.id = "D3"
+    d3.organization = "south"
+    d3.branch_id = "south-main"
+    d3.address = "77 South Road"
+    d3.internal_notes = "South secret"
+    let d4 = base_entry()
+    d4.id = "D4"
+    d4.branch_id = "north-west"
+    d4.customer_id = "C4"
+    d4.customer_name = "Harbor Annex"
+    d4.customer_phone = "555-030-3333"
+    d4.customer_email = "harbor@northwest.test"
+    d4.address = "1 Harbor Annex"
+    d4.asset_id = "A4"
+    d4.asset_name = "Dock Heater"
+    d4.asset_serial = "SN-4444"
+    d4.internal_notes = "West branch note"
+    let d5 = base_entry()
+    d5.id = "D5"
+    d5.customer_id = "C5"
+    d5.customer_name = "Gamma Garage"
+    d5.customer_phone = "555-010-9999"
+    d5.customer_email = "gamma@example.test"
+    d5.address = "901 Oak Road"
+    d5.asset_id = "A5"
+    d5.asset_name = "Lift"
+    d5.asset_serial = "SN-0001"
+    d5.assigned_technician_id = .None
+    d5.internal_notes = "Unassigned note"
+    let d6 = base_entry()
+    d6.id = "D6"
+    d6.customer_id = "C6"
+    d6.customer_name = "Delta Dental"
+    d6.customer_phone = "555-010-7777"
+    d6.customer_email = "ops@delta.test"
+    d6.address = "500 Harbor Blvd"
+    d6.asset_id = "A6"
+    d6.asset_name = "Chiller"
+    d6.asset_serial = "SN-3456"
+    d6.assigned_technician_id = .Some("T2")
+    d6.internal_notes = "Delta private note"
+    [base_entry(), d2, d3, d4, d5, d6]
+}
+
+test "receptionist search masks contact fields while dispatcher sees full records" {
+    let entries = directory_entries()
+    assert phone_digits("(555) 020-5678") == "5550205678"
+    assert mask_phone("555-010-1234") == "***-***-1234"
+    assert mask_phone("12") == "***-***-****"
+    assert mask_email("frontdesk@acme.test") == "f***@acme.test"
+    assert mask_email("a@b") == "a***@b"
+    assert mask_email("bad") == "***"
+    assert email_address_valid("frontdesk@acme.test")
+    assert !email_address_valid("bad")
+    assert !email_address_valid("@acme.test")
+    assert !email_address_valid("a@")
+    assert !email_address_valid("a@@b")
+    assert ascii_lower("Acme 123") == "acme 123"
+
+    let dispatcher = result_count_items(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "acme", 10), entries))
+    assert dispatcher.items.len() == 1
+    assert dispatcher.truncated == false
+    let d1 = dispatcher.items[0].clone()
+    assert d1.entry_id == "D1"
+    assert d1.customer_name == "Acme Bakery"
+    assert d1.customer_phone == .Some("555-010-1234")
+    assert d1.customer_email == .Some("frontdesk@acme.test")
+    assert d1.internal_notes == .Some("Gate code 4411 - private")
+    assert d1.contact_visibility == "full"
+    assert d1.matched_fields == ["customer"]
+    assert d1.accessibility_label.contains("Acme Bakery")
+    assert d1.accessibility_label.contains("555-010-1234")
+
+    let receptionist = result_count_items(search_directory(
+        s_query(.Receptionist, "receptionist-n", "acme", 10), entries))
+    assert receptionist.items.len() == 1
+    let r1 = receptionist.items[0].clone()
+    assert r1.customer_phone == .Some("***-***-1234")
+    assert r1.customer_email == .Some("f***@acme.test")
+    assert r1.internal_notes.is_none()
+    assert r1.contact_visibility == "masked"
+    assert r1.accessibility_label.contains("***-***-1234")
+    assert !r1.accessibility_label.contains("555-010-1234")
+    assert !r1.accessibility_label.contains("Gate code")
+
+    let harbor = result_count_items(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "harbor", 10), entries))
+    assert harbor.items.len() == 2
+    assert harbor.items[0].entry_id == "D1"
+    assert harbor.items[1].entry_id == "D6"
+    assert harbor.items[0].matched_fields.contains("address")
+    for item in harbor.items.clone() {
+        assert item.entry_id != "D3" && item.entry_id != "D4"
+    }
+    let limited = result_count_items(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "harbor", 1), entries))
+    assert limited.items.len() == 1 && limited.truncated && limited.limit == 1
+    assert limited.items[0].entry_id == "D1"
+    let two = result_count_items(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "harbor", 2), entries))
+    assert two.items.len() == 2 && !two.truncated
+
+    let equipment = result_count_items(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "7781", 10), entries))
+    assert equipment.items.len() == 1 && equipment.items[0].entry_id == "D1"
+    assert equipment.items[0].matched_fields.contains("equipment")
+    let rooftop = result_count_items(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "rooftop", 10), entries))
+    assert rooftop.items.len() == 1 && rooftop.items[0].entry_id == "D1"
+    let serial = result_count_items(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "sn-9902", 10), entries))
+    assert serial.items.len() == 1 && serial.items[0].entry_id == "D2"
+
+    let phone = result_count_items(search_directory(
+        s_query(.Receptionist, "receptionist-n", "010-1234", 10), entries))
+    assert phone.items.len() == 1
+    assert phone.items[0].customer_phone == .Some("***-***-1234")
+    assert phone.items[0].matched_fields.contains("phone")
+    let short_phone = result_count_items(search_directory(
+        s_query(.Receptionist, "receptionist-n", "7777", 10), entries))
+    assert short_phone.items.len() == 1 && short_phone.items[0].entry_id == "D6"
+    let none = result_count_items(search_directory(
+        s_query(.Receptionist, "receptionist-n", "zzz", 10), entries))
+    assert none.items.is_empty() && !none.truncated
+}
+
+test "search isolates tenant and branch scope, restricts technicians, and enforces bounds" {
+    let entries = directory_entries()
+    let south_query = SearchQuery {
+        organization: "south",
+        branch_id: "south-main",
+        actor_id: "dispatcher-s",
+        role: .Dispatcher,
+        text: "acme",
+        limit: 10
+    }
+    let south = result_count_items(search_directory(south_query, entries))
+    assert south.items.len() == 1
+    assert south.items[0].entry_id == "D3"
+    assert south.items[0].address == "77 South Road"
+    assert south.items[0].internal_notes == .Some("South secret")
+    let west = SearchQuery {
+        organization: "north",
+        branch_id: "north-west",
+        actor_id: "dispatcher-n",
+        role: .Dispatcher,
+        text: "harbor",
+        limit: 10
+    }
+    let west_results = result_count_items(search_directory(west, entries))
+    assert west_results.items.len() == 1
+    assert west_results.items[0].entry_id == "D4"
+
+    let tech_one = result_count_items(search_directory(
+        s_query(.Technician, "T1", "harbor", 10), entries))
+    assert tech_one.items.len() == 1
+    assert tech_one.items[0].entry_id == "D1"
+    assert tech_one.items[0].customer_phone.is_none()
+    assert tech_one.items[0].customer_email.is_none()
+    assert tech_one.items[0].internal_notes.is_none()
+    assert tech_one.items[0].contact_visibility == "hidden"
+    assert tech_one.items[0].accessibility_label.contains("contact hidden")
+    assert tech_one.items[0].accessibility_label.contains("Acme Bakery")
+    let tech_one_beta = result_count_items(search_directory(
+        s_query(.Technician, "T1", "beta", 10), entries))
+    assert tech_one_beta.items.is_empty()
+    let tech_one_gamma = result_count_items(search_directory(
+        s_query(.Technician, "T1", "gamma", 10), entries))
+    assert tech_one_gamma.items.is_empty()
+    let tech_two_delta = result_count_items(search_directory(
+        s_query(.Technician, "T2", "delta", 10), entries))
+    assert tech_two_delta.items.len() == 1 && tech_two_delta.items[0].entry_id == "D6"
+    let tech_two_acme = result_count_items(search_directory(
+        s_query(.Technician, "T2", "acme", 10), entries))
+    assert tech_two_acme.items.is_empty()
+    let tech_two_gamma = result_count_items(search_directory(
+        s_query(.Technician, "T2", "gamma", 10), entries))
+    assert tech_two_gamma.items.is_empty()
+
+    expect_search_err(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "", 10), entries), .InvalidQuery)
+    expect_search_err(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "   ", 10), entries), .InvalidQuery)
+    let long_text = "12345678901234567890123456789012345678901234567890123456789012345"
+    expect_search_err(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", long_text, 10), entries), .InvalidQuery)
+    expect_search_err(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "line\nbreak", 10), entries), .InvalidQuery)
+    expect_search_err(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "acme", 0), entries), .InvalidLimit)
+    expect_search_err(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "acme", 26), entries), .InvalidLimit)
+    let bad_org = s_query(.Dispatcher, "dispatcher-n", "acme", 10)
+    bad_org.organization = "bad org"
+    expect_search_err(search_directory(bad_org, entries), .InvalidOrganization)
+    let bad_branch = s_query(.Dispatcher, "dispatcher-n", "acme", 10)
+    bad_branch.branch_id = ""
+    expect_search_err(search_directory(bad_branch, entries), .InvalidBranch)
+    let bad_actor = s_query(.Dispatcher, "bad actor", "acme", 10)
+    expect_search_err(search_directory(bad_actor, entries), .InvalidIdentifier)
+    let bad_entry = base_entry()
+    bad_entry.customer_phone = ""
+    expect_search_err(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "acme", 10), [bad_entry]), .InvalidRequest)
+    let too_many: Vec<DirectoryEntry> = []
+    for _ in 0..513 { too_many.push(base_entry()) }
+    expect_search_err(search_directory(
+        s_query(.Dispatcher, "dispatcher-n", "acme", 10), too_many), .TooMany)
+}
+
+test "keyboard and accessibility metadata is role-aware and label-safe" {
+    let dispatcher_keys = board_shortcuts(.Dispatcher)
+    let receptionist_keys = board_shortcuts(.Receptionist)
+    let technician_keys = board_shortcuts(.Technician)
+    assert dispatcher_keys.len() > receptionist_keys.len()
+    assert receptionist_keys.len() > technician_keys.len()
+    let has_dispatcher_override = false
+    for key in dispatcher_keys.clone() {
+        if key.key == "o" && key.action == "override" { has_dispatcher_override = true }
+        assert key.label != ""
+    }
+    assert has_dispatcher_override
+    let rec_override = false
+    for key in receptionist_keys.clone() {
+        if key.action == "override" { rec_override = true }
+        if key.action == "unassign" { assert false }
+        assert key.label != ""
+    }
+    assert !rec_override
+    let tech_edit = false
+    for key in technician_keys.clone() {
+        if key.action == "assign" || key.action == "hold" || key.action == "reassign" { tech_edit = true }
+        assert key.label != ""
+    }
+    assert !tech_edit
+    assert search_shortcuts(.Dispatcher).len() >= 4
+    assert search_shortcuts(.Receptionist).len() >= 4
+    assert search_shortcuts(.Technician).len() >= 1
+    assert result_count_announcement(0, false) == "0 results shown"
+    assert result_count_announcement(3, true).contains("more matches")
+
+    let now = at("2026-01-05T09:00:00Z")
+    let board = match board_query(base_query(), [base_tech()], [], [], now) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return }
+    }
+    let label = board_entry_aria_label(board.entries[0].clone())
+    assert label.contains("Nora North")
+    assert label.contains("minutes available")
+    assert label.contains("segments")
+    assert !label.contains("Synthetic private note")
+    assert !label.contains("555-010-1001")
+    let result = result_count_items(search_directory(
+        s_query(.Receptionist, "receptionist-n", "acme", 10), directory_entries()))
+    let result_label = search_result_aria_label(result.items[0].clone())
+    assert result_label.contains("Acme Bakery")
+    assert result_label.contains("***-***-1234")
+    assert !result_label.contains("555-010-1234")
+    assert result_label.contains("matched customer")
+}

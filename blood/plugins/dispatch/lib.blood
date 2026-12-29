@@ -1,0 +1,4076 @@
+namespace dispatch
+
+// Removable dispatch board and technician availability plugin. Business rules
+// live here: deterministic availability projection, day/week board views with
+// role-minimized fields, explainable candidate fit/ranking, next-available
+// search, optimistic quick-dispatch actions with conflict preview, expiry-aware
+// holds, approval overrides, audit records, and bounded receptionist search.
+// The package is pure Blood plus one read-only SDK binding; all fixtures are
+// synthetic.
+
+pub const MIN_EPOCH: i64 = 946684800
+pub const MAX_EPOCH: i64 = 4102444800
+pub const MINUTE: i64 = 60
+pub const HOUR: i64 = 3600
+pub const DAY: i64 = 86400
+pub const STEP_SECONDS: i64 = 900
+pub const MAX_BOARD_SECONDS: i64 = 7 * DAY
+pub const MIN_BOARD_SECONDS: i64 = 15 * MINUTE
+pub const MAX_FIT_WINDOW_SECONDS: i64 = 14 * DAY
+pub const MAX_SEARCH_DAYS: u64 = 31
+pub const MAX_SERVICE_SECONDS: i64 = 12 * HOUR
+pub const MAX_HOLD_SECONDS: i64 = 24 * HOUR
+pub const MAX_TECHNICIANS: u64 = 64
+pub const MAX_VISITS: u64 = 256
+pub const MAX_HOLDS: u64 = 256
+pub const MAX_TRAVEL_LEGS: u64 = 512
+pub const MAX_BOARD_SEGMENTS: u64 = 512
+pub const MAX_BOARD_LIMIT: u64 = 64
+pub const MAX_SEARCH_QUERY_LEN: u64 = 64
+pub const MAX_SEARCH_LIMIT: u64 = 25
+pub const MAX_IDEMPOTENCY: u64 = 128
+pub const MAX_AUDIT: u64 = 512
+pub const MAX_TEXT_LEN: u64 = 120
+pub const MAX_NOTE_LEN: u64 = 1000
+pub const MAX_LIST_ITEMS: u64 = 32
+pub const MAX_SHIFTS: u64 = 21
+pub const MAX_BLOCKS: u64 = 64
+pub const MAX_CALENDAR_SOURCES: u64 = 8
+pub const MAX_CALENDAR_INTERVALS: u64 = 256
+pub const MAX_CERTIFICATIONS: u64 = 32
+pub const MAX_TERRITORIES: u64 = 16
+pub const MAX_SKILLS: u64 = 32
+pub const MAX_SERVICE_TYPES: u64 = 16
+pub const MAX_WORKLOAD_MINUTES: u64 = 10080
+
+@derive(Copy, Eq)
+pub enum DispatchError {
+    InvalidIdentifier,
+    InvalidName,
+    InvalidOrganization,
+    InvalidBranch,
+    InvalidTimezone,
+    InvalidTimestamp,
+    InvalidShift,
+    InvalidInterval,
+    InvalidCalendar,
+    InvalidCertification,
+    InvalidTechnician,
+    InvalidRequest,
+    InvalidWindow,
+    WindowTooLarge,
+    WindowTooSmall,
+    InvalidLimit,
+    TooMany,
+    InvalidRole,
+    ForbiddenRole,
+    TenantMismatch,
+    BranchMismatch,
+    TechnicianNotFound,
+    VisitNotFound,
+    HoldNotFound,
+    AlreadyAssigned,
+    VisitNotAssigned,
+    VisitClosed,
+    NoChange,
+    InvalidAction,
+    MissingTechnician,
+    MissingRescheduleWindow,
+    InvalidHoldExpiry,
+    HoldExpired,
+    DuplicateHold,
+    StaleVersion,
+    IdempotencyConflict,
+    InvalidIdempotencyKey,
+    ApprovalInvalid,
+    TechnicianInactive,
+    TerritoryDenied,
+    MissingCertification,
+    CertificationExpired,
+    OffShiftDenied,
+    PtoConflict,
+    BlackoutConflict,
+    BreakConflict,
+    DoubleBooking,
+    HoldOverlap,
+    CalendarConflict,
+    CalendarStaleConflict,
+    MissingSkill,
+    ServiceTypeDenied,
+    PartsNotReady,
+    TravelDenied,
+    SlaMissed,
+    WindowTooShort,
+    InvalidQuery,
+    DuplicateId
+}
+
+pub fn error_code(error: DispatchError) -> str {
+    match error {
+        .InvalidIdentifier => "invalid_identifier",
+        .InvalidName => "invalid_name",
+        .InvalidOrganization => "invalid_organization",
+        .InvalidBranch => "invalid_branch",
+        .InvalidTimezone => "invalid_timezone",
+        .InvalidTimestamp => "invalid_timestamp",
+        .InvalidShift => "invalid_shift",
+        .InvalidInterval => "invalid_interval",
+        .InvalidCalendar => "invalid_calendar",
+        .InvalidCertification => "invalid_certification",
+        .InvalidTechnician => "invalid_technician",
+        .InvalidRequest => "invalid_request",
+        .InvalidWindow => "invalid_window",
+        .WindowTooLarge => "window_too_large",
+        .WindowTooSmall => "window_too_small",
+        .InvalidLimit => "invalid_limit",
+        .TooMany => "too_many",
+        .InvalidRole => "invalid_role",
+        .ForbiddenRole => "forbidden_role",
+        .TenantMismatch => "tenant_mismatch",
+        .BranchMismatch => "branch_mismatch",
+        .TechnicianNotFound => "technician_not_found",
+        .VisitNotFound => "visit_not_found",
+        .HoldNotFound => "hold_not_found",
+        .AlreadyAssigned => "already_assigned",
+        .VisitNotAssigned => "visit_not_assigned",
+        .VisitClosed => "visit_closed",
+        .NoChange => "no_change",
+        .InvalidAction => "invalid_action",
+        .MissingTechnician => "missing_technician",
+        .MissingRescheduleWindow => "missing_reschedule_window",
+        .InvalidHoldExpiry => "invalid_hold_expiry",
+        .HoldExpired => "hold_expired",
+        .DuplicateHold => "duplicate_hold",
+        .StaleVersion => "stale_version",
+        .IdempotencyConflict => "idempotency_conflict",
+        .InvalidIdempotencyKey => "invalid_idempotency_key",
+        .ApprovalInvalid => "approval_invalid",
+        .TechnicianInactive => "technician_inactive",
+        .TerritoryDenied => "territory_denied",
+        .MissingCertification => "missing_certification",
+        .CertificationExpired => "certification_expired",
+        .OffShiftDenied => "off_shift_denied",
+        .PtoConflict => "pto_conflict",
+        .BlackoutConflict => "blackout_conflict",
+        .BreakConflict => "break_conflict",
+        .DoubleBooking => "double_booking",
+        .HoldOverlap => "hold_overlap",
+        .CalendarConflict => "calendar_conflict",
+        .CalendarStaleConflict => "calendar_stale_conflict",
+        .MissingSkill => "missing_skill",
+        .ServiceTypeDenied => "service_type_denied",
+        .PartsNotReady => "parts_not_ready",
+        .TravelDenied => "travel_denied",
+        .SlaMissed => "sla_missed",
+        .WindowTooShort => "window_too_short",
+        .InvalidQuery => "invalid_query",
+        .DuplicateId => "duplicate_id"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Role { Dispatcher, Receptionist, Technician }
+
+pub fn role_wire(role: Role) -> str {
+    match role {
+        .Dispatcher => "dispatcher",
+        .Receptionist => "receptionist",
+        .Technician => "technician"
+    }
+}
+
+pub fn parse_role(text: str) -> Option<Role> {
+    match text {
+        "dispatcher" => .Some(.Dispatcher),
+        "receptionist" => .Some(.Receptionist),
+        "technician" => .Some(.Technician),
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReasonCode {
+    InactiveTechnician,
+    OutOfTerritory,
+    MissingCertification,
+    CertificationExpired,
+    MissingSkill,
+    ServiceTypeUnsupported,
+    OffShift,
+    Pto,
+    Blackout,
+    Break,
+    OverlapVisit,
+    OverlapHold,
+    CalendarBusy,
+    CalendarStale,
+    PartsNotReady,
+    TravelInfeasible,
+    SlaMissed,
+    WindowTooShort,
+    NoCapacity,
+    EarliestArrival,
+    LowWorkload,
+    HighWorkload,
+    OvertimePenalty,
+    ContinuityCustomer,
+    ContinuityAsset,
+    Proximity,
+    Distant,
+    Overtime,
+    Hold
+}
+
+pub fn reason_code(reason: ReasonCode) -> str {
+    match reason {
+        .InactiveTechnician => "inactive_technician",
+        .OutOfTerritory => "out_of_territory",
+        .MissingCertification => "missing_certification",
+        .CertificationExpired => "certification_expired",
+        .MissingSkill => "missing_skill",
+        .ServiceTypeUnsupported => "service_type_unsupported",
+        .OffShift => "off_shift",
+        .Pto => "pto",
+        .Blackout => "blackout",
+        .Break => "break",
+        .OverlapVisit => "overlap_visit",
+        .OverlapHold => "overlap_hold",
+        .CalendarBusy => "calendar_busy",
+        .CalendarStale => "calendar_stale",
+        .PartsNotReady => "parts_not_ready",
+        .TravelInfeasible => "travel_infeasible",
+        .SlaMissed => "sla_missed",
+        .WindowTooShort => "window_too_short",
+        .NoCapacity => "no_capacity",
+        .EarliestArrival => "earliest_arrival",
+        .LowWorkload => "low_workload",
+        .HighWorkload => "high_workload",
+        .OvertimePenalty => "overtime_penalty",
+        .ContinuityCustomer => "continuity_customer",
+        .ContinuityAsset => "continuity_asset",
+        .Proximity => "proximity",
+        .Distant => "distant",
+        .Overtime => "overtime",
+        .Hold => "hold"
+    }
+}
+
+pub fn reason_overridable(reason: ReasonCode) -> bool {
+    match reason {
+        .InactiveTechnician | .OutOfTerritory | .MissingCertification |
+        .CertificationExpired | .MissingSkill | .ServiceTypeUnsupported |
+        .OffShift | .Pto | .Blackout | .Break |
+        .OverlapVisit | .OverlapHold | .CalendarBusy | .CalendarStale |
+        .PartsNotReady | .TravelInfeasible | .SlaMissed => true,
+        .WindowTooShort | .NoCapacity | .EarliestArrival | .LowWorkload |
+        .HighWorkload | .OvertimePenalty | .ContinuityCustomer |
+        .ContinuityAsset | .Proximity | .Distant | .Overtime | .Hold => false
+    }
+}
+
+pub fn reason_to_error(reason: ReasonCode) -> DispatchError {
+    match reason {
+        .InactiveTechnician => .TechnicianInactive,
+        .OutOfTerritory => .TerritoryDenied,
+        .MissingCertification => .MissingCertification,
+        .CertificationExpired => .CertificationExpired,
+        .MissingSkill => .MissingSkill,
+        .ServiceTypeUnsupported => .ServiceTypeDenied,
+        .OffShift => .OffShiftDenied,
+        .Pto => .PtoConflict,
+        .Blackout => .BlackoutConflict,
+        .Break => .BreakConflict,
+        .OverlapVisit => .DoubleBooking,
+        .OverlapHold => .HoldOverlap,
+        .CalendarBusy => .CalendarConflict,
+        .CalendarStale => .CalendarStaleConflict,
+        .PartsNotReady => .PartsNotReady,
+        .TravelInfeasible => .TravelDenied,
+        .SlaMissed => .SlaMissed,
+        .WindowTooShort => .WindowTooShort,
+        .NoCapacity => .WindowTooShort,
+        _ => .InvalidAction
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared validation, time and timezone helpers
+// ---------------------------------------------------------------------------
+
+pub fn token_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 { return false }
+    let first = value.byte(0)
+    if !token_byte(first) { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = token_byte(b) || b == 45 || b == 46 || b == 58 || b == 64
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn token_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+pub fn name_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_TEXT_LEN { return false }
+    if value != value.trim() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn note_valid(value: str) -> bool {
+    if value.len() > MAX_NOTE_LEN { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 && b != 10 && b != 9 { return false }
+        if b == 127 { return false }
+    }
+    true
+}
+
+pub fn token_list_valid(items: Vec<str>, max_items: u64, allow_empty: bool) -> bool {
+    if items.is_empty() { return allow_empty }
+    if items.len() > max_items { return false }
+    let seen: Vec<str> = []
+    for item in items {
+        if !token_valid(item) || seen.contains(item.clone()) { return false }
+        seen.push(item.clone())
+    }
+    true
+}
+
+pub fn parse_utc(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > 40 || !text.ends_with("Z") { return .None }
+    let parsed = try std.time.parse_rfc3339(text)
+    let .Ok(timestamp) = parsed else { return .None }
+    if std.time.format_rfc3339(timestamp) != text { return .None }
+    if timestamp.ns % 1000000000 != 0 { return .None }
+    let seconds = timestamp.ns / 1000000000
+    if seconds < MIN_EPOCH || seconds > MAX_EPOCH { return .None }
+    .Some(seconds)
+}
+
+pub fn format_utc(seconds: i64) -> Option<str> {
+    if seconds < MIN_EPOCH || seconds > MAX_EPOCH { return .None }
+    .Some(std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 }))
+}
+
+pub fn timestamp_valid(seconds: i64) -> bool {
+    seconds >= MIN_EPOCH && seconds <= MAX_EPOCH
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+    (year, month, day)
+}
+
+// Monday = 0 .. Sunday = 6.
+priv fn weekday_from_day(day: i64) -> u64 {
+    let raw = (day + 3) % 7
+    if raw < 0 { (raw + 7).to_u64() } else { raw.to_u64() }
+}
+
+priv fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap(year) { 29 } else { 28 },
+        _ => 0
+    }
+}
+
+priv fn nth_weekday(year: i64, month: i64, weekday: u64, nth: u64) -> i64 {
+    let first = days_from_civil(year, month, 1)
+    let first_wd = weekday_from_day(first)
+    let offset = (weekday + 7 - first_wd) % 7
+    1 + offset.to_i64() + (nth - 1).to_i64() * 7
+}
+
+priv fn last_weekday(year: i64, month: i64, weekday: u64) -> i64 {
+    let last = days_in_month(year, month)
+    let last_day = days_from_civil(year, month, last)
+    let last_wd = weekday_from_day(last_day)
+    let offset = (last_wd + 7 - weekday) % 7
+    last - offset.to_i64()
+}
+
+priv fn us_offset(utc_seconds: i64, standard: i32, daylight: i32) -> i32 {
+    let year = civil_from_days(utc_seconds / 86400).0
+    let yy = year - 1
+    while yy <= year + 1 {
+        let start_day = nth_weekday(yy, 3, 6, 2)
+        let start_local = days_from_civil(yy, 3, start_day) * 86400 + 2 * HOUR
+        let start_utc = start_local - standard.to_i64() * 60
+        let end_day = nth_weekday(yy, 11, 6, 1)
+        let end_local = days_from_civil(yy, 11, end_day) * 86400 + 2 * HOUR
+        let end_utc = end_local - daylight.to_i64() * 60
+        if utc_seconds >= start_utc && utc_seconds < end_utc { return daylight }
+        yy += 1
+    }
+    standard
+}
+
+// EU transitions occur at 01:00 UTC on the last Sunday of March and October.
+priv fn eu_offset(utc_seconds: i64, standard: i32, daylight: i32) -> i32 {
+    let year = civil_from_days(utc_seconds / 86400).0
+    let yy = year - 1
+    while yy <= year + 1 {
+        let start_day = last_weekday(yy, 3, 6)
+        let start_utc = days_from_civil(yy, 3, start_day) * 86400 + HOUR
+        let end_day = last_weekday(yy, 10, 6)
+        let end_utc = days_from_civil(yy, 10, end_day) * 86400 + HOUR
+        if utc_seconds >= start_utc && utc_seconds < end_utc { return daylight }
+        yy += 1
+    }
+    standard
+}
+
+// Southern-hemisphere daylight interval: first Sunday October (02:00 local
+// standard) through first Sunday April (03:00 local daylight) the next year.
+priv fn sydney_offset(utc_seconds: i64, standard: i32, daylight: i32) -> i32 {
+    let year = civil_from_days(utc_seconds / 86400).0
+    let yy = year - 1
+    while yy <= year {
+        let start_day = nth_weekday(yy, 10, 6, 1)
+        let start_local = days_from_civil(yy, 10, start_day) * 86400 + 2 * HOUR
+        let start_utc = start_local - standard.to_i64() * 60
+        let end_day = nth_weekday(yy + 1, 4, 6, 1)
+        let end_local = days_from_civil(yy + 1, 4, end_day) * 86400 + 3 * HOUR
+        let end_utc = end_local - daylight.to_i64() * 60
+        if utc_seconds >= start_utc && utc_seconds < end_utc { return daylight }
+        yy += 1
+    }
+    standard
+}
+
+// Deterministic fixed-offset and DST-aware zones. The table is explicit and
+// bounded so no ambient host timezone or clock is consulted.
+pub fn zone_offset_minutes(name: str, utc_seconds: i64) -> Option<i32> {
+    if utc_seconds < MIN_EPOCH || utc_seconds > MAX_EPOCH { return .None }
+    match name {
+        "UTC" | "Etc/UTC" | "GMT" => .Some(0),
+        "America/New_York" => .Some(us_offset(utc_seconds, -300, -240)),
+        "America/Chicago" => .Some(us_offset(utc_seconds, -360, -300)),
+        "America/Denver" => .Some(us_offset(utc_seconds, -420, -360)),
+        "America/Los_Angeles" => .Some(us_offset(utc_seconds, -480, -420)),
+        "Europe/London" => .Some(eu_offset(utc_seconds, 0, 60)),
+        "Europe/Berlin" => .Some(eu_offset(utc_seconds, 60, 120)),
+        "Asia/Tokyo" => .Some(540),
+        "Australia/Sydney" => .Some(sydney_offset(utc_seconds, 600, 660)),
+        _ => .None
+    }
+}
+
+pub fn timezone_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    zone_offset_minutes(name, 1767225600).is_some()
+}
+
+// Convert wall-clock seconds expressed as if UTC into UTC epoch seconds.
+pub fn local_to_utc(zone: str, local_seconds: i64) -> Option<i64> {
+    let offset_a = zone_offset_minutes(zone, local_seconds)?
+    let guess = local_seconds - offset_a.to_i64() * 60
+    let offset_b = zone_offset_minutes(zone, guess)?
+    let result = local_seconds - offset_b.to_i64() * 60
+    if result < MIN_EPOCH || result > MAX_EPOCH { return .None }
+    .Some(result)
+}
+
+pub fn overlap(a_start: i64, a_end: i64, b_start: i64, b_end: i64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+priv fn push_unique_i64(mut values: Vec<i64>, value: i64) {
+    if !values.contains(value) { values.push(value) }
+}
+
+priv fn push_unique_reason(mut values: Vec<ReasonCode>, value: ReasonCode) {
+    if !values.contains(value) { values.push(value) }
+}
+
+priv fn compare_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_text(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+// ---------------------------------------------------------------------------
+// Technician availability model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct TimeInterval {
+    pub start: i64
+    pub end: i64
+}
+
+@derive(Copy, Eq)
+pub struct Shift {
+    pub weekday: u64
+    pub start_minute: u64
+    pub end_minute: u64
+}
+
+@derive(Copy, Eq)
+pub enum CalendarKind { Busy, Tentative }
+
+pub fn calendar_kind_wire(kind: CalendarKind) -> str {
+    match kind {
+        .Busy => "busy",
+        .Tentative => "tentative"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FreeBusy {
+    pub start: i64
+    pub end: i64
+    pub kind: CalendarKind
+}
+
+@derive(Eq)
+pub struct CalendarFeed {
+    pub source: str
+    pub fetched_at: i64
+    pub stale_after_seconds: i64
+    pub intervals: Vec<FreeBusy>
+}
+
+@derive(Copy, Eq)
+pub enum BlockKind { Pto, Blackout }
+
+pub fn block_kind_wire(kind: BlockKind) -> str {
+    match kind {
+        .Pto => "pto",
+        .Blackout => "blackout"
+    }
+}
+
+@derive(Eq)
+pub struct Block {
+    pub id: str
+    pub kind: BlockKind
+    pub interval: TimeInterval
+    pub reason_code: str
+}
+
+@derive(Eq)
+pub struct Certification {
+    pub code: str
+    pub expires_at: Option<i64>
+}
+
+@derive(Eq)
+pub struct Technician {
+    pub id: str
+    pub organization: str
+    pub branch_id: str
+    pub display_name: str
+    pub active: bool
+    pub timezone: str
+    pub service_types: Vec<str>
+    pub territory_ids: Vec<str>
+    pub skills: Vec<str>
+    pub certifications: Vec<Certification>
+    pub shifts: Vec<Shift>
+    pub blocks: Vec<Block>
+    pub breaks: Vec<TimeInterval>
+    pub calendars: Vec<CalendarFeed>
+    pub scheduled_minutes_week: u64
+    pub max_weekly_minutes: u64
+    pub overtime_cap_minutes: u64
+    pub base_node: str
+    pub contact_phone: str
+    pub contact_email: str
+    pub internal_notes: str
+    pub prior_customer_ids: Vec<str>
+    pub prior_asset_ids: Vec<str>
+}
+
+pub fn calendar_fresh(feed: CalendarFeed, now: i64) -> bool {
+    if feed.fetched_at > now { return false }
+    if feed.stale_after_seconds <= 0 { return false }
+    now - feed.fetched_at <= feed.stale_after_seconds
+}
+
+priv fn certifications_valid(items: Vec<Certification>) -> bool {
+    if items.len() > MAX_CERTIFICATIONS { return false }
+    let seen: Vec<str> = []
+    for cert in items {
+        if !token_valid(cert.code) || seen.contains(cert.code.clone()) { return false }
+        if cert.expires_at is .Some(expiry) {
+            if !timestamp_valid(expiry) { return false }
+        }
+        seen.push(cert.code.clone())
+    }
+    true
+}
+
+priv fn shifts_valid(items: Vec<Shift>) -> bool {
+    if items.is_empty() || items.len() > MAX_SHIFTS { return false }
+    for i in 0..items.len() {
+        let a = items[i]
+        if a.weekday > 6 || a.start_minute >= a.end_minute || a.end_minute > 1440 {
+            return false
+        }
+        for j in 0..i {
+            let b = items[j]
+            if a.weekday == b.weekday && a.start_minute < b.end_minute &&
+                b.start_minute < a.end_minute {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn blocks_valid(items: Vec<Block>) -> bool {
+    if items.len() > MAX_BLOCKS { return false }
+    let seen: Vec<str> = []
+    for block in items {
+        if !token_valid(block.id) || seen.contains(block.id.clone()) { return false }
+        if !time_interval_valid(block.interval) { return false }
+        if block.reason_code.len() > 64 { return false }
+        for i in 0..block.reason_code.len() {
+            let b = block.reason_code.byte(i)
+            if b < 32 || b == 127 { return false }
+        }
+        seen.push(block.id.clone())
+    }
+    true
+}
+
+priv fn time_interval_valid(interval: TimeInterval) -> bool {
+    timestamp_valid(interval.start) && timestamp_valid(interval.end) &&
+        interval.start < interval.end
+}
+
+priv fn breaks_valid(items: Vec<TimeInterval>) -> bool {
+    if items.len() > MAX_BLOCKS { return false }
+    for item in items {
+        if !time_interval_valid(item) { return false }
+    }
+    true
+}
+
+priv fn calendars_valid(items: Vec<CalendarFeed>) -> bool {
+    if items.len() > MAX_CALENDAR_SOURCES { return false }
+    let seen: Vec<str> = []
+    for feed in items {
+        if !token_valid(feed.source) || seen.contains(feed.source.clone()) { return false }
+        if !timestamp_valid(feed.fetched_at) { return false }
+        if feed.stale_after_seconds <= 0 || feed.stale_after_seconds > MAX_BOARD_SECONDS {
+            return false
+        }
+        if feed.intervals.len() > MAX_CALENDAR_INTERVALS { return false }
+        for item in feed.intervals {
+            if !timestamp_valid(item.start) || !timestamp_valid(item.end) ||
+                item.start >= item.end {
+                return false
+            }
+        }
+        seen.push(feed.source.clone())
+    }
+    true
+}
+
+pub fn validate_technician(tech: Technician) -> Result<(), DispatchError> {
+    if !token_valid(tech.id) { return .Err(.InvalidIdentifier) }
+    if !token_valid(tech.organization) { return .Err(.InvalidOrganization) }
+    if !token_valid(tech.branch_id) { return .Err(.InvalidBranch) }
+    if !name_valid(tech.display_name) { return .Err(.InvalidName) }
+    if !timezone_valid(tech.timezone) { return .Err(.InvalidTimezone) }
+    if !token_list_valid(tech.service_types, MAX_SERVICE_TYPES, false) {
+        return .Err(.InvalidTechnician)
+    }
+    if !token_list_valid(tech.territory_ids, MAX_TERRITORIES, false) {
+        return .Err(.InvalidTechnician)
+    }
+    if !token_list_valid(tech.skills, MAX_SKILLS, true) {
+        return .Err(.InvalidTechnician)
+    }
+    if !certifications_valid(tech.certifications) { return .Err(.InvalidCertification) }
+    if !shifts_valid(tech.shifts) { return .Err(.InvalidShift) }
+    if !blocks_valid(tech.blocks) { return .Err(.InvalidInterval) }
+    if !breaks_valid(tech.breaks) { return .Err(.InvalidInterval) }
+    if !calendars_valid(tech.calendars) { return .Err(.InvalidCalendar) }
+    if tech.max_weekly_minutes == 0 || tech.max_weekly_minutes > MAX_WORKLOAD_MINUTES {
+        return .Err(.InvalidTechnician)
+    }
+    if tech.scheduled_minutes_week > MAX_WORKLOAD_MINUTES {
+        return .Err(.InvalidTechnician)
+    }
+    if tech.overtime_cap_minutes > 1440 { return .Err(.InvalidTechnician) }
+    if !token_valid(tech.base_node) { return .Err(.InvalidIdentifier) }
+    if tech.contact_phone.is_empty() || tech.contact_phone.len() > 40 ||
+        has_control(tech.contact_phone) || phone_digits(tech.contact_phone).len() < 4 {
+        return .Err(.InvalidTechnician)
+    }
+    if !email_address_valid(tech.contact_email) {
+        return .Err(.InvalidTechnician)
+    }
+    if !note_valid(tech.internal_notes) { return .Err(.InvalidName) }
+    if !token_list_valid(tech.prior_customer_ids, MAX_LIST_ITEMS, true) {
+        return .Err(.InvalidTechnician)
+    }
+    if !token_list_valid(tech.prior_asset_ids, MAX_LIST_ITEMS, true) {
+        return .Err(.InvalidTechnician)
+    }
+    .Ok(())
+}
+
+pub fn technician_valid(tech: Technician) -> bool {
+    match validate_technician(tech) {
+        .Ok(_) => true,
+        .Err(_) => false
+    }
+}
+
+// Convert local-day shift definitions into bounded UTC intervals overlapping the
+// requested range. Callers bound the range (board <= 7 days, search <= 31 days).
+pub fn shift_intervals(tech: Technician, range_start: i64, range_end: i64) -> Vec<TimeInterval> {
+    let intervals: Vec<TimeInterval> = []
+    if range_end <= range_start { return intervals }
+    let first_day = range_start / 86400 - 2
+    let last_day = range_end / 86400 + 2
+    let day = first_day
+    while day <= last_day {
+        let weekday = weekday_from_day(day)
+        for shift in tech.shifts {
+            if shift.weekday != weekday { continue }
+            let local_day = day * 86400
+            let local_start = local_day + shift.start_minute.to_i64() * 60
+            let local_end = local_day + shift.end_minute.to_i64() * 60
+            let .Some(start) = local_to_utc(tech.timezone, local_start) else { continue }
+            let .Some(end) = local_to_utc(tech.timezone, local_end) else { continue }
+            if end > start && end > range_start && start < range_end {
+                intervals.push(TimeInterval { start, end })
+            }
+        }
+        day += 1
+    }
+    intervals.sort_by { a, b => compare_i64(a.start, b.start) }
+    intervals
+}
+
+priv fn covered_seconds(intervals: Vec<TimeInterval>, start: i64, end: i64) -> i64 {
+    if end <= start { return 0 }
+    let clipped: Vec<TimeInterval> = []
+    for item in intervals {
+        let a = if item.start > start { item.start } else { start }
+        let b = if item.end < end { item.end } else { end }
+        if b > a { clipped.push(TimeInterval { start: a, end: b }) }
+    }
+    if clipped.is_empty() { return 0 }
+    clipped.sort_by { a, b => compare_i64(a.start, b.start) }
+    let total: i64 = 0
+    let cursor_start = clipped[0].start
+    let cursor_end = clipped[0].end
+    for i in 1..clipped.len() {
+        let item = clipped[i]
+        if item.start <= cursor_end {
+            if item.end > cursor_end { cursor_end = item.end }
+        } else {
+            total += cursor_end - cursor_start
+            cursor_start = item.start
+            cursor_end = item.end
+        }
+    }
+    total += cursor_end - cursor_start
+    total
+}
+
+pub fn shift_covered_seconds(tech: Technician, start: i64, end: i64) -> i64 {
+    if end <= start { return 0 }
+    let intervals = shift_intervals(tech, start - 2 * DAY, end + 2 * DAY)
+    covered_seconds(intervals, start, end)
+}
+
+priv fn shift_covers_point(tech: Technician, at: i64) -> bool {
+    let intervals = shift_intervals(tech, at - 2 * DAY, at + 2 * DAY)
+    for item in intervals {
+        if item.start <= at && at < item.end { return true }
+    }
+    false
+}
+
+pub fn outside_shift_minutes(tech: Technician, start: i64, end: i64) -> u64 {
+    if end <= start { return 0 }
+    let covered = shift_covered_seconds(tech, start, end)
+    let total = end - start
+    let outside = total - covered
+    if outside <= 0 { return 0 }
+    ((outside + 59) / 60).to_u64()
+}
+
+@derive(Eq)
+pub struct TravelLeg {
+    pub from: str
+    pub to: str
+    pub minutes: u64
+}
+
+pub fn travel_minutes(travel: Vec<TravelLeg>, from: str, to: str) -> Option<u64> {
+    if from == to { return .Some(0) }
+    for leg in travel {
+        if leg.from == from && leg.to == to { return .Some(leg.minutes) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Visit projections, holds and availability states
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum VisitStatus { Scheduled, Traveling, OnJob, Complete, Cancelled }
+
+pub fn visit_status_wire(status: VisitStatus) -> str {
+    match status {
+        .Scheduled => "scheduled",
+        .Traveling => "traveling",
+        .OnJob => "on_job",
+        .Complete => "complete",
+        .Cancelled => "cancelled"
+    }
+}
+
+pub fn parse_visit_status(text: str) -> Option<VisitStatus> {
+    match text {
+        "scheduled" => .Some(.Scheduled),
+        "traveling" => .Some(.Traveling),
+        "on_job" => .Some(.OnJob),
+        "complete" => .Some(.Complete),
+        "cancelled" => .Some(.Cancelled),
+        _ => .None
+    }
+}
+
+@derive(Eq)
+pub struct Visit {
+    pub id: str
+    pub organization: str
+    pub branch_id: str
+    pub customer_id: str
+    pub asset_id: str
+    pub service_type: str
+    pub territory_id: str
+    pub required_skills: Vec<str>
+    pub required_certifications: Vec<str>
+    pub site_node: str
+    pub start: i64
+    pub end: i64
+    pub technician_id: Option<str>
+    pub status: VisitStatus
+    pub parts_ready: bool
+    pub version: u64
+    pub sla_deadline: Option<i64>
+}
+
+@derive(Eq)
+pub struct Hold {
+    pub id: str
+    pub organization: str
+    pub branch_id: str
+    pub visit_id: str
+    pub technician_id: str
+    pub start: i64
+    pub end: i64
+    pub expires_at: i64
+    pub version: u64
+    pub created_by: str
+    pub created_at: i64
+}
+
+@derive(Copy, Eq)
+pub enum AvailabilityState {
+    Available,
+    Tentative,
+    Assigned,
+    Traveling,
+    OnJob,
+    Break,
+    OffShift,
+    Overtime,
+    Unavailable,
+    UnknownBusy
+}
+
+pub fn availability_wire(state: AvailabilityState) -> str {
+    match state {
+        .Available => "available",
+        .Tentative => "tentative",
+        .Assigned => "assigned",
+        .Traveling => "traveling",
+        .OnJob => "on_job",
+        .Break => "break",
+        .OffShift => "off_shift",
+        .Overtime => "overtime",
+        .Unavailable => "unavailable",
+        .UnknownBusy => "unknown_busy"
+    }
+}
+
+priv fn visit_active(visit: Visit) -> bool {
+    visit.status is .Scheduled | .Traveling | .OnJob
+}
+
+priv fn visit_blocks(visit: Visit) -> bool {
+    match visit.status {
+        .Scheduled => true,
+        .Traveling => true,
+        .OnJob => true,
+        .Complete => false,
+        .Cancelled => false
+    }
+}
+
+priv fn calendar_contains(feed: CalendarFeed, at: i64) -> bool {
+    for item in feed.intervals {
+        if item.start <= at && at < item.end { return true }
+    }
+    false
+}
+
+priv fn shift_covers_fast(tech: Technician, at: i64) -> bool {
+    shift_covers_point(tech, at)
+}
+
+priv fn state_reason_at(
+    tech: Technician,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    now: i64,
+    at: i64
+) -> (AvailabilityState, Option<ReasonCode>) {
+    if !tech.active { return (.Unavailable, .Some(.InactiveTechnician)) }
+    for block in tech.blocks {
+        if block.interval.start <= at && at < block.interval.end {
+            let reason: ReasonCode = match block.kind {
+                .Pto => .Pto,
+                .Blackout => .Blackout
+            }
+            return (.Unavailable, .Some(reason))
+        }
+    }
+    for feed in tech.calendars {
+        if calendar_contains(feed, at) {
+            if calendar_fresh(feed, now) {
+                return (.UnknownBusy, .Some(.CalendarBusy))
+            }
+            return (.UnknownBusy, .Some(.CalendarStale))
+        }
+    }
+    for item in tech.breaks {
+        if item.start <= at && at < item.end {
+            return (.Break, .Some(.Break))
+        }
+    }
+    for visit in visits {
+        if visit.organization != tech.organization || visit.branch_id != tech.branch_id {
+            continue
+        }
+        if !visit_active(visit) { continue }
+        let .Some(assigned) = visit.technician_id else { continue }
+        if assigned != tech.id { continue }
+        if visit.start <= at && at < visit.end {
+            match visit.status {
+                .Traveling => return (.Traveling, .None),
+                .OnJob => return (.OnJob, .None),
+                .Scheduled => {
+                    if shift_covers_fast(tech, at) {
+                        return (.Assigned, .None)
+                    }
+                    return (.Overtime, .Some(.Overtime))
+                },
+                _ => {}
+            }
+        }
+    }
+    for hold in holds {
+        if hold.organization != tech.organization || hold.branch_id != tech.branch_id {
+            continue
+        }
+        if hold.technician_id != tech.id || hold.expires_at <= now { continue }
+        if hold.start <= at && at < hold.end {
+            return (.Tentative, .Some(.Hold))
+        }
+    }
+    if !shift_covers_fast(tech, at) {
+        return (.OffShift, .Some(.OffShift))
+    }
+    (.Available, .None)
+}
+
+pub fn availability_at(
+    tech: Technician,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    now: i64,
+    at: i64
+) -> AvailabilityState {
+    state_reason_at(tech, visits, holds, now, at).0
+}
+
+pub fn availability_reason_at(
+    tech: Technician,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    now: i64,
+    at: i64
+) -> Option<ReasonCode> {
+    state_reason_at(tech, visits, holds, now, at).1
+}
+
+// ---------------------------------------------------------------------------
+// Bounded day/week board model with role-minimized projections
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum BoardViewKind { Day, Week }
+
+pub fn board_view_wire(view: BoardViewKind) -> str {
+    match view {
+        .Day => "day",
+        .Week => "week"
+    }
+}
+
+@derive(Eq)
+pub struct BoardQuery {
+    pub organization: str
+    pub branch_id: str
+    pub actor_id: str
+    pub role: Role
+    pub start: i64
+    pub end: i64
+    pub territory_id: Option<str>
+    pub service_type: Option<str>
+    pub required_skills: Vec<str>
+    pub limit: u64
+}
+
+@derive(Copy, Eq)
+pub struct AvailabilitySegment {
+    pub start: i64
+    pub end: i64
+    pub state: AvailabilityState
+    pub reason: Option<ReasonCode>
+}
+
+@derive(Eq)
+pub struct BoardVisit {
+    pub visit_id: str
+    pub customer_id: str
+    pub asset_id: str
+    pub service_type: str
+    pub start: i64
+    pub end: i64
+    pub status: VisitStatus
+}
+
+@derive(Eq)
+pub struct BoardEntry {
+    pub technician_id: str
+    pub display_name: str
+    pub state: AvailabilityState
+    pub segments: Vec<AvailabilitySegment>
+    pub available_seconds: u64
+    pub assigned_minutes: u64
+    pub overtime_minutes: u64
+    pub workload_percent: Option<u64>
+    pub skills: Vec<str>
+    pub territories: Vec<str>
+    pub service_types: Vec<str>
+    pub certifications: Vec<str>
+    pub calendar_sources: Vec<str>
+    pub contact_phone: Option<str>
+    pub contact_email: Option<str>
+    pub internal_notes: Option<str>
+    pub visits: Vec<BoardVisit>
+}
+
+@derive(Eq)
+pub struct Board {
+    pub organization: str
+    pub branch_id: str
+    pub role: Role
+    pub view: BoardViewKind
+    pub window_start: i64
+    pub window_end: i64
+    pub entries: Vec<BoardEntry>
+    pub truncated: bool
+}
+
+priv fn validate_board_query(query: BoardQuery) -> Result<(), DispatchError> {
+    if !token_valid(query.organization) { return .Err(.InvalidOrganization) }
+    if !token_valid(query.branch_id) { return .Err(.InvalidBranch) }
+    if !token_valid(query.actor_id) { return .Err(.InvalidIdentifier) }
+    if !timestamp_valid(query.start) || !timestamp_valid(query.end) {
+        return .Err(.InvalidTimestamp)
+    }
+    if query.start >= query.end { return .Err(.InvalidWindow) }
+    let duration = query.end - query.start
+    if duration < MIN_BOARD_SECONDS { return .Err(.WindowTooSmall) }
+    if duration > MAX_BOARD_SECONDS { return .Err(.WindowTooLarge) }
+    if query.territory_id is .Some(territory) {
+        if !token_valid(territory) { return .Err(.InvalidIdentifier) }
+    }
+    if query.service_type is .Some(service_type) {
+        if !token_valid(service_type) { return .Err(.InvalidIdentifier) }
+    }
+    if !token_list_valid(query.required_skills, MAX_SKILLS, true) {
+        return .Err(.InvalidIdentifier)
+    }
+    if query.limit == 0 || query.limit > MAX_BOARD_LIMIT { return .Err(.InvalidLimit) }
+    .Ok(())
+}
+
+priv fn tech_matches_board_filter(tech: Technician, query: BoardQuery) -> bool {
+    if tech.organization != query.organization || tech.branch_id != query.branch_id {
+        return false
+    }
+    if query.territory_id is .Some(territory) {
+        if !tech.territory_ids.contains(territory) { return false }
+    }
+    if query.service_type is .Some(service_type) {
+        if !tech.service_types.contains(service_type) { return false }
+    }
+    for skill in query.required_skills {
+        if !tech.skills.contains(skill.clone()) { return false }
+    }
+    true
+}
+
+priv fn tech_has_required_skills(tech: Technician, required: Vec<str>) -> bool {
+    for skill in required {
+        if !tech.skills.contains(skill.clone()) { return false }
+    }
+    true
+}
+
+priv fn cert_display(cert: Certification, include_expiry: bool, role: Role) -> str {
+    if include_expiry && role == .Dispatcher {
+        match cert.expires_at {
+            .Some(expiry) => match format_utc(expiry) {
+                .Some(text) => "${cert.code}:${text}",
+                .None => cert.code.clone()
+            },
+            .None => cert.code.clone()
+        }
+    } else {
+        cert.code.clone()
+    }
+}
+
+priv fn boundaries_for(
+    tech: Technician,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    now: i64,
+    start: i64,
+    end: i64
+) -> Vec<i64> {
+    let bounds: Vec<i64> = [start, end]
+    let shifts = shift_intervals(tech, start - DAY, end + DAY)
+    for item in shifts {
+        if item.start > start && item.start < end { push_unique_i64(mut bounds, item.start) }
+        if item.end > start && item.end < end { push_unique_i64(mut bounds, item.end) }
+    }
+    for block in tech.blocks {
+        if block.interval.start > start && block.interval.start < end {
+            push_unique_i64(mut bounds, block.interval.start)
+        }
+        if block.interval.end > start && block.interval.end < end {
+            push_unique_i64(mut bounds, block.interval.end)
+        }
+    }
+    for item in tech.breaks {
+        if item.start > start && item.start < end { push_unique_i64(mut bounds, item.start) }
+        if item.end > start && item.end < end { push_unique_i64(mut bounds, item.end) }
+    }
+    for feed in tech.calendars {
+        for item in feed.intervals {
+            if item.start > start && item.start < end { push_unique_i64(mut bounds, item.start) }
+            if item.end > start && item.end < end { push_unique_i64(mut bounds, item.end) }
+        }
+    }
+    for visit in visits {
+        if visit.organization != tech.organization || visit.branch_id != tech.branch_id {
+            continue
+        }
+        if !visit_active(visit) { continue }
+        let .Some(assigned) = visit.technician_id else { continue }
+        if assigned != tech.id { continue }
+        if visit.start > start && visit.start < end { push_unique_i64(mut bounds, visit.start) }
+        if visit.end > start && visit.end < end { push_unique_i64(mut bounds, visit.end) }
+    }
+    for hold in holds {
+        if hold.organization != tech.organization || hold.branch_id != tech.branch_id {
+            continue
+        }
+        if hold.technician_id != tech.id || hold.expires_at <= now { continue }
+        if hold.start > start && hold.start < end { push_unique_i64(mut bounds, hold.start) }
+        if hold.end > start && hold.end < end { push_unique_i64(mut bounds, hold.end) }
+    }
+    bounds.sort()
+    bounds
+}
+
+priv fn merge_segments(raw: Vec<AvailabilitySegment>) -> Vec<AvailabilitySegment> {
+    let out: Vec<AvailabilitySegment> = []
+    let has = false
+    let last = AvailabilitySegment {
+        start: 0, end: 0, state: .Available, reason: .None
+    }
+    for seg in raw {
+        if has && last.state == seg.state && last.reason == seg.reason {
+            last = AvailabilitySegment {
+                start: last.start, end: seg.end,
+                state: seg.state, reason: seg.reason
+            }
+        } else {
+            if has { out.push(last) }
+            last = seg
+            has = true
+        }
+    }
+    if has { out.push(last) }
+    out
+}
+
+priv fn board_entry_for(
+    tech: Technician,
+    query: BoardQuery,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    now: i64
+) -> Result<BoardEntry, DispatchError> {
+    let bounds = boundaries_for(tech, visits, holds, now, query.start, query.end)
+    let raw: Vec<AvailabilitySegment> = []
+    for i in 0..bounds.len() - 1 {
+        let a = bounds[i]
+        let b = bounds[i + 1]
+        if b <= a { continue }
+        let mid = a + (b - a) / 2
+        let evaluated = state_reason_at(tech, visits, holds, now, mid)
+        raw.push(AvailabilitySegment {
+            start: a, end: b, state: evaluated.0, reason: evaluated.1
+        })
+        if raw.len() > MAX_BOARD_SEGMENTS { return .Err(.TooMany) }
+    }
+    let segments = merge_segments(raw)
+    if segments.len() > MAX_BOARD_SEGMENTS { return .Err(.TooMany) }
+
+    let available_seconds: u64 = 0
+    let overtime_minutes: u64 = 0
+    for seg in segments.clone() {
+        let span = (seg.end - seg.start).to_u64()
+        if seg.state == .Available { available_seconds += span }
+        if seg.state == .Overtime { overtime_minutes += (span + 59) / 60 }
+    }
+
+    let assigned_seconds: i64 = 0
+    let board_visits: Vec<BoardVisit> = []
+    for visit in visits {
+        if visit.organization != tech.organization || visit.branch_id != tech.branch_id {
+            continue
+        }
+        let .Some(assigned) = visit.technician_id else { continue }
+        if assigned != tech.id || visit.status == .Cancelled { continue }
+        let a = if visit.start > query.start { visit.start } else { query.start }
+        let b = if visit.end < query.end { visit.end } else { query.end }
+        if b > a && visit.status != .Complete {
+            assigned_seconds += b - a
+        }
+        if b > a {
+            board_visits.push(BoardVisit {
+                visit_id: visit.id.clone(),
+                customer_id: visit.customer_id.clone(),
+                asset_id: visit.asset_id.clone(),
+                service_type: visit.service_type.clone(),
+                start: visit.start,
+                end: visit.end,
+                status: visit.status
+            })
+        }
+    }
+    board_visits.sort_by { a, b =>
+        let first = compare_i64(a.start, b.start)
+        if first != .Equal { first } else { compare_text(a.visit_id, b.visit_id) }
+    }
+
+    let focus = if now >= query.start && now < query.end { now } else { query.start }
+    let focus_state = state_reason_at(tech, visits, holds, now, focus).0
+
+    let role = query.role
+    let phone: Option<str> = match role {
+        .Dispatcher => .Some(tech.contact_phone.clone()),
+        .Receptionist => .Some(mask_phone(tech.contact_phone)),
+        .Technician => .None
+    }
+    let email: Option<str> = match role {
+        .Dispatcher => .Some(tech.contact_email.clone()),
+        .Receptionist => .Some(mask_email(tech.contact_email)),
+        .Technician => .None
+    }
+    let notes: Option<str> = if role == .Dispatcher { .Some(tech.internal_notes.clone()) } else { .None }
+    let calendar_sources: Vec<str> = if role == .Dispatcher {
+        let list: Vec<str> = []
+        for feed in tech.calendars { list.push(feed.source.clone()) }
+        list
+    } else {
+        []
+    }
+    let workload_percent: Option<u64> = if role == .Dispatcher && tech.max_weekly_minutes > 0 {
+        .Some(tech.scheduled_minutes_week * 100 / tech.max_weekly_minutes)
+    } else {
+        .None
+    }
+    let include_expiry = role == .Dispatcher
+    let certifications: Vec<str> = []
+    for cert in tech.certifications {
+        certifications.push(cert_display(cert, include_expiry, role))
+    }
+    .Ok(BoardEntry {
+        technician_id: tech.id.clone(),
+        display_name: tech.display_name.clone(),
+        state: focus_state,
+        segments,
+        available_seconds,
+        assigned_minutes: ((assigned_seconds + 59) / 60).to_u64(),
+        overtime_minutes,
+        workload_percent,
+        skills: tech.skills.clone(),
+        territories: tech.territory_ids.clone(),
+        service_types: tech.service_types.clone(),
+        certifications,
+        calendar_sources,
+        contact_phone: phone,
+        contact_email: email,
+        internal_notes: notes,
+        visits: board_visits
+    })
+}
+
+pub fn board_query(
+    query: BoardQuery,
+    technicians: Vec<Technician>,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    now: i64
+) -> Result<Board, DispatchError> {
+    match validate_board_query(query) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !timestamp_valid(now) { return .Err(.InvalidTimestamp) }
+    if technicians.len() > MAX_TECHNICIANS || visits.len() > MAX_VISITS ||
+        holds.len() > MAX_HOLDS {
+        return .Err(.TooMany)
+    }
+    for tech in technicians {
+        match validate_technician(tech) {
+            .Ok(_) => {},
+            .Err(error) => { return .Err(error) }
+        }
+    }
+    let matched: Vec<Technician> = []
+    for tech in technicians {
+        if !tech_matches_board_filter(tech, query) { continue }
+        if query.role == .Technician && tech.id != query.actor_id { continue }
+        matched.push(tech.clone())
+    }
+    matched.sort_by { a, b => compare_text(a.id, b.id) }
+    let truncated = matched.len() > query.limit
+    let limit = query.limit
+    let entries: Vec<BoardEntry> = []
+    let index: u64 = 0
+    for tech in matched {
+        if index >= limit { break }
+        match board_entry_for(tech, query, visits, holds, now) {
+            .Ok(entry) => entries.push(entry),
+            .Err(error) => { return .Err(error) }
+        }
+        index += 1
+    }
+    let view: BoardViewKind = if query.end - query.start <= DAY { .Day } else { .Week }
+    .Ok(Board {
+        organization: query.organization.clone(),
+        branch_id: query.branch_id.clone(),
+        role: query.role,
+        view,
+        window_start: query.start,
+        window_end: query.end,
+        entries,
+        truncated
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Candidate fit and explainable ranking
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ServiceRequest {
+    pub organization: str
+    pub branch_id: str
+    pub customer_id: str
+    pub asset_id: str
+    pub service_type: str
+    pub territory_id: str
+    pub required_skills: Vec<str>
+    pub required_certifications: Vec<str>
+    pub site_node: str
+    pub window_start: i64
+    pub window_end: i64
+    pub duration_seconds: i64
+    pub parts_ready: bool
+    pub sla_deadline: Option<i64>
+    pub max_travel_minutes: u64
+    pub allow_overtime: bool
+}
+
+@derive(Eq)
+pub struct CandidateEvaluation {
+    pub technician_id: str
+    pub display_name: str
+    pub eligible: bool
+    pub score: i64
+    pub arrival_start: Option<i64>
+    pub arrival_end: Option<i64>
+    pub travel_minutes: u64
+    pub workload_minutes_after: u64
+    pub overtime_minutes: u64
+    pub reasons: Vec<ReasonCode>
+}
+
+@derive(Eq)
+pub struct Ranking {
+    pub organization: str
+    pub branch_id: str
+    pub window_start: i64
+    pub window_end: i64
+    pub eligible_count: u64
+    pub candidates: Vec<CandidateEvaluation>
+}
+
+@derive(Eq)
+pub struct NextAvailable {
+    pub technician_id: str
+    pub start: i64
+    pub end: i64
+    pub travel_minutes: u64
+    pub overtime_minutes: u64
+    pub score: i64
+}
+
+pub fn reason_codes(reasons: Vec<ReasonCode>) -> Vec<str> {
+    let codes: Vec<str> = []
+    for reason in reasons { codes.push(reason_code(reason)) }
+    codes
+}
+
+priv fn travel_leg_valid(leg: TravelLeg) -> bool {
+    token_valid(leg.from) && token_valid(leg.to) && leg.minutes <= 240
+}
+
+pub fn validate_service_request(request: ServiceRequest) -> Result<(), DispatchError> {
+    if !token_valid(request.organization) { return .Err(.InvalidOrganization) }
+    if !token_valid(request.branch_id) { return .Err(.InvalidBranch) }
+    if !token_valid(request.customer_id) || !token_valid(request.asset_id) ||
+        !token_valid(request.service_type) || !token_valid(request.territory_id) ||
+        !token_valid(request.site_node) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !token_list_valid(request.required_skills, MAX_SKILLS, true) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !token_list_valid(request.required_certifications, MAX_SKILLS, true) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !timestamp_valid(request.window_start) || !timestamp_valid(request.window_end) {
+        return .Err(.InvalidTimestamp)
+    }
+    if request.window_start >= request.window_end { return .Err(.InvalidWindow) }
+    if request.duration_seconds <= 0 || request.duration_seconds > MAX_SERVICE_SECONDS {
+        return .Err(.InvalidRequest)
+    }
+    if request.max_travel_minutes > 240 { return .Err(.InvalidRequest) }
+    if request.sla_deadline is .Some(deadline) {
+        if !timestamp_valid(deadline) { return .Err(.InvalidTimestamp) }
+    }
+    .Ok(())
+}
+
+pub fn service_request_valid(request: ServiceRequest) -> bool {
+    match validate_service_request(request) {
+        .Ok(_) => true,
+        .Err(_) => false
+    }
+}
+
+priv fn validate_travel(travel: Vec<TravelLeg>) -> Result<(), DispatchError> {
+    if travel.len() > MAX_TRAVEL_LEGS { return .Err(.TooMany) }
+    for leg in travel {
+        if !travel_leg_valid(leg) { return .Err(.InvalidRequest) }
+    }
+    .Ok(())
+}
+
+priv fn duration_minutes(seconds: i64) -> u64 {
+    ((seconds + 59) / 60).to_u64()
+}
+
+priv fn cert_expired(certs: Vec<Certification>, code: str, at: i64) -> Option<bool> {
+    for cert in certs {
+        if cert.code == code {
+            match cert.expires_at {
+                .Some(expiry) => return .Some(expiry <= at),
+                .None => return .Some(false)
+            }
+        }
+    }
+    .None
+}
+
+priv fn validate_fit_inputs(
+    request: ServiceRequest,
+    technicians: Vec<Technician>,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    travel: Vec<TravelLeg>,
+    now: i64
+) -> Result<(), DispatchError> {
+    match validate_service_request(request) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !timestamp_valid(now) { return .Err(.InvalidTimestamp) }
+    if technicians.len() > MAX_TECHNICIANS || visits.len() > MAX_VISITS ||
+        holds.len() > MAX_HOLDS {
+        return .Err(.TooMany)
+    }
+    match validate_travel(travel) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    .Ok(())
+}
+
+priv fn precheck_reasons(
+    request: ServiceRequest,
+    tech: Technician,
+    travel: Vec<TravelLeg>
+) -> (Vec<ReasonCode>, u64) {
+    let reasons: Vec<ReasonCode> = []
+    if !tech.active { push_unique_reason(mut reasons, .InactiveTechnician) }
+    if !tech.territory_ids.contains(request.territory_id.clone()) {
+        push_unique_reason(mut reasons, .OutOfTerritory)
+    }
+    if !tech.service_types.contains(request.service_type.clone()) {
+        push_unique_reason(mut reasons, .ServiceTypeUnsupported)
+    }
+    for skill in request.required_skills {
+        if !tech.skills.contains(skill.clone()) {
+            push_unique_reason(mut reasons, .MissingSkill)
+        }
+    }
+    for code in request.required_certifications {
+        match cert_expired(tech.certifications, code, request.window_start) {
+            .None => push_unique_reason(mut reasons, .MissingCertification),
+            .Some(_) => {}
+        }
+    }
+    if !request.parts_ready { push_unique_reason(mut reasons, .PartsNotReady) }
+    let travel_minutes_value = match travel_minutes(travel, tech.base_node, request.site_node) {
+        .Some(value) => {
+            if value > request.max_travel_minutes {
+                push_unique_reason(mut reasons, .TravelInfeasible)
+            }
+            value
+        },
+        .None => {
+            push_unique_reason(mut reasons, .TravelInfeasible)
+            0
+        }
+    }
+    (reasons, travel_minutes_value)
+}
+
+struct SlotCheck {
+    failures: Vec<ReasonCode>,
+    overtime_minutes: u64,
+    workload_minutes_after: u64
+}
+
+priv fn check_slot(
+    request: ServiceRequest,
+    tech: Technician,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    shifts: Vec<TimeInterval>,
+    travel_minutes_value: u64,
+    now: i64,
+    start: i64
+) -> SlotCheck {
+    let failures: Vec<ReasonCode> = []
+    let end = start + request.duration_seconds
+    let travel_seconds = travel_minutes_value.to_i64() * 60
+    let occupied_start = start - travel_seconds
+    if start > request.window_end - request.duration_seconds {
+        push_unique_reason(mut failures, .WindowTooShort)
+        return SlotCheck {
+            failures, overtime_minutes: 0,
+            workload_minutes_after: tech.scheduled_minutes_week
+        }
+    }
+    if request.sla_deadline is .Some(deadline) {
+        if start > deadline { push_unique_reason(mut failures, .SlaMissed) }
+    }
+    if occupied_start < MIN_EPOCH || end > MAX_EPOCH {
+        push_unique_reason(mut failures, .TravelInfeasible)
+    }
+    for code in request.required_certifications {
+        match cert_expired(tech.certifications, code, start) {
+            .Some(true) => push_unique_reason(mut failures, .CertificationExpired),
+            .None => push_unique_reason(mut failures, .MissingCertification),
+            .Some(false) => {}
+        }
+    }
+    let covered = covered_seconds(shifts, occupied_start, end)
+    let total = end - occupied_start
+    let outside_seconds = if total > covered { total - covered } else { 0 }
+    let outside_minutes = if outside_seconds <= 0 { 0 } else {
+        ((outside_seconds + 59) / 60).to_u64()
+    }
+    let overtime_minutes: u64 = 0
+    if outside_minutes > 0 {
+        if request.allow_overtime && outside_minutes <= tech.overtime_cap_minutes {
+            overtime_minutes = outside_minutes
+        } else {
+            push_unique_reason(mut failures, .OffShift)
+        }
+    }
+    for block in tech.blocks {
+        if overlap(occupied_start, end, block.interval.start, block.interval.end) {
+            match block.kind {
+                .Pto => push_unique_reason(mut failures, .Pto),
+                .Blackout => push_unique_reason(mut failures, .Blackout)
+            }
+        }
+    }
+    for item in tech.breaks {
+        if overlap(occupied_start, end, item.start, item.end) {
+            push_unique_reason(mut failures, .Break)
+        }
+    }
+    for visit in visits {
+        if visit.organization != tech.organization || visit.branch_id != tech.branch_id {
+            continue
+        }
+        if !visit_blocks(visit) { continue }
+        let .Some(assigned) = visit.technician_id else { continue }
+        if assigned != tech.id { continue }
+        if overlap(occupied_start, end, visit.start, visit.end) {
+            push_unique_reason(mut failures, .OverlapVisit)
+        }
+    }
+    for hold in holds {
+        if hold.organization != tech.organization || hold.branch_id != tech.branch_id {
+            continue
+        }
+        if hold.technician_id != tech.id || hold.expires_at <= now { continue }
+        if overlap(occupied_start, end, hold.start, hold.end) {
+            push_unique_reason(mut failures, .OverlapHold)
+        }
+    }
+    for feed in tech.calendars {
+        let fresh = calendar_fresh(feed, now)
+        for item in feed.intervals {
+            if overlap(occupied_start, end, item.start, item.end) {
+                if fresh {
+                    push_unique_reason(mut failures, .CalendarBusy)
+                } else {
+                    push_unique_reason(mut failures, .CalendarStale)
+                }
+            }
+        }
+    }
+    SlotCheck {
+        failures,
+        overtime_minutes,
+        workload_minutes_after: tech.scheduled_minutes_week +
+            duration_minutes(request.duration_seconds) + travel_minutes_value
+    }
+}
+
+priv fn align_step(value: i64) -> i64 {
+    let rem = value % STEP_SECONDS
+    if rem == 0 { value } else { value + (STEP_SECONDS - rem) }
+}
+
+priv fn candidate_starts(
+    request: ServiceRequest,
+    tech: Technician,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    shifts: Vec<TimeInterval>,
+    travel_minutes_value: u64,
+    now: i64,
+    window_start: i64,
+    window_end: i64,
+    max_start: i64
+) -> Vec<i64> {
+    let raw: Vec<i64> = [window_start]
+    let grid = align_step(window_start)
+    let step = grid
+    let guard: u64 = 0
+    while step <= max_start && guard < 5000 {
+        raw.push(step)
+        step += STEP_SECONDS
+        guard += 1
+    }
+    let travel_seconds = travel_minutes_value.to_i64() * 60
+    for item in shifts {
+        let start = item.start + travel_seconds
+        if start >= window_start && start <= max_start { raw.push(start) }
+    }
+    for block in tech.blocks {
+        let candidate = block.interval.end + travel_seconds
+        if candidate >= window_start && candidate <= max_start { raw.push(candidate) }
+    }
+    for item in tech.breaks {
+        let candidate = item.end + travel_seconds
+        if candidate >= window_start && candidate <= max_start { raw.push(candidate) }
+    }
+    for visit in visits {
+        if visit.organization != tech.organization || visit.branch_id != tech.branch_id {
+            continue
+        }
+        if !visit_blocks(visit) { continue }
+        let .Some(assigned) = visit.technician_id else { continue }
+        if assigned != tech.id { continue }
+        let candidate = visit.end + travel_seconds
+        if candidate >= window_start && candidate <= max_start { raw.push(candidate) }
+    }
+    for hold in holds {
+        if hold.organization != tech.organization || hold.branch_id != tech.branch_id {
+            continue
+        }
+        if hold.technician_id != tech.id || hold.expires_at <= now { continue }
+        let candidate = hold.end + travel_seconds
+        if candidate >= window_start && candidate <= max_start { raw.push(candidate) }
+    }
+    for feed in tech.calendars {
+        for item in feed.intervals {
+            let candidate = item.end + travel_seconds
+            if candidate >= window_start && candidate <= max_start { raw.push(candidate) }
+        }
+    }
+    raw.sort()
+    let unique: Vec<i64> = []
+    let has = false
+    let previous: i64 = 0
+    for value in raw {
+        if !has || value != previous {
+            unique.push(value)
+            previous = value
+            has = true
+        }
+    }
+    unique
+}
+
+priv fn evaluate_eligible(
+    request: ServiceRequest,
+    tech: Technician,
+    start: i64,
+    travel_minutes_value: u64,
+    overtime_minutes: u64,
+    workload_after: u64
+) -> CandidateEvaluation {
+    let end = start + request.duration_seconds
+    let delay_seconds = start - request.window_start
+    let delay_minutes = if delay_seconds <= 0 { 0 } else { (delay_seconds / 60).to_u64() }
+    let clipped_delay = if delay_minutes > 240 { 240 } else { delay_minutes }
+    let arrival_score = (240 - clipped_delay).to_i64()
+    let utilization = if tech.max_weekly_minutes > 0 {
+        workload_after * 100 / tech.max_weekly_minutes
+    } else {
+        100
+    }
+    let capped_util = if utilization > 150 { 150 } else { utilization }
+    let load_score = (150 - capped_util).to_i64()
+    let prox_score = if travel_minutes_value >= 60 {
+        0
+    } else {
+        (60 - travel_minutes_value).to_i64()
+    }
+    let capped_overtime = if overtime_minutes > 100 { 100 } else { overtime_minutes }
+    let overtime_penalty = (capped_overtime * 2).to_i64()
+    let continuity_customer = tech.prior_customer_ids.contains(request.customer_id.clone())
+    let continuity_asset = tech.prior_asset_ids.contains(request.asset_id.clone())
+    let continuity_score: i64 = if continuity_customer { 40 } else { 0 } +
+        if continuity_asset { 20 } else { 0 }
+    let score = arrival_score + load_score + prox_score - overtime_penalty + continuity_score
+
+    let reasons: Vec<ReasonCode> = [.EarliestArrival]
+    if utilization <= 70 {
+        reasons.push(.LowWorkload)
+    } else if utilization >= 85 {
+        reasons.push(.HighWorkload)
+    }
+    if overtime_minutes > 0 { reasons.push(.OvertimePenalty) }
+    if continuity_customer { reasons.push(.ContinuityCustomer) }
+    if continuity_asset { reasons.push(.ContinuityAsset) }
+    if travel_minutes_value <= 30 {
+        reasons.push(.Proximity)
+    } else {
+        reasons.push(.Distant)
+    }
+    CandidateEvaluation {
+        technician_id: tech.id.clone(),
+        display_name: tech.display_name.clone(),
+        eligible: true,
+        score,
+        arrival_start: .Some(start),
+        arrival_end: .Some(end),
+        travel_minutes: travel_minutes_value,
+        workload_minutes_after: workload_after,
+        overtime_minutes,
+        reasons
+    }
+}
+
+priv fn evaluate_candidate_window(
+    request: ServiceRequest,
+    tech: Technician,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    travel: Vec<TravelLeg>,
+    now: i64,
+    window_start: i64,
+    window_end: i64
+) -> CandidateEvaluation {
+    let pre = precheck_reasons(request, tech, travel)
+    if !pre.0.is_empty() {
+        return CandidateEvaluation {
+            technician_id: tech.id.clone(),
+            display_name: tech.display_name.clone(),
+            eligible: false,
+            score: 0,
+            arrival_start: .None,
+            arrival_end: .None,
+            travel_minutes: pre.1,
+            workload_minutes_after: tech.scheduled_minutes_week,
+            overtime_minutes: 0,
+            reasons: pre.0
+        }
+    }
+    let travel_minutes_value = pre.1
+    let duration = request.duration_seconds
+    let max_start = window_end - duration
+    if request.sla_deadline is .Some(deadline) {
+        if deadline < max_start { max_start = deadline }
+    }
+    if max_start < window_start {
+        let reasons: Vec<ReasonCode> = []
+        if request.sla_deadline is .Some(deadline) {
+            if deadline < window_start { reasons.push(.SlaMissed) }
+        }
+        if reasons.is_empty() { reasons.push(.WindowTooShort) }
+        return CandidateEvaluation {
+            technician_id: tech.id.clone(),
+            display_name: tech.display_name.clone(),
+            eligible: false,
+            score: 0,
+            arrival_start: .None,
+            arrival_end: .None,
+            travel_minutes: travel_minutes_value,
+            workload_minutes_after: tech.scheduled_minutes_week,
+            overtime_minutes: 0,
+            reasons
+        }
+    }
+    let shifts = shift_intervals(tech, window_start - 2 * DAY, window_end + 2 * DAY)
+    let starts = candidate_starts(
+        request, tech, visits, holds,
+        shifts, travel_minutes_value, now, window_start, window_end, max_start)
+    if starts.len() > 8192 {
+        return CandidateEvaluation {
+            technician_id: tech.id.clone(),
+            display_name: tech.display_name.clone(),
+            eligible: false,
+            score: 0,
+            arrival_start: .None,
+            arrival_end: .None,
+            travel_minutes: travel_minutes_value,
+            workload_minutes_after: tech.scheduled_minutes_week,
+            overtime_minutes: 0,
+            reasons: [.NoCapacity]
+        }
+    }
+    let failures: Vec<ReasonCode> = []
+    for start in starts {
+        let checked = check_slot(
+            request, tech, visits, holds,
+            shifts, travel_minutes_value, now, start)
+        if checked.failures.is_empty() {
+            return evaluate_eligible(
+                request, tech, start, travel_minutes_value,
+                checked.overtime_minutes, checked.workload_minutes_after)
+        }
+        for reason in checked.failures {
+            push_unique_reason(mut failures, reason)
+        }
+    }
+    if failures.is_empty() { failures.push(.NoCapacity) }
+    if request.sla_deadline is .Some(deadline) {
+        if !failures.contains(.SlaMissed) &&
+            deadline < window_start + travel_minutes_value.to_i64() * 60 {
+            failures.push(.SlaMissed)
+        }
+    }
+    CandidateEvaluation {
+        technician_id: tech.id.clone(),
+        display_name: tech.display_name.clone(),
+        eligible: false,
+        score: 0,
+        arrival_start: .None,
+        arrival_end: .None,
+        travel_minutes: travel_minutes_value,
+        workload_minutes_after: tech.scheduled_minutes_week,
+        overtime_minutes: 0,
+        reasons: failures
+    }
+}
+
+priv fn compare_optional_i64(a: Option<i64>, b: Option<i64>) -> Ordering {
+    match a {
+        .Some(left) => match b {
+            .Some(right) => compare_i64(left, right),
+            .None => .Less
+        },
+        .None => match b {
+            .Some(_) => .Greater,
+            .None => .Equal
+        }
+    }
+}
+
+priv fn compare_evaluations(a: CandidateEvaluation, b: CandidateEvaluation) -> Ordering {
+    if a.eligible != b.eligible {
+        return if a.eligible { .Less } else { .Greater }
+    }
+    if a.eligible {
+        let score_order = compare_i64(b.score, a.score)
+        if score_order != .Equal { return score_order }
+        let arrival_order = compare_optional_i64(a.arrival_start, b.arrival_start)
+        if arrival_order != .Equal { return arrival_order }
+        let travel_order = compare_u64(a.travel_minutes, b.travel_minutes)
+        if travel_order != .Equal { return travel_order }
+        let workload_order = compare_u64(a.workload_minutes_after, b.workload_minutes_after)
+        if workload_order != .Equal { return workload_order }
+    }
+    compare_text(a.technician_id, b.technician_id)
+}
+
+pub fn rank_candidates(
+    request: ServiceRequest,
+    technicians: Vec<Technician>,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    travel: Vec<TravelLeg>,
+    now: i64
+) -> Result<Ranking, DispatchError> {
+    match validate_fit_inputs(request, technicians, visits,
+        holds, travel, now) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if request.window_end - request.window_start > MAX_FIT_WINDOW_SECONDS {
+        return .Err(.WindowTooLarge)
+    }
+    let candidates: Vec<CandidateEvaluation> = []
+    for tech in technicians {
+        if tech.organization != request.organization || tech.branch_id != request.branch_id {
+            continue
+        }
+        match validate_technician(tech) {
+            .Ok(_) => {},
+            .Err(error) => { return .Err(error) }
+        }
+        let evaluation = evaluate_candidate_window(
+            request, tech, visits, holds,
+            travel, now, request.window_start, request.window_end)
+        candidates.push(evaluation)
+    }
+    candidates.sort_by { a, b => compare_evaluations(a, b) }
+    let eligible_count: u64 = 0
+    for candidate in candidates {
+        if candidate.eligible { eligible_count += 1 }
+    }
+    .Ok(Ranking {
+        organization: request.organization.clone(),
+        branch_id: request.branch_id.clone(),
+        window_start: request.window_start,
+        window_end: request.window_end,
+        eligible_count,
+        candidates
+    })
+}
+
+pub fn evaluate_candidate(
+    request: ServiceRequest,
+    technician: Technician,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    travel: Vec<TravelLeg>,
+    now: i64
+) -> Result<CandidateEvaluation, DispatchError> {
+    match validate_fit_inputs(request, [technician.clone()], visits,
+        holds, travel, now) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if request.window_end - request.window_start > MAX_FIT_WINDOW_SECONDS {
+        return .Err(.WindowTooLarge)
+    }
+    if technician.organization != request.organization {
+        return .Err(.TenantMismatch)
+    }
+    if technician.branch_id != request.branch_id {
+        return .Err(.BranchMismatch)
+    }
+    match validate_technician(technician) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    .Ok(evaluate_candidate_window(
+        request, technician, visits, holds, travel, now,
+        request.window_start, request.window_end))
+}
+
+pub fn next_available(
+    request: ServiceRequest,
+    technician: Technician,
+    visits: Vec<Visit>,
+    holds: Vec<Hold>,
+    travel: Vec<TravelLeg>,
+    now: i64,
+    search_start: i64,
+    max_days: u64
+) -> Result<Option<NextAvailable>, DispatchError> {
+    match validate_fit_inputs(request, [technician.clone()], visits,
+        holds, travel, now) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !timestamp_valid(search_start) { return .Err(.InvalidTimestamp) }
+    if max_days == 0 || max_days > MAX_SEARCH_DAYS { return .Err(.InvalidWindow) }
+    if technician.organization != request.organization {
+        return .Err(.TenantMismatch)
+    }
+    if technician.branch_id != request.branch_id {
+        return .Err(.BranchMismatch)
+    }
+    match validate_technician(technician) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let span = max_days.to_i64() * DAY
+    let window_end = search_start + span
+    if window_end > MAX_EPOCH { window_end = MAX_EPOCH }
+    if window_end <= search_start { return .Err(.InvalidWindow) }
+    let effective = request.clone()
+    effective.window_start = search_start
+    effective.window_end = window_end
+    let evaluation = evaluate_candidate_window(
+        effective, technician, visits, holds, travel, now,
+        search_start, window_end)
+    if evaluation.eligible {
+        let .Some(start) = evaluation.arrival_start else { return .Ok(.None) }
+        let .Some(end) = evaluation.arrival_end else { return .Ok(.None) }
+        return .Ok(.Some(NextAvailable {
+            technician_id: technician.id.clone(),
+            start,
+            end,
+            travel_minutes: evaluation.travel_minutes,
+            overtime_minutes: evaluation.overtime_minutes,
+            score: evaluation.score
+        }))
+    }
+    .Ok(.None)
+}
+
+// ---------------------------------------------------------------------------
+// Receptionist search, role-based contact masking and accessibility helpers
+// ---------------------------------------------------------------------------
+
+pub const MAX_DIRECTORY_ENTRIES: u64 = 512
+pub const MAX_ADDRESS_LEN: u64 = 200
+pub const MAX_DIRECTORY_NAME_LEN: u64 = 120
+
+@derive(Eq)
+pub struct DirectoryEntry {
+    pub id: str
+    pub organization: str
+    pub branch_id: str
+    pub customer_id: str
+    pub customer_name: str
+    pub customer_phone: str
+    pub customer_email: str
+    pub address: str
+    pub asset_id: str
+    pub asset_name: str
+    pub asset_serial: str
+    pub service_type: str
+    pub assigned_technician_id: Option<str>
+    pub internal_notes: str
+}
+
+@derive(Eq)
+pub struct SearchQuery {
+    pub organization: str
+    pub branch_id: str
+    pub actor_id: str
+    pub role: Role
+    pub text: str
+    pub limit: u64
+}
+
+@derive(Eq)
+pub struct SearchResult {
+    pub entry_id: str
+    pub customer_id: str
+    pub customer_name: str
+    pub address: str
+    pub asset_id: str
+    pub asset_name: str
+    pub asset_serial: str
+    pub service_type: str
+    pub customer_phone: Option<str>
+    pub customer_email: Option<str>
+    pub contact_visibility: str
+    pub internal_notes: Option<str>
+    pub assigned_technician_id: Option<str>
+    pub matched_fields: Vec<str>
+    pub accessibility_label: str
+}
+
+@derive(Eq)
+pub struct SearchResults {
+    pub organization: str
+    pub branch_id: str
+    pub role: Role
+    pub items: Vec<SearchResult>
+    pub truncated: bool
+    pub limit: u64
+}
+
+@derive(Eq)
+pub struct KeyBinding {
+    pub key: str
+    pub action: str
+    pub label: str
+}
+
+pub fn phone_digits(phone: str) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..phone.len() {
+        let b = phone.byte(i)
+        if b >= 48 && b <= 57 { bytes.push(b) }
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+pub fn mask_phone(phone: str) -> str {
+    let digits = phone_digits(phone)
+    if digits.len() < 4 { return "***-***-****" }
+    let suffix = digits[digits.len() - 4..digits.len()]
+    "***-***-$suffix"
+}
+
+priv fn email_at(email: str) -> Option<u64> {
+    for i in 0..email.len() {
+        if email.byte(i) == 64 { return .Some(i) }
+    }
+    .None
+}
+
+pub fn email_address_valid(email: str) -> bool {
+    if email.is_empty() || email.len() > 254 { return false }
+    let .Some(at) = email_at(email) else { return false }
+    if at == 0 || at + 1 >= email.len() { return false }
+    for i in 0..email.len() {
+        let b = email.byte(i)
+        if b <= 32 || b == 127 || b == 60 || b == 62 { return false }
+    }
+    // Only one @ and no leading/trailing dot in the domain.
+    let at_count: u64 = 0
+    for i in 0..email.len() {
+        if email.byte(i) == 64 { at_count += 1 }
+    }
+    if at_count != 1 { return false }
+    if email.byte(at + 1) == 46 { return false }
+    if email.byte(email.len() - 1) == 46 { return false }
+    true
+}
+
+pub fn mask_email(email: str) -> str {
+    if !email_address_valid(email) { return "***" }
+    let .Some(at) = email_at(email) else { return "***" }
+    let first = email[0..1]
+    let domain = email[at + 1..email.len()]
+    "${first}***@${domain}"
+}
+
+pub fn ascii_lower(text: str) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 65 && b <= 90 { bytes.push(b + 32) } else { bytes.push(b) }
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+pub fn validate_search_query(query: SearchQuery) -> Result<(), DispatchError> {
+    if !token_valid(query.organization) { return .Err(.InvalidOrganization) }
+    if !token_valid(query.branch_id) { return .Err(.InvalidBranch) }
+    if !token_valid(query.actor_id) { return .Err(.InvalidIdentifier) }
+    let trimmed = query.text.trim()
+    if trimmed.is_empty() || query.text.len() > MAX_SEARCH_QUERY_LEN {
+        return .Err(.InvalidQuery)
+    }
+    if has_control(query.text) { return .Err(.InvalidQuery) }
+    if query.limit == 0 || query.limit > MAX_SEARCH_LIMIT { return .Err(.InvalidLimit) }
+    .Ok(())
+}
+
+priv fn directory_entry_valid(entry: DirectoryEntry) -> bool {
+    if !token_valid(entry.id) || !token_valid(entry.organization) ||
+        !token_valid(entry.branch_id) || !token_valid(entry.customer_id) ||
+        !token_valid(entry.asset_id) || !token_valid(entry.service_type) {
+        return false
+    }
+    if !name_valid(entry.customer_name) || !name_valid(entry.asset_name) {
+        return false
+    }
+    if entry.address.is_empty() || entry.address.len() > MAX_ADDRESS_LEN ||
+        has_control(entry.address) || entry.address != entry.address.trim() {
+        return false
+    }
+    if entry.customer_phone.is_empty() || entry.customer_phone.len() > 40 ||
+        has_control(entry.customer_phone) {
+        return false
+    }
+    if !email_address_valid(entry.customer_email) { return false }
+    if entry.asset_serial.is_empty() || entry.asset_serial.len() > 64 ||
+        has_control(entry.asset_serial) {
+        return false
+    }
+    if entry.assigned_technician_id is .Some(tech) {
+        if !token_valid(tech) { return false }
+    }
+    if !note_valid(entry.internal_notes) { return false }
+    true
+}
+
+priv fn contains_normalized(haystack: str, needle: str) -> bool {
+    ascii_lower(haystack).contains(needle)
+}
+
+priv fn match_fields_for(entry: DirectoryEntry, query: SearchQuery) -> Vec<str> {
+    let matched: Vec<str> = []
+    let needle = ascii_lower(query.text.trim())
+    let query_digits = phone_digits(query.text)
+    let customer_match = contains_normalized(entry.customer_name, needle) ||
+        contains_normalized(entry.customer_id, needle)
+    if customer_match { matched.push("customer") }
+    if contains_normalized(entry.address, needle) {
+        matched.push("address")
+    }
+    let equipment_match = contains_normalized(entry.asset_name, needle) ||
+        contains_normalized(entry.asset_id, needle) ||
+        contains_normalized(entry.asset_serial, needle)
+    if equipment_match { matched.push("equipment") }
+    let phone_match = contains_normalized(entry.customer_phone, needle)
+    if query_digits.len() >= 3 {
+        let stored_digits = phone_digits(entry.customer_phone)
+        if stored_digits.contains(query_digits) { phone_match = true }
+    }
+    if phone_match { matched.push("phone") }
+    matched
+}
+
+pub fn search_directory(
+    query: SearchQuery,
+    entries: Vec<DirectoryEntry>
+) -> Result<SearchResults, DispatchError> {
+    match validate_search_query(query) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if entries.len() > MAX_DIRECTORY_ENTRIES { return .Err(.TooMany) }
+    let matched: Vec<DirectoryEntry> = []
+    for entry in entries {
+        if !directory_entry_valid(entry) { return .Err(.InvalidRequest) }
+        if entry.organization != query.organization || entry.branch_id != query.branch_id {
+            continue
+        }
+        if query.role == .Technician {
+            let .Some(assigned) = entry.assigned_technician_id else { continue }
+            if assigned != query.actor_id { continue }
+        }
+        let fields = match_fields_for(entry, query)
+        if !fields.is_empty() {
+            matched.push(entry.clone())
+        }
+    }
+    matched.sort_by { a, b =>
+        let first = compare_text(ascii_lower(a.customer_name), ascii_lower(b.customer_name))
+        if first != .Equal {
+            first
+        } else {
+            let second = compare_text(a.asset_name, b.asset_name)
+            if second != .Equal { second } else { compare_text(a.id, b.id) }
+        }
+    }
+    let truncated = matched.len() > query.limit
+    let items: Vec<SearchResult> = []
+    let index: u64 = 0
+    for entry in matched {
+        if index >= query.limit { break }
+        let fields = match_fields_for(entry, query)
+        let phone: Option<str> = match query.role {
+            .Dispatcher => .Some(entry.customer_phone.clone()),
+            .Receptionist => .Some(mask_phone(entry.customer_phone)),
+            .Technician => .None
+        }
+        let email: Option<str> = match query.role {
+            .Dispatcher => .Some(entry.customer_email.clone()),
+            .Receptionist => .Some(mask_email(entry.customer_email)),
+            .Technician => .None
+        }
+        let notes: Option<str> = if query.role == .Dispatcher { .Some(entry.internal_notes.clone()) } else { .None }
+        let visibility = match query.role {
+            .Dispatcher => "full",
+            .Receptionist => "masked",
+            .Technician => "hidden"
+        }
+        let item = SearchResult {
+            entry_id: entry.id.clone(),
+            customer_id: entry.customer_id.clone(),
+            customer_name: entry.customer_name.clone(),
+            address: entry.address.clone(),
+            asset_id: entry.asset_id.clone(),
+            asset_name: entry.asset_name.clone(),
+            asset_serial: entry.asset_serial.clone(),
+            service_type: entry.service_type.clone(),
+            customer_phone: phone,
+            customer_email: email,
+            contact_visibility: visibility,
+            internal_notes: notes,
+            assigned_technician_id: entry.assigned_technician_id.clone(),
+            matched_fields: fields,
+            accessibility_label: ""
+        }
+        item.accessibility_label = search_result_aria_label(item.clone())
+        items.push(item)
+        index += 1
+    }
+    .Ok(SearchResults {
+        organization: query.organization.clone(),
+        branch_id: query.branch_id.clone(),
+        role: query.role,
+        items,
+        truncated,
+        limit: query.limit
+    })
+}
+
+pub fn board_shortcuts(role: Role) -> Vec<KeyBinding> {
+    let keys: Vec<KeyBinding> = [
+        KeyBinding { key: "ArrowLeft", action: "previous_window", label: "Previous day or week" },
+        KeyBinding { key: "ArrowRight", action: "next_window", label: "Next day or week" },
+        KeyBinding { key: "ArrowUp", action: "previous_technician", label: "Previous technician" },
+        KeyBinding { key: "ArrowDown", action: "next_technician", label: "Next technician" },
+        KeyBinding { key: "Home", action: "first_entry", label: "First board entry" },
+        KeyBinding { key: "End", action: "last_entry", label: "Last board entry" },
+        KeyBinding { key: "Enter", action: "open_entry", label: "Open availability detail" }
+    ]
+    match role {
+        .Dispatcher => {
+            keys.push(KeyBinding { key: "/", action: "focus_search", label: "Search customers and equipment" })
+            keys.push(KeyBinding { key: "a", action: "assign", label: "Assign selected slot" })
+            keys.push(KeyBinding { key: "r", action: "reassign", label: "Reassign selected visit" })
+            keys.push(KeyBinding { key: "s", action: "reschedule", label: "Reschedule selected visit" })
+            keys.push(KeyBinding { key: "h", action: "hold", label: "Hold selected slot" })
+            keys.push(KeyBinding { key: "u", action: "unassign", label: "Unassign selected visit" })
+            keys.push(KeyBinding { key: "o", action: "override", label: "Request override approval" })
+        },
+        .Receptionist => {
+            keys.push(KeyBinding { key: "/", action: "focus_search", label: "Search customers and equipment" })
+            keys.push(KeyBinding { key: "a", action: "assign", label: "Assign selected slot" })
+            keys.push(KeyBinding { key: "r", action: "reassign", label: "Reassign selected visit" })
+            keys.push(KeyBinding { key: "s", action: "reschedule", label: "Reschedule selected visit" })
+            keys.push(KeyBinding { key: "h", action: "hold", label: "Hold selected slot" })
+            keys.push(KeyBinding { key: "x", action: "release", label: "Release held slot" })
+        },
+        .Technician => {
+            keys.push(KeyBinding { key: "Enter", action: "open_job", label: "Open assigned job" })
+            keys.push(KeyBinding { key: "t", action: "today", label: "Jump to today" })
+        }
+    }
+    keys
+}
+
+pub fn search_shortcuts(role: Role) -> Vec<KeyBinding> {
+    match role {
+        .Technician => [
+            KeyBinding { key: "/", action: "focus_search", label: "Search my assigned jobs" },
+            KeyBinding { key: "Escape", action: "clear_search", label: "Clear search" }
+        ],
+        _ => [
+            KeyBinding { key: "/", action: "focus_search", label: "Focus customer search" },
+            KeyBinding { key: "Enter", action: "open_first_result", label: "Open first result" },
+            KeyBinding { key: "ArrowDown", action: "next_result", label: "Next result" },
+            KeyBinding { key: "ArrowUp", action: "previous_result", label: "Previous result" },
+            KeyBinding { key: "Escape", action: "clear_search", label: "Clear search" }
+        ]
+    }
+}
+
+pub fn board_entry_aria_label(entry: BoardEntry) -> str {
+    let state_text = availability_wire(entry.state)
+    let available_minutes = entry.available_seconds / 60
+    "${entry.display_name}, $state_text, $available_minutes minutes available, ${entry.segments.len()} segments"
+}
+
+pub fn search_result_aria_label(result: SearchResult) -> str {
+    let matched = std.text.join(result.matched_fields, ", ")
+    let contact = match result.customer_phone {
+        .Some(phone) => "phone $phone",
+        .None => "contact hidden"
+    }
+    "${result.customer_name}, ${result.asset_name}, ${result.address}, matched $matched, $contact"
+}
+
+pub fn result_count_announcement(count: u64, truncated: bool) -> str {
+    if truncated {
+        "$count results shown, more matches available"
+    } else {
+        "$count results shown"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quick-dispatch actions: preview, optimistic versions, idempotency, holds
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ActionKind { QuickAssign, Reassign, Unassign, Hold, Release, Reschedule }
+
+pub fn action_wire(kind: ActionKind) -> str {
+    match kind {
+        .QuickAssign => "quick_assign",
+        .Reassign => "reassign",
+        .Unassign => "unassign",
+        .Hold => "hold",
+        .Release => "release",
+        .Reschedule => "reschedule"
+    }
+}
+
+pub fn parse_action(text: str) -> Option<ActionKind> {
+    match text {
+        "quick_assign" => .Some(.QuickAssign),
+        "reassign" => .Some(.Reassign),
+        "unassign" => .Some(.Unassign),
+        "hold" => .Some(.Hold),
+        "release" => .Some(.Release),
+        "reschedule" => .Some(.Reschedule),
+        _ => .None
+    }
+}
+
+pub fn action_allowed(role: Role, kind: ActionKind) -> bool {
+    match role {
+        .Dispatcher => true,
+        .Receptionist => match kind {
+            .QuickAssign => true,
+            .Reassign => true,
+            .Reschedule => true,
+            .Hold => true,
+            .Release => true,
+            .Unassign => false
+        },
+        .Technician => false
+    }
+}
+
+pub fn action_audit_code(kind: ActionKind) -> str {
+    match kind {
+        .QuickAssign => "dispatch.assign",
+        .Reassign => "dispatch.reassign",
+        .Unassign => "dispatch.unassign",
+        .Hold => "dispatch.hold",
+        .Release => "dispatch.release",
+        .Reschedule => "dispatch.reschedule"
+    }
+}
+
+@derive(Eq)
+pub struct OverrideApproval {
+    pub approval_id: str
+    pub organization: str
+    pub branch_id: str
+    pub visit_id: str
+    pub technician_id: str
+    pub action: ActionKind
+    pub for_actor: str
+    pub reasons: Vec<ReasonCode>
+    pub expected_version: u64
+    pub issued_by: str
+    pub issued_at: i64
+    pub expires_at: i64
+}
+
+@derive(Eq)
+pub struct DispatchAction {
+    pub kind: ActionKind
+    pub organization: str
+    pub branch_id: str
+    pub actor_id: str
+    pub actor_role: Role
+    pub visit_id: str
+    pub technician_id: Option<str>
+    pub start: Option<i64>
+    pub end: Option<i64>
+    pub hold_id: Option<str>
+    pub hold_expires_at: Option<i64>
+    pub expected_version: u64
+    pub idempotency_key: str
+    pub now: i64
+    pub allow_overtime: bool
+    pub approval: Option<OverrideApproval>
+}
+
+@derive(Eq)
+pub struct Conflict {
+    pub reason: ReasonCode
+    pub technician_id: str
+    pub visit_id: str
+    pub start: i64
+    pub end: i64
+}
+
+@derive(Eq)
+pub struct ConflictPreview {
+    pub action: ActionKind
+    pub visit_id: str
+    pub technician_id: Option<str>
+    pub allowed: bool
+    pub conflicts: Vec<Conflict>
+    pub override_required: Vec<ReasonCode>
+    pub approval_valid: bool
+    pub warnings: Vec<ReasonCode>
+    pub confirmation_ready: bool
+}
+
+@derive(Eq)
+pub struct AuditEntry {
+    pub code: str
+    pub organization: str
+    pub branch_id: str
+    pub actor_id: str
+    pub actor_role: Role
+    pub visit_id: str
+    pub technician_id: Option<str>
+    pub hold_id: Option<str>
+    pub at: i64
+    pub record_version: u64
+    pub state_version: u64
+    pub approval_id: Option<str>
+}
+
+@derive(Eq)
+pub struct ActionSummary {
+    pub kind: ActionKind
+    pub visit_id: str
+    pub technician_id: Option<str>
+    pub hold_id: Option<str>
+    pub start: i64
+    pub end: i64
+    pub record_version: u64
+    pub state_version: u64
+}
+
+@derive(Eq)
+pub struct IdempotencyRecord {
+    pub key: str
+    pub fingerprint: str
+    pub summary: ActionSummary
+    pub confirmation: Option<ConfirmationHandoff>
+}
+
+@derive(Eq)
+pub struct ConfirmationHandoff {
+    pub reference: str
+    pub visit_id: str
+    pub customer_id: str
+    pub technician_id: str
+    pub technician_display: str
+    pub start: i64
+    pub end: i64
+    pub timezone: str
+    pub technician_phone_masked: str
+    pub technician_email_masked: str
+}
+
+@derive(Eq)
+pub struct DispatchState {
+    pub organization: str
+    pub branch_id: str
+    pub version: u64
+    pub visits: Vec<Visit>
+    pub holds: Vec<Hold>
+    pub idempotency: Vec<IdempotencyRecord>
+    pub audit: Vec<AuditEntry>
+    pub next_hold: u64
+}
+
+@derive(Eq)
+pub struct DispatchContext {
+    pub organization: str
+    pub branch_id: str
+    pub now: i64
+    pub technicians: Vec<Technician>
+    pub travel: Vec<TravelLeg>
+}
+
+@derive(Eq)
+pub struct DispatchOutcome {
+    pub state: DispatchState
+    pub replayed: bool
+    pub summary: ActionSummary
+    pub audit: Vec<AuditEntry>
+    pub confirmation: Option<ConfirmationHandoff>
+}
+
+@derive(Eq)
+pub struct DispatchFailure {
+    pub error: DispatchError
+    pub preview: ConflictPreview
+}
+
+priv fn option_text(value: Option<str>) -> str {
+    match value {
+        .Some(text) => text.clone(),
+        .None => "-"
+    }
+}
+
+priv fn option_i64_text(value: Option<i64>) -> str {
+    match value {
+        .Some(number) => "$number",
+        .None => "-"
+    }
+}
+
+priv fn find_visit_index(visits: Vec<Visit>, visit_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < visits.len() {
+        if visits[i].id == visit_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_hold_index(holds: Vec<Hold>, hold_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < holds.len() {
+        if holds[i].id == hold_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_tech(context: DispatchContext, tech_id: str) -> Option<Technician> {
+    for tech in context.technicians {
+        if tech.id == tech_id && tech.organization == context.organization &&
+            tech.branch_id == context.branch_id {
+            return .Some(tech.clone())
+        }
+    }
+    .None
+}
+
+priv fn validate_action_base(
+    state: DispatchState,
+    context: DispatchContext,
+    action: DispatchAction
+) -> Result<(), DispatchError> {
+    if !token_valid(action.organization) { return .Err(.InvalidOrganization) }
+    if !token_valid(action.branch_id) { return .Err(.InvalidBranch) }
+    if !token_valid(action.actor_id) || !token_valid(action.visit_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !timestamp_valid(action.now) { return .Err(.InvalidTimestamp) }
+    if !timestamp_valid(context.now) { return .Err(.InvalidTimestamp) }
+    if action.now != context.now { return .Err(.InvalidTimestamp) }
+    if state.organization != context.organization || action.organization != state.organization {
+        return .Err(.TenantMismatch)
+    }
+    if state.branch_id != context.branch_id || action.branch_id != state.branch_id {
+        return .Err(.BranchMismatch)
+    }
+    if !action_allowed(action.actor_role, action.kind) { return .Err(.ForbiddenRole) }
+    if action.technician_id is .Some(tech_id) {
+        if !token_valid(tech_id) { return .Err(.InvalidIdentifier) }
+    }
+    if action.hold_id is .Some(hold_id) {
+        if !token_valid(hold_id) { return .Err(.InvalidIdentifier) }
+    }
+    if action.start is .Some(start) {
+        if !timestamp_valid(start) { return .Err(.InvalidTimestamp) }
+    }
+    if action.end is .Some(end) {
+        if !timestamp_valid(end) { return .Err(.InvalidTimestamp) }
+    }
+    if action.hold_expires_at is .Some(expiry) {
+        if !timestamp_valid(expiry) { return .Err(.InvalidTimestamp) }
+    }
+    .Ok(())
+}
+
+priv fn action_fingerprint(action: DispatchAction) -> str {
+    let tech = option_text(action.technician_id)
+    let hold = option_text(action.hold_id)
+    let start = option_i64_text(action.start)
+    let end = option_i64_text(action.end)
+    let expiry = option_i64_text(action.hold_expires_at)
+    let approval = match action.approval {
+        .Some(value) => "${value.approval_id}:${value.for_actor}:${value.expected_version}",
+        .None => "-"
+    }
+    "${action_wire(action.kind)}|${action.organization}|${action.branch_id}|${action.actor_id}|${role_wire(action.actor_role)}|${action.visit_id}|$tech|$start|$end|$hold|$expiry|${action.expected_version}|${action.allow_overtime}|$approval"
+}
+
+pub fn approval_valid(
+    approval: OverrideApproval,
+    action: DispatchAction,
+    required: Vec<ReasonCode>
+) -> bool {
+    if !token_valid(approval.approval_id) || !token_valid(approval.issued_by) ||
+        !token_valid(approval.for_actor) {
+        return false
+    }
+    if approval.organization != action.organization ||
+        approval.branch_id != action.branch_id {
+        return false
+    }
+    if approval.visit_id != action.visit_id || approval.action != action.kind {
+        return false
+    }
+    if approval.for_actor != action.actor_id { return false }
+    if approval.expected_version != action.expected_version { return false }
+    let .Some(tech_id) = action.technician_id else { return false }
+    if approval.technician_id != tech_id { return false }
+    if approval.issued_at > action.now || approval.expires_at <= action.now {
+        return false
+    }
+    if !timestamp_valid(approval.issued_at) || !timestamp_valid(approval.expires_at) {
+        return false
+    }
+    if approval.expires_at <= approval.issued_at ||
+        approval.expires_at - approval.issued_at > MAX_HOLD_SECONDS {
+        return false
+    }
+    if approval.reasons.is_empty() { return false }
+    for reason in required {
+        if !approval.reasons.contains(reason) { return false }
+    }
+    true
+}
+
+priv fn empty_preview(action: DispatchAction) -> ConflictPreview {
+    ConflictPreview {
+        action: action.kind,
+        visit_id: action.visit_id.clone(),
+        technician_id: action.technician_id.clone(),
+        allowed: false,
+        conflicts: [],
+        override_required: [],
+        approval_valid: false,
+        warnings: [],
+        confirmation_ready: false
+    }
+}
+
+priv fn failure_for(error: DispatchError, action: DispatchAction) -> DispatchFailure {
+    DispatchFailure { error, preview: empty_preview(action) }
+}
+
+priv fn add_conflict(
+    mut conflicts: Vec<Conflict>,
+    reason: ReasonCode,
+    tech_id: str,
+    visit_id: str,
+    start: i64,
+    end: i64
+) {
+    for existing in conflicts {
+        if existing.reason == reason { return }
+    }
+    conflicts.push(Conflict {
+        reason,
+        technician_id: tech_id.clone(),
+        visit_id: visit_id.clone(),
+        start,
+        end
+    })
+}
+
+priv fn action_conflicts(
+    tech: Technician,
+    visit: Visit,
+    start: i64,
+    end: i64,
+    state: DispatchState,
+    now: i64,
+    allow_overtime: bool,
+    travel: Vec<TravelLeg>
+) -> (Vec<Conflict>, Vec<ReasonCode>) {
+    let conflicts: Vec<Conflict> = []
+    let warnings: Vec<ReasonCode> = []
+    let tech_id = tech.id.clone()
+    let visit_id = visit.id.clone()
+    if !tech.active {
+        add_conflict(mut conflicts, .InactiveTechnician, tech_id, visit_id, start, end)
+    }
+    if !tech.territory_ids.contains(visit.territory_id.clone()) {
+        add_conflict(mut conflicts, .OutOfTerritory, tech_id, visit_id, start, end)
+    }
+    if !tech.service_types.contains(visit.service_type.clone()) {
+        add_conflict(mut conflicts, .ServiceTypeUnsupported, tech_id, visit_id, start, end)
+    }
+    for skill in visit.required_skills {
+        if !tech.skills.contains(skill.clone()) {
+            add_conflict(mut conflicts, .MissingSkill, tech_id, visit_id, start, end)
+        }
+    }
+    for code in visit.required_certifications {
+        match cert_expired(tech.certifications, code, start) {
+            .None => add_conflict(mut conflicts, .MissingCertification, tech_id, visit_id, start, end),
+            .Some(true) => add_conflict(mut conflicts, .CertificationExpired, tech_id, visit_id, start, end),
+            .Some(false) => {}
+        }
+    }
+    if !visit.parts_ready {
+        add_conflict(mut conflicts, .PartsNotReady, tech_id, visit_id, start, end)
+    }
+    let travel_minutes_value = match travel_minutes(travel, tech.base_node, visit.site_node) {
+        .Some(value) => {
+            if value > 120 {
+                add_conflict(mut conflicts, .TravelInfeasible, tech_id, visit_id, start, end)
+            }
+            value
+        },
+        .None => {
+            add_conflict(mut conflicts, .TravelInfeasible, tech_id, visit_id, start, end)
+            0
+        }
+    }
+    let occupied_start = start - travel_minutes_value.to_i64() * 60
+    if occupied_start < MIN_EPOCH {
+        add_conflict(mut conflicts, .TravelInfeasible, tech_id, visit_id, start, end)
+    }
+    if visit.sla_deadline is .Some(deadline) {
+        if start > deadline {
+            add_conflict(mut conflicts, .SlaMissed, tech_id, visit_id, start, end)
+        }
+    }
+    let outside_minutes = outside_shift_minutes(tech, occupied_start, end)
+    if outside_minutes > 0 {
+        if allow_overtime && outside_minutes <= tech.overtime_cap_minutes {
+            push_unique_reason(mut warnings, .Overtime)
+        } else {
+            add_conflict(mut conflicts, .OffShift, tech_id, visit_id, start, end)
+        }
+    }
+    for block in tech.blocks {
+        if overlap(occupied_start, end, block.interval.start, block.interval.end) {
+            match block.kind {
+                .Pto => add_conflict(mut conflicts, .Pto, tech_id, visit_id, start, end),
+                .Blackout => add_conflict(mut conflicts, .Blackout, tech_id, visit_id, start, end)
+            }
+        }
+    }
+    for item in tech.breaks {
+        if overlap(occupied_start, end, item.start, item.end) {
+            add_conflict(mut conflicts, .Break, tech_id, visit_id, start, end)
+        }
+    }
+    for other in state.visits {
+        if other.id == visit.id { continue }
+        if other.organization != tech.organization || other.branch_id != tech.branch_id {
+            continue
+        }
+        if !visit_blocks(other) { continue }
+        let .Some(assigned) = other.technician_id else { continue }
+        if assigned != tech.id { continue }
+        if overlap(occupied_start, end, other.start, other.end) {
+            add_conflict(mut conflicts, .OverlapVisit, tech_id, visit_id, start, end)
+        }
+    }
+    for hold in state.holds {
+        if hold.organization != tech.organization || hold.branch_id != tech.branch_id {
+            continue
+        }
+        if hold.technician_id != tech.id || hold.expires_at <= now { continue }
+        if hold.visit_id == visit.id { continue }
+        if overlap(occupied_start, end, hold.start, hold.end) {
+            add_conflict(mut conflicts, .OverlapHold, tech_id, visit_id, start, end)
+        }
+    }
+    for feed in tech.calendars {
+        let fresh = calendar_fresh(feed, now)
+        for item in feed.intervals {
+            if overlap(occupied_start, end, item.start, item.end) {
+                if fresh {
+                    add_conflict(mut conflicts, .CalendarBusy, tech_id, visit_id, start, end)
+                } else {
+                    add_conflict(mut conflicts, .CalendarStale, tech_id, visit_id, start, end)
+                }
+            }
+        }
+    }
+    (conflicts, warnings)
+}
+
+priv fn preview_inner(
+    state: DispatchState,
+    context: DispatchContext,
+    action: DispatchAction
+) -> Result<ConflictPreview, DispatchError> {
+    match validate_action_base(state, context, action) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if action.kind == .Release {
+        let .Some(hold_id) = action.hold_id else { return .Err(.InvalidAction) }
+        let .Some(hold_index) = find_hold_index(state.holds, hold_id) else {
+            return .Err(.HoldNotFound)
+        }
+        let hold = state.holds[hold_index].clone()
+        if hold.organization != action.organization || hold.branch_id != action.branch_id {
+            return .Err(.HoldNotFound)
+        }
+        if hold.visit_id != action.visit_id { return .Err(.HoldNotFound) }
+        if hold.expires_at <= action.now { return .Err(.HoldExpired) }
+        return .Ok(ConflictPreview {
+            action: action.kind,
+            visit_id: hold.visit_id.clone(),
+            technician_id: .Some(hold.technician_id.clone()),
+            allowed: true,
+            conflicts: [],
+            override_required: [],
+            approval_valid: true,
+            warnings: [],
+            confirmation_ready: false
+        })
+    }
+    let .Some(visit_index) = find_visit_index(state.visits, action.visit_id) else {
+        return .Err(.VisitNotFound)
+    }
+    let visit = state.visits[visit_index].clone()
+    if visit.organization != action.organization || visit.branch_id != action.branch_id {
+        return .Err(.VisitNotFound)
+    }
+    match action.kind {
+        .Unassign => {
+            if visit.technician_id.is_none() { return .Err(.VisitNotAssigned) }
+            if visit.status != .Scheduled { return .Err(.VisitClosed) }
+            return .Ok(ConflictPreview {
+                action: action.kind,
+                visit_id: visit.id.clone(),
+                technician_id: visit.technician_id.clone(),
+                allowed: true,
+                conflicts: [],
+                override_required: [],
+                approval_valid: true,
+                warnings: [],
+                confirmation_ready: false
+            })
+        },
+        .Release => { return .Err(.InvalidAction) },
+        .QuickAssign => {
+            if visit.technician_id.is_some() { return .Err(.AlreadyAssigned) }
+            if visit.status != .Scheduled { return .Err(.VisitClosed) }
+        },
+        .Reassign => {
+            if visit.technician_id.is_none() { return .Err(.VisitNotAssigned) }
+            if visit.status != .Scheduled { return .Err(.VisitClosed) }
+        },
+        .Reschedule => {
+            if visit.status != .Scheduled { return .Err(.VisitClosed) }
+            if action.start.is_none() || action.end.is_none() {
+                return .Err(.MissingRescheduleWindow)
+            }
+            if visit.technician_id is .None {
+                let .Some(new_start) = action.start else { return .Err(.MissingRescheduleWindow) }
+                let .Some(new_end) = action.end else { return .Err(.MissingRescheduleWindow) }
+                if new_start >= new_end { return .Err(.InvalidWindow) }
+                if new_end - new_start > MAX_SERVICE_SECONDS { return .Err(.InvalidRequest) }
+                return .Ok(ConflictPreview {
+                    action: action.kind,
+                    visit_id: visit.id.clone(),
+                    technician_id: .None,
+                    allowed: true,
+                    conflicts: [],
+                    override_required: [],
+                    approval_valid: true,
+                    warnings: [],
+                    confirmation_ready: false
+                })
+            }
+        },
+        .Hold => {
+            if visit.technician_id.is_some() { return .Err(.AlreadyAssigned) }
+            if visit.status != .Scheduled { return .Err(.VisitClosed) }
+            let .Some(expires_at) = action.hold_expires_at else {
+                return .Err(.InvalidHoldExpiry)
+            }
+            if expires_at <= action.now || expires_at - action.now > MAX_HOLD_SECONDS {
+                return .Err(.InvalidHoldExpiry)
+            }
+            for hold in state.holds {
+                if hold.visit_id == visit.id && hold.expires_at > action.now {
+                    return .Err(.DuplicateHold)
+                }
+            }
+        }
+    }
+
+    let tech_id = match action.kind {
+        .QuickAssign => match action.technician_id { .Some(value) => value, .None => return .Err(.MissingTechnician) },
+        .Reassign => match action.technician_id { .Some(value) => value, .None => return .Err(.MissingTechnician) },
+        .Hold => match action.technician_id { .Some(value) => value, .None => return .Err(.MissingTechnician) },
+        .Reschedule => match visit.technician_id { .Some(value) => value, .None => return .Ok(ConflictPreview {
+            action: action.kind, visit_id: visit.id.clone(), technician_id: .None,
+            allowed: true, conflicts: [], override_required: [], approval_valid: true,
+            warnings: [], confirmation_ready: false
+        }) },
+        _ => return .Err(.InvalidAction)
+    }
+    if action.kind == .Reassign && visit.technician_id == .Some(tech_id.clone()) {
+        return .Err(.NoChange)
+    }
+    let .Some(tech) = find_tech(context, tech_id.clone()) else {
+        return .Err(.TechnicianNotFound)
+    }
+    match validate_technician(tech) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let start: i64 = match action.kind {
+        .Reschedule => match action.start { .Some(value) => value, .None => return .Err(.MissingRescheduleWindow) },
+        _ => visit.start
+    }
+    let end: i64 = match action.kind {
+        .Reschedule => match action.end { .Some(value) => value, .None => return .Err(.MissingRescheduleWindow) },
+        _ => visit.end
+    }
+    if !timestamp_valid(start) || !timestamp_valid(end) { return .Err(.InvalidTimestamp) }
+    if start >= end { return .Err(.InvalidWindow) }
+    if end - start > MAX_SERVICE_SECONDS { return .Err(.InvalidRequest) }
+
+    let (conflicts, warnings) = action_conflicts(
+        tech, visit, start, end, state, action.now,
+        action.allow_overtime, context.travel)
+    let override_required: Vec<ReasonCode> = []
+    let override_ok = true
+    for conflict in conflicts.clone() {
+        if !override_required.contains(conflict.reason) {
+            override_required.push(conflict.reason)
+        }
+        if !reason_overridable(conflict.reason) { override_ok = false }
+    }
+    let approval_ok: bool = if conflicts.is_empty() {
+        true
+    } else {
+        match action.approval {
+            .Some(approval) => approval_valid(
+                approval, action, override_required) && override_ok &&
+                action.actor_role == .Dispatcher,
+            .None => false
+        }
+    }
+    let allowed = conflicts.is_empty() ||
+        (approval_ok && action.actor_role == .Dispatcher && override_ok)
+    let confirmation_ready = allowed &&
+        (action.kind == .QuickAssign || action.kind == .Reassign ||
+         action.kind == .Reschedule) &&
+        tech_id.len() > 0
+    .Ok(ConflictPreview {
+        action: action.kind,
+        visit_id: visit.id.clone(),
+        technician_id: .Some(tech_id.clone()),
+        allowed,
+        conflicts,
+        override_required,
+        approval_valid: approval_ok,
+        warnings,
+        confirmation_ready
+    })
+}
+
+pub fn preview_action(
+    state: DispatchState,
+    context: DispatchContext,
+    action: DispatchAction
+) -> Result<ConflictPreview, DispatchError> {
+    preview_inner(state, context, action)
+}
+
+pub fn active_holds(holds: Vec<Hold>, now: i64) -> Vec<Hold> {
+    let kept: Vec<Hold> = []
+    for hold in holds {
+        if hold.expires_at > now { kept.push(hold.clone()) }
+    }
+    kept
+}
+
+pub fn prune_expired_holds(state: DispatchState, now: i64) -> DispatchState {
+    let next = state.clone()
+    let kept: Vec<Hold> = []
+    for hold in state.holds {
+        if hold.expires_at > now { kept.push(hold.clone()) }
+    }
+    next.holds = kept
+    next
+}
+
+priv fn make_audit(
+    code: str,
+    action: DispatchAction,
+    visit_id: str,
+    technician_id: Option<str>,
+    hold_id: Option<str>,
+    record_version: u64,
+    state_version: u64,
+    approval_id: Option<str>
+) -> AuditEntry {
+    AuditEntry {
+        code: code.clone(),
+        organization: action.organization.clone(),
+        branch_id: action.branch_id.clone(),
+        actor_id: action.actor_id.clone(),
+        actor_role: action.actor_role,
+        visit_id: visit_id.clone(),
+        technician_id: technician_id.clone(),
+        hold_id: hold_id.clone(),
+        at: action.now,
+        record_version,
+        state_version,
+        approval_id: approval_id.clone()
+    }
+}
+
+priv fn make_confirmation(
+    state: DispatchState,
+    tech: Technician,
+    visit: Visit,
+    version: u64
+) -> ConfirmationHandoff {
+    ConfirmationHandoff {
+        reference: "confirm:${state.organization}:${visit.id}:$version",
+        visit_id: visit.id.clone(),
+        customer_id: visit.customer_id.clone(),
+        technician_id: tech.id.clone(),
+        technician_display: tech.display_name.clone(),
+        start: visit.start,
+        end: visit.end,
+        timezone: tech.timezone.clone(),
+        technician_phone_masked: mask_phone(tech.contact_phone),
+        technician_email_masked: mask_email(tech.contact_email)
+    }
+}
+
+pub fn apply_action(
+    state: DispatchState,
+    context: DispatchContext,
+    action: DispatchAction
+) -> Result<DispatchOutcome, DispatchFailure> {
+    match validate_action_base(state, context, action) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(failure_for(error, action)) }
+    }
+    if !token_valid(action.idempotency_key) {
+        return .Err(failure_for(.InvalidIdempotencyKey, action))
+    }
+    let fingerprint = action_fingerprint(action)
+    for record in state.idempotency {
+        if record.key == action.idempotency_key {
+            if record.fingerprint != fingerprint {
+                return .Err(failure_for(.IdempotencyConflict, action))
+            }
+            return .Ok(DispatchOutcome {
+                state: state.clone(),
+                replayed: true,
+                summary: record.summary.clone(),
+                audit: [],
+                confirmation: record.confirmation.clone()
+            })
+        }
+    }
+    if state.idempotency.len() >= MAX_IDEMPOTENCY {
+        return .Err(failure_for(.TooMany, action))
+    }
+    let preview = match preview_inner(state, context, action) {
+        .Ok(value) => value,
+        .Err(error) => { return .Err(failure_for(error, action)) }
+    }
+    if !preview.allowed {
+        let error: DispatchError = if !preview.conflicts.is_empty() {
+            if action.approval is .Some(_) {
+                .ApprovalInvalid
+            } else {
+                reason_to_error(preview.conflicts[0].reason)
+            }
+        } else {
+            .ApprovalInvalid
+        }
+        return .Err(DispatchFailure { error, preview })
+    }
+    let override_applied = !preview.conflicts.is_empty()
+    // Version checks target the visit for visit mutations and the hold for release.
+    let target_visit_id: str = if action.kind == .Release {
+        let .Some(hold_id) = action.hold_id.clone() else {
+            return .Err(failure_for(.InvalidAction, action))
+        }
+        let .Some(hold_index) = find_hold_index(state.holds, hold_id) else {
+            return .Err(failure_for(.HoldNotFound, action))
+        }
+        let hold = state.holds[hold_index].clone()
+        if hold.expires_at <= action.now {
+            return .Err(failure_for(.HoldExpired, action))
+        }
+        if hold.version != action.expected_version {
+            return .Err(failure_for(.StaleVersion, action))
+        }
+        hold.visit_id.clone()
+    } else {
+        let .Some(visit_index) = find_visit_index(state.visits, action.visit_id) else {
+            return .Err(failure_for(.VisitNotFound, action))
+        }
+        if state.visits[visit_index].version != action.expected_version {
+            return .Err(failure_for(.StaleVersion, action))
+        }
+        action.visit_id.clone()
+    }
+
+    let next = prune_expired_holds(state, action.now)
+    let next_version = state.version + 1
+    let next_visits = next.visits.clone()
+    let next_holds = next.holds.clone()
+    let next_audit = next.audit.clone()
+    if next_audit.len() >= MAX_AUDIT {
+        return .Err(failure_for(.TooMany, action))
+    }
+    let .Some(v_index) = find_visit_index(next_visits, target_visit_id) else {
+        return .Err(failure_for(.VisitNotFound, action))
+    }
+    let visit_before = next_visits[v_index].clone()
+    let summary = ActionSummary {
+        kind: action.kind,
+        visit_id: action.visit_id.clone(),
+        technician_id: action.technician_id.clone(),
+        hold_id: action.hold_id.clone(),
+        start: visit_before.start,
+        end: visit_before.end,
+        record_version: visit_before.version,
+        state_version: next_version
+    }
+    let audit_visit_id = visit_before.id.clone()
+    let audit_tech = action.technician_id.clone()
+    let audit_hold = action.hold_id.clone()
+    let confirmation: Option<ConfirmationHandoff> = .None
+
+    match action.kind {
+        .QuickAssign => {
+            let .Some(tech_id) = action.technician_id.clone() else {
+                return .Err(failure_for(.MissingTechnician, action))
+            }
+            let .Some(tech) = find_tech(context, tech_id) else {
+                return .Err(failure_for(.TechnicianNotFound, action))
+            }
+            let updated = visit_before.clone()
+            updated.technician_id = .Some(tech_id.clone())
+            updated.version = visit_before.version + 1
+            next_visits[v_index] = updated.clone()
+            next_holds = remove_holds_for_visit(next_holds, updated.id)
+            summary.technician_id = .Some(tech_id.clone())
+            summary.record_version = updated.version
+            audit_tech = .Some(tech_id.clone())
+            confirmation = .Some(make_confirmation(next, tech, updated, updated.version))
+        },
+        .Reassign => {
+            let .Some(tech_id) = action.technician_id.clone() else {
+                return .Err(failure_for(.MissingTechnician, action))
+            }
+            let .Some(tech) = find_tech(context, tech_id) else {
+                return .Err(failure_for(.TechnicianNotFound, action))
+            }
+            let updated = visit_before.clone()
+            updated.technician_id = .Some(tech_id.clone())
+            updated.version = visit_before.version + 1
+            next_visits[v_index] = updated.clone()
+            next_holds = remove_holds_for_visit(next_holds, updated.id)
+            summary.technician_id = .Some(tech_id.clone())
+            summary.record_version = updated.version
+            audit_tech = .Some(tech_id.clone())
+            confirmation = .Some(make_confirmation(next, tech, updated, updated.version))
+        },
+        .Unassign => {
+            let updated = visit_before.clone()
+            updated.technician_id = .None
+            updated.version = visit_before.version + 1
+            next_visits[v_index] = updated.clone()
+            next_holds = remove_holds_for_visit(next_holds, updated.id)
+            summary.technician_id = .None
+            summary.record_version = updated.version
+            audit_tech = .None
+        },
+        .Reschedule => {
+            let .Some(new_start) = action.start else {
+                return .Err(failure_for(.MissingRescheduleWindow, action))
+            }
+            let .Some(new_end) = action.end else {
+                return .Err(failure_for(.MissingRescheduleWindow, action))
+            }
+            let updated = visit_before.clone()
+            updated.start = new_start
+            updated.end = new_end
+            updated.version = visit_before.version + 1
+            next_visits[v_index] = updated.clone()
+            next_holds = remove_holds_for_visit(next_holds, updated.id)
+            summary.start = new_start
+            summary.end = new_end
+            summary.record_version = updated.version
+            if updated.technician_id is .Some(tech_id) {
+                if find_tech(context, tech_id) is .Some(tech) {
+                    confirmation = .Some(make_confirmation(next, tech, updated, updated.version))
+                }
+            }
+        },
+        .Hold => {
+            let .Some(tech_id) = action.technician_id.clone() else {
+                return .Err(failure_for(.MissingTechnician, action))
+            }
+            let .Some(expires_at) = action.hold_expires_at else {
+                return .Err(failure_for(.InvalidHoldExpiry, action))
+            }
+            let new_hold_id = "H${next.next_hold}"
+            let hold = Hold {
+                id: new_hold_id.clone(),
+                organization: action.organization.clone(),
+                branch_id: action.branch_id.clone(),
+                visit_id: visit_before.id.clone(),
+                technician_id: tech_id.clone(),
+                start: visit_before.start,
+                end: visit_before.end,
+                expires_at,
+                version: 1,
+                created_by: action.actor_id.clone(),
+                created_at: action.now
+            }
+            next_holds.push(hold)
+            summary.technician_id = .Some(tech_id.clone())
+            summary.hold_id = .Some(new_hold_id.clone())
+            summary.record_version = 1
+            audit_tech = .Some(tech_id.clone())
+            audit_hold = .Some(new_hold_id.clone())
+        },
+        .Release => {
+            let .Some(hold_id) = action.hold_id.clone() else {
+                return .Err(failure_for(.InvalidAction, action))
+            }
+            let .Some(h_index) = find_hold_index(next_holds, hold_id) else {
+                return .Err(failure_for(.HoldNotFound, action))
+            }
+            let hold = next_holds[h_index].clone()
+            let kept: Vec<Hold> = []
+            let skipped = false
+            for item in next_holds.clone() {
+                if !skipped && item.id == hold_id {
+                    skipped = true
+                } else {
+                    kept.push(item.clone())
+                }
+            }
+            next_holds = kept
+            summary.technician_id = .Some(hold.technician_id.clone())
+            summary.hold_id = .Some(hold_id.clone())
+            summary.start = hold.start
+            summary.end = hold.end
+            summary.record_version = hold.version
+            audit_visit_id = hold.visit_id.clone()
+            audit_tech = .Some(hold.technician_id.clone())
+            audit_hold = .Some(hold_id.clone())
+        }
+    }
+
+    let action_approval_id: Option<str> = match action.approval.clone() {
+        .Some(approval) => .Some(approval.approval_id.clone()),
+        .None => .None
+    }
+    let action_entry = make_audit(
+        action_audit_code(action.kind), action, audit_visit_id,
+        audit_tech, audit_hold, summary.record_version,
+        next_version, action_approval_id)
+    next_audit.push(action_entry.clone())
+    let outcome_audit: Vec<AuditEntry> = [action_entry]
+    if override_applied {
+        let approval_id: Option<str> = match action.approval.clone() {
+            .Some(approval) => .Some(approval.approval_id.clone()),
+            .None => .None
+        }
+        let override_entry = make_audit(
+            "dispatch.override.applied", action, audit_visit_id,
+            audit_tech, audit_hold, summary.record_version, next_version, approval_id)
+        next_audit.push(override_entry.clone())
+        outcome_audit.push(override_entry)
+    }
+    if next_audit.len() > MAX_AUDIT {
+        return .Err(failure_for(.TooMany, action))
+    }
+    let next_idempotency = next.idempotency.clone()
+    next_idempotency.push(IdempotencyRecord {
+        key: action.idempotency_key.clone(),
+        fingerprint,
+        summary: summary.clone(),
+        confirmation: confirmation.clone()
+    })
+    let next_state = DispatchState {
+        organization: next.organization.clone(),
+        branch_id: next.branch_id.clone(),
+        version: next_version,
+        visits: next_visits,
+        holds: next_holds,
+        idempotency: next_idempotency,
+        audit: next_audit,
+        next_hold: if action.kind == .Hold { next.next_hold + 1 } else { next.next_hold }
+    }
+    .Ok(DispatchOutcome {
+        state: next_state,
+        replayed: false,
+        summary,
+        audit: outcome_audit,
+        confirmation
+    })
+}
+
+priv fn remove_holds_for_visit(holds: Vec<Hold>, visit_id: str) -> Vec<Hold> {
+    let kept: Vec<Hold> = []
+    for hold in holds {
+        if hold.visit_id != visit_id { kept.push(hold.clone()) }
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic north/south fixture and SDK read binding
+// ---------------------------------------------------------------------------
+
+@derive(Eq, std.Json)
+pub struct FixtureSegment {
+    pub start: str
+    pub end: str
+    pub state: str
+    pub reason: Option<str>
+}
+
+@derive(Eq, std.Json)
+pub struct FixtureBoardEntry {
+    pub technician_id: str
+    pub display_name: str
+    pub state: str
+    pub available_seconds: u64
+    pub assigned_minutes: u64
+    pub overtime_minutes: u64
+    pub workload_percent: Option<u64>
+    pub skills: Vec<str>
+    pub territories: Vec<str>
+    pub segments: Vec<FixtureSegment>
+}
+
+@derive(Eq, std.Json)
+pub struct FixtureBoard {
+    pub view: str
+    pub window_start: str
+    pub window_end: str
+    pub entries: Vec<FixtureBoardEntry>
+}
+
+@derive(Eq, std.Json)
+pub struct FixtureAvailability {
+    pub technician_id: str
+    pub display_name: str
+    pub state: str
+    pub available_seconds: u64
+    pub assigned_minutes: u64
+    pub overtime_minutes: u64
+}
+
+@derive(Eq, std.Json)
+pub struct FixtureSnapshot {
+    pub key: str
+    pub organization: str
+    pub branch_id: str
+    pub role: str
+    pub board: FixtureBoard
+    pub availability: Vec<FixtureAvailability>
+}
+
+@derive(std.Json)
+priv struct Detail { data: FixtureSnapshot }
+
+priv fn fixture_tech_north_one() -> Technician {
+    let certs: Vec<Certification> = [
+        Certification { code: "EPA608", expires_at: parse_utc("2027-01-01T00:00:00Z") },
+        Certification { code: "OSHA10", expires_at: parse_utc("2026-06-01T00:00:00Z") }
+    ]
+    let shifts: Vec<Shift> = [
+        Shift { weekday: 0, start_minute: 480, end_minute: 1020 }
+    ]
+    let breaks: Vec<TimeInterval> = [
+        TimeInterval {
+            start: parse_utc("2026-01-05T17:00:00Z") ?? MIN_EPOCH,
+            end: parse_utc("2026-01-05T17:30:00Z") ?? MIN_EPOCH
+        }
+    ]
+    let feed_intervals: Vec<FreeBusy> = [
+        FreeBusy {
+            start: parse_utc("2026-01-05T16:00:00Z") ?? MIN_EPOCH,
+            end: parse_utc("2026-01-05T16:30:00Z") ?? MIN_EPOCH,
+            kind: .Busy
+        }
+    ]
+    let calendars: Vec<CalendarFeed> = [
+        CalendarFeed {
+            source: "outlook",
+            fetched_at: parse_utc("2026-01-05T12:30:00Z") ?? MIN_EPOCH,
+            stale_after_seconds: 3600,
+            intervals: feed_intervals
+        }
+    ]
+    Technician {
+        id: "T1", organization: "north", branch_id: "north-main",
+        display_name: "Nora North", active: true,
+        timezone: "America/New_York",
+        service_types: ["hvac", "plumbing"],
+        territory_ids: ["north-metro"],
+        skills: ["epa608", "diagnostics", "brazing"],
+        certifications: certs,
+        shifts,
+        blocks: [],
+        breaks,
+        calendars,
+        scheduled_minutes_week: 600,
+        max_weekly_minutes: 2400,
+        overtime_cap_minutes: 120,
+        base_node: "yard-n",
+        contact_phone: "555-010-1001",
+        contact_email: "nora.north@example.test",
+        internal_notes: "Synthetic north dispatch note",
+        prior_customer_ids: ["C1"],
+        prior_asset_ids: ["A1"]
+    }
+}
+
+priv fn fixture_tech_north_two() -> Technician {
+    let certs: Vec<Certification> = [
+        Certification { code: "EPA608", expires_at: parse_utc("2026-03-01T00:00:00Z") }
+    ]
+    let shifts: Vec<Shift> = [
+        Shift { weekday: 0, start_minute: 480, end_minute: 1020 }
+    ]
+    let blocks: Vec<Block> = [
+        Block {
+            id: "P1", kind: .Pto,
+            interval: TimeInterval {
+                start: parse_utc("2026-01-05T16:00:00Z") ?? MIN_EPOCH,
+                end: parse_utc("2026-01-05T17:00:00Z") ?? MIN_EPOCH
+            },
+            reason_code: "vacation"
+        }
+    ]
+    let feed_intervals: Vec<FreeBusy> = [
+        FreeBusy {
+            start: parse_utc("2026-01-05T14:00:00Z") ?? MIN_EPOCH,
+            end: parse_utc("2026-01-05T14:30:00Z") ?? MIN_EPOCH,
+            kind: .Busy
+        }
+    ]
+    let calendars: Vec<CalendarFeed> = [
+        CalendarFeed {
+            source: "google",
+            fetched_at: parse_utc("2026-01-05T08:00:00Z") ?? MIN_EPOCH,
+            stale_after_seconds: 3600,
+            intervals: feed_intervals
+        }
+    ]
+    Technician {
+        id: "T2", organization: "north", branch_id: "north-main",
+        display_name: "Nate North", active: true,
+        timezone: "America/Chicago",
+        service_types: ["hvac"],
+        territory_ids: ["north-west"],
+        skills: ["epa608", "diagnostics"],
+        certifications: certs,
+        shifts,
+        blocks,
+        breaks: [],
+        calendars,
+        scheduled_minutes_week: 1500,
+        max_weekly_minutes: 2400,
+        overtime_cap_minutes: 60,
+        base_node: "yard-n",
+        contact_phone: "555-010-1002",
+        contact_email: "nate.north@example.test",
+        internal_notes: "Synthetic north west note",
+        prior_customer_ids: ["C2"],
+        prior_asset_ids: ["A2"]
+    }
+}
+
+priv fn fixture_tech_south_one() -> Technician {
+    let certs: Vec<Certification> = [
+        Certification { code: "EPA608", expires_at: parse_utc("2027-06-01T00:00:00Z") },
+        Certification { code: "BACKFLOW", expires_at: parse_utc("2026-09-01T00:00:00Z") }
+    ]
+    let shifts: Vec<Shift> = [
+        Shift { weekday: 0, start_minute: 480, end_minute: 1020 }
+    ]
+    let breaks: Vec<TimeInterval> = [
+        TimeInterval {
+            start: parse_utc("2026-01-05T20:00:00Z") ?? MIN_EPOCH,
+            end: parse_utc("2026-01-05T20:30:00Z") ?? MIN_EPOCH
+        }
+    ]
+    let feed_intervals: Vec<FreeBusy> = [
+        FreeBusy {
+            start: parse_utc("2026-01-05T16:00:00Z") ?? MIN_EPOCH,
+            end: parse_utc("2026-01-05T17:00:00Z") ?? MIN_EPOCH,
+            kind: .Tentative
+        }
+    ]
+    let calendars: Vec<CalendarFeed> = [
+        CalendarFeed {
+            source: "caldav",
+            fetched_at: parse_utc("2026-01-05T13:30:00Z") ?? MIN_EPOCH,
+            stale_after_seconds: 3600,
+            intervals: feed_intervals
+        }
+    ]
+    Technician {
+        id: "T1", organization: "south", branch_id: "south-main",
+        display_name: "Sofia South", active: true,
+        timezone: "America/Los_Angeles",
+        service_types: ["hvac", "plumbing"],
+        territory_ids: ["south-metro"],
+        skills: ["epa608", "backflow", "diagnostics"],
+        certifications: certs,
+        shifts,
+        blocks: [],
+        breaks,
+        calendars,
+        scheduled_minutes_week: 840,
+        max_weekly_minutes: 2400,
+        overtime_cap_minutes: 120,
+        base_node: "yard-s",
+        contact_phone: "555-020-2001",
+        contact_email: "sofia.south@example.test",
+        internal_notes: "Synthetic south dispatch note",
+        prior_customer_ids: ["C9"],
+        prior_asset_ids: ["A9"]
+    }
+}
+
+priv fn fixture_tech_south_two() -> Technician {
+    let certs: Vec<Certification> = [
+        Certification { code: "EPA608", expires_at: parse_utc("2026-08-01T00:00:00Z") }
+    ]
+    let shifts: Vec<Shift> = [
+        Shift { weekday: 0, start_minute: 540, end_minute: 1080 }
+    ]
+    let blocks: Vec<Block> = [
+        Block {
+            id: "P2", kind: .Blackout,
+            interval: TimeInterval {
+                start: parse_utc("2026-01-05T15:00:00Z") ?? MIN_EPOCH,
+                end: parse_utc("2026-01-05T16:00:00Z") ?? MIN_EPOCH
+            },
+            reason_code: "training"
+        }
+    ]
+    let feed_intervals: Vec<FreeBusy> = [
+        FreeBusy {
+            start: parse_utc("2026-01-05T20:00:00Z") ?? MIN_EPOCH,
+            end: parse_utc("2026-01-05T21:00:00Z") ?? MIN_EPOCH,
+            kind: .Busy
+        }
+    ]
+    let calendars: Vec<CalendarFeed> = [
+        CalendarFeed {
+            source: "outlook",
+            fetched_at: parse_utc("2026-01-05T13:00:00Z") ?? MIN_EPOCH,
+            stale_after_seconds: 7200,
+            intervals: feed_intervals
+        }
+    ]
+    Technician {
+        id: "T2", organization: "south", branch_id: "south-main",
+        display_name: "Sam South", active: true,
+        timezone: "UTC",
+        service_types: ["plumbing"],
+        territory_ids: ["south-metro"],
+        skills: ["backflow", "diagnostics"],
+        certifications: certs,
+        shifts,
+        blocks,
+        breaks: [],
+        calendars,
+        scheduled_minutes_week: 1200,
+        max_weekly_minutes: 2400,
+        overtime_cap_minutes: 60,
+        base_node: "yard-s",
+        contact_phone: "555-020-2002",
+        contact_email: "sam.south@example.test",
+        internal_notes: "Synthetic south plumbing note",
+        prior_customer_ids: ["C8"],
+        prior_asset_ids: ["A8"]
+    }
+}
+
+priv struct FixtureVisitSpec {
+    id: str
+    organization: str
+    branch: str
+    customer: str
+    asset: str
+    service_type: str
+    territory: str
+    cert: str
+    site: str
+    start_text: str
+    end_text: str
+    technician: Option<str>
+    status: VisitStatus
+    version: u64
+}
+
+priv fn fixture_visit(spec: FixtureVisitSpec) -> Visit {
+    Visit {
+        id: spec.id.clone(), organization: spec.organization.clone(),
+        branch_id: spec.branch.clone(),
+        customer_id: spec.customer.clone(), asset_id: spec.asset.clone(),
+        service_type: spec.service_type.clone(), territory_id: spec.territory.clone(),
+        required_skills: ["diagnostics"],
+        required_certifications: [spec.cert.clone()],
+        site_node: spec.site.clone(),
+        start: parse_utc(spec.start_text) ?? MIN_EPOCH,
+        end: parse_utc(spec.end_text) ?? MIN_EPOCH,
+        technician_id: spec.technician.clone(),
+        status: spec.status, parts_ready: true, version: spec.version,
+        sla_deadline: parse_utc(spec.end_text)
+    }
+}
+
+priv fn fixture_visits_north() -> Vec<Visit> {
+    [
+        fixture_visit(FixtureVisitSpec {
+            id: "V1", organization: "north", branch: "north-main",
+            customer: "C1", asset: "A1", service_type: "hvac",
+            territory: "north-metro", cert: "EPA608", site: "site-n1",
+            start_text: "2026-01-05T14:00:00Z", end_text: "2026-01-05T16:00:00Z",
+            technician: .Some("T1"), status: .Scheduled, version: 1
+        }),
+        fixture_visit(FixtureVisitSpec {
+            id: "V2", organization: "north", branch: "north-main",
+            customer: "C2", asset: "A2", service_type: "plumbing",
+            territory: "north-metro", cert: "EPA608", site: "site-n2",
+            start_text: "2026-01-05T17:00:00Z", end_text: "2026-01-05T18:30:00Z",
+            technician: .None, status: .Scheduled, version: 1
+        }),
+        fixture_visit(FixtureVisitSpec {
+            id: "V3", organization: "north", branch: "north-main",
+            customer: "C3", asset: "A3", service_type: "hvac",
+            territory: "north-west", cert: "EPA608", site: "site-n3",
+            start_text: "2026-01-05T14:30:00Z", end_text: "2026-01-05T15:30:00Z",
+            technician: .None, status: .Scheduled, version: 1
+        })
+    ]
+}
+
+priv fn fixture_visits_south() -> Vec<Visit> {
+    [
+        fixture_visit(FixtureVisitSpec {
+            id: "V1", organization: "south", branch: "south-main",
+            customer: "C9", asset: "A9", service_type: "hvac",
+            territory: "south-metro", cert: "EPA608", site: "site-s1",
+            start_text: "2026-01-05T18:00:00Z", end_text: "2026-01-05T20:00:00Z",
+            technician: .Some("T1"), status: .Scheduled, version: 1
+        }),
+        fixture_visit(FixtureVisitSpec {
+            id: "V2", organization: "south", branch: "south-main",
+            customer: "C8", asset: "A8", service_type: "plumbing",
+            territory: "south-metro", cert: "EPA608", site: "site-s2",
+            start_text: "2026-01-05T19:00:00Z", end_text: "2026-01-05T20:00:00Z",
+            technician: .None, status: .Scheduled, version: 1
+        }),
+        fixture_visit(FixtureVisitSpec {
+            id: "V3", organization: "south", branch: "south-main",
+            customer: "C7", asset: "A7", service_type: "plumbing",
+            territory: "south-metro", cert: "EPA608", site: "site-s3",
+            start_text: "2026-01-05T14:00:00Z", end_text: "2026-01-05T15:00:00Z",
+            technician: .None, status: .Scheduled, version: 1
+        })
+    ]
+}
+
+priv fn fixture_holds_north() -> Vec<Hold> {
+    [
+        Hold {
+            id: "H1", organization: "north",
+            branch_id: "north-main", visit_id: "V3",
+            technician_id: "T2",
+            start: parse_utc("2026-01-05T14:30:00Z") ?? MIN_EPOCH,
+            end: parse_utc("2026-01-05T15:30:00Z") ?? MIN_EPOCH,
+            expires_at: parse_utc("2026-01-05T13:45:00Z") ?? MIN_EPOCH,
+            version: 1, created_by: "dispatcher-n",
+            created_at: parse_utc("2026-01-05T13:00:00Z") ?? MIN_EPOCH
+        }
+    ]
+}
+
+priv fn fixture_holds_south() -> Vec<Hold> {
+    [
+        Hold {
+            id: "H1", organization: "south",
+            branch_id: "south-main", visit_id: "V3",
+            technician_id: "T2",
+            start: parse_utc("2026-01-05T14:00:00Z") ?? MIN_EPOCH,
+            end: parse_utc("2026-01-05T15:00:00Z") ?? MIN_EPOCH,
+            expires_at: parse_utc("2026-01-05T14:30:00Z") ?? MIN_EPOCH,
+            version: 1, created_by: "dispatcher-s",
+            created_at: parse_utc("2026-01-05T14:00:00Z") ?? MIN_EPOCH
+        }
+    ]
+}
+
+pub fn fixture_travel() -> Vec<TravelLeg> {
+    [
+        TravelLeg { from: "yard-n", to: "site-n1", minutes: 15 },
+        TravelLeg { from: "yard-n", to: "site-n2", minutes: 20 },
+        TravelLeg { from: "yard-n", to: "site-n3", minutes: 18 },
+        TravelLeg { from: "yard-s", to: "site-s1", minutes: 12 },
+        TravelLeg { from: "yard-s", to: "site-s2", minutes: 25 },
+        TravelLeg { from: "yard-s", to: "site-s3", minutes: 10 }
+    ]
+}
+
+priv fn board_to_fixture(
+    key: str,
+    board: Board,
+    window_start: str,
+    window_end: str
+) -> Option<FixtureSnapshot> {
+    let entries: Vec<FixtureBoardEntry> = []
+    let availability: Vec<FixtureAvailability> = []
+    for entry in board.entries {
+        let segments: Vec<FixtureSegment> = []
+        for segment in entry.segments {
+            let .Some(seg_start) = format_utc(segment.start) else { return .None }
+            let .Some(seg_end) = format_utc(segment.end) else { return .None }
+            let reason: Option<str> = match segment.reason {
+                .Some(value) => .Some(reason_code(value).clone()),
+                .None => .None
+            }
+            segments.push(FixtureSegment {
+                start: seg_start, end: seg_end,
+                state: availability_wire(segment.state).clone(), reason
+            })
+        }
+        availability.push(FixtureAvailability {
+            technician_id: entry.technician_id.clone(),
+            display_name: entry.display_name.clone(),
+            state: availability_wire(entry.state).clone(),
+            available_seconds: entry.available_seconds,
+            assigned_minutes: entry.assigned_minutes,
+            overtime_minutes: entry.overtime_minutes
+        })
+        entries.push(FixtureBoardEntry {
+            technician_id: entry.technician_id.clone(),
+            display_name: entry.display_name.clone(),
+            state: availability_wire(entry.state).clone(),
+            available_seconds: entry.available_seconds,
+            assigned_minutes: entry.assigned_minutes,
+            overtime_minutes: entry.overtime_minutes,
+            workload_percent: entry.workload_percent,
+            skills: entry.skills.clone(),
+            territories: entry.territories.clone(),
+            segments
+        })
+    }
+    .Some(FixtureSnapshot {
+        key: key.clone(),
+        organization: board.organization.clone(),
+        branch_id: board.branch_id.clone(),
+        role: "dispatcher",
+        board: FixtureBoard {
+            view: board_view_wire(board.view).clone(),
+            window_start: window_start.clone(),
+            window_end: window_end.clone(),
+            entries
+        },
+        availability
+    })
+}
+
+pub fn fixture_snapshot(organization: str, key: str) -> Option<FixtureSnapshot> {
+    if key != "B1" && key != "B2" { return .None }
+    if organization != "north" && organization != "south" { return .None }
+    let north = organization == "north"
+    let branch = if north { "north-main" } else { "south-main" }
+    let actor = if north { "dispatcher-n" } else { "dispatcher-s" }
+    let now_text = if north { "2026-01-05T13:00:00Z" } else { "2026-01-05T14:00:00Z" }
+    let start_text = if key == "B1" {
+        if north { "2026-01-05T12:00:00Z" } else { "2026-01-05T13:00:00Z" }
+    } else {
+        "2026-01-05T00:00:00Z"
+    }
+    let end_text = if key == "B1" {
+        if north { "2026-01-05T22:00:00Z" } else { "2026-01-05T23:00:00Z" }
+    } else {
+        "2026-01-12T00:00:00Z"
+    }
+    let techs: Vec<Technician> = if north {
+        [fixture_tech_north_one(), fixture_tech_north_two()]
+    } else {
+        [fixture_tech_south_one(), fixture_tech_south_two()]
+    }
+    let visits = if north { fixture_visits_north() } else { fixture_visits_south() }
+    let holds = if north { fixture_holds_north() } else { fixture_holds_south() }
+    let .Some(start) = parse_utc(start_text) else { return .None }
+    let .Some(end) = parse_utc(end_text) else { return .None }
+    let .Some(now) = parse_utc(now_text) else { return .None }
+    let query = BoardQuery {
+        organization: organization.clone(),
+        branch_id: branch.clone(),
+        actor_id: actor,
+        role: .Dispatcher,
+        start, end,
+        territory_id: .None,
+        service_type: .None,
+        required_skills: [],
+        limit: 8
+    }
+    let .Ok(board) = board_query(query, techs, visits, holds, now) else { return .None }
+    board_to_fixture(key, board, start_text, end_text)
+}
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-dispatch", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["dispatch:read"], capabilities: ["sip_dispatch_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+priv fn find(organization: str, key: str) -> Option<str> {
+    let .Some(snapshot) = fixture_snapshot(organization, key) else { return .None }
+    .Some(std.json.encode(Detail { data: snapshot }))
+}
