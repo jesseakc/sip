@@ -1,0 +1,939 @@
+namespace inspections
+
+// Trusted read plugin plus pure inspection checklist/result domain rules.
+// All fixtures are synthetic; no writes, raw photo bytes or shared state exist.
+
+pub const MAX_ITEMS: u64 = 64
+pub const MAX_ID_LEN: u64 = 64
+pub const MAX_PROMPT_LEN: u64 = 240
+pub const MAX_NAME_LEN: u64 = 120
+pub const MAX_UNIT_LEN: u64 = 24
+pub const MAX_TEXT_LEN: u64 = 4000
+pub const MAX_FINDING_LEN: u64 = 1024
+pub const MAX_PHOTO_REF_LEN: u64 = 256
+pub const MAX_PHOTO_BYTES: u64 = 20000000
+pub const MAX_NUMERIC_ABS: f64 = 1000000000.0
+
+@derive(Copy, Eq)
+pub enum ItemKind { PassFail, Numeric, Text, Photo }
+
+@derive(Copy, Eq)
+pub enum InspectionStatus { Draft, InProgress, Completed, Rejected, Cancelled }
+
+@derive(Copy, Eq)
+pub enum ItemOutcome { Pass, Fail, NotApplicable }
+
+@derive(Copy, Eq)
+pub enum InspectionError {
+    InvalidIdentifier,
+    InvalidTenant,
+    InvalidName,
+    InvalidVersion,
+    InvalidTimestamp,
+    InvalidItemCount,
+    DuplicateItemId,
+    DuplicateItemKey,
+    InvalidPrompt,
+    UnsupportedField,
+    InvalidNumericBounds,
+    InvalidNumericUnit,
+    InvalidTextLength,
+    TemplateMismatch,
+    MissingSubject,
+    InvalidSubject,
+    InvalidTransition,
+    UnknownItem,
+    KeyMismatch,
+    UnexpectedAnswerValue,
+    InvalidNumericValue,
+    OutOfRange,
+    InvalidTextValue,
+    InvalidPhotoEvidence,
+    RawPhotoBytes,
+    FindingRequired,
+    InvalidFinding,
+    RequiredUnanswered,
+    RequiredNotApplicable,
+    CompletedAtMismatch,
+    RejectionReasonRequired,
+    InvalidRejectionReason
+}
+
+pub fn kind_name(kind: ItemKind) -> str {
+    match kind {
+        .PassFail => "PASS_FAIL",
+        .Numeric => "NUMERIC",
+        .Text => "TEXT",
+        .Photo => "PHOTO"
+    }
+}
+
+pub fn status_name(status: InspectionStatus) -> str {
+    match status {
+        .Draft => "DRAFT",
+        .InProgress => "IN_PROGRESS",
+        .Completed => "COMPLETED",
+        .Rejected => "REJECTED",
+        .Cancelled => "CANCELLED"
+    }
+}
+
+pub fn outcome_name(outcome: ItemOutcome) -> str {
+    match outcome {
+        .Pass => "PASS",
+        .Fail => "FAIL",
+        .NotApplicable => "N/A"
+    }
+}
+
+pub fn error_code(error: InspectionError) -> str {
+    match error {
+        .InvalidIdentifier => "invalid_identifier",
+        .InvalidTenant => "invalid_tenant",
+        .InvalidName => "invalid_name",
+        .InvalidVersion => "invalid_version",
+        .InvalidTimestamp => "invalid_timestamp",
+        .InvalidItemCount => "invalid_item_count",
+        .DuplicateItemId => "duplicate_item_id",
+        .DuplicateItemKey => "duplicate_item_key",
+        .InvalidPrompt => "invalid_prompt",
+        .UnsupportedField => "unsupported_field",
+        .InvalidNumericBounds => "invalid_numeric_bounds",
+        .InvalidNumericUnit => "invalid_numeric_unit",
+        .InvalidTextLength => "invalid_text_length",
+        .TemplateMismatch => "template_mismatch",
+        .MissingSubject => "missing_subject",
+        .InvalidSubject => "invalid_subject",
+        .InvalidTransition => "invalid_transition",
+        .UnknownItem => "unknown_item",
+        .KeyMismatch => "key_mismatch",
+        .UnexpectedAnswerValue => "unexpected_answer_value",
+        .InvalidNumericValue => "invalid_numeric_value",
+        .OutOfRange => "out_of_range",
+        .InvalidTextValue => "invalid_text_value",
+        .InvalidPhotoEvidence => "invalid_photo_evidence",
+        .RawPhotoBytes => "raw_photo_bytes",
+        .FindingRequired => "finding_required",
+        .InvalidFinding => "invalid_finding",
+        .RequiredUnanswered => "required_unanswered",
+        .RequiredNotApplicable => "required_not_applicable",
+        .CompletedAtMismatch => "completed_at_mismatch",
+        .RejectionReasonRequired => "rejection_reason_required",
+        .InvalidRejectionReason => "invalid_rejection_reason"
+    }
+}
+
+pub struct TemplateItem {
+    pub id: str
+    pub key: str
+    pub kind: ItemKind
+    pub prompt: str
+    pub required: bool
+    pub min: Option<f64>
+    pub max: Option<f64>
+    pub unit: Option<str>
+    pub max_length: Option<u64>
+}
+
+pub struct ChecklistTemplate {
+    pub id: str
+    pub name: str
+    pub version: u64
+    pub items: Vec<TemplateItem>
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub struct PhotoEvidence {
+    pub reference: str
+    pub content_type: str
+    pub size_bytes: u64
+}
+
+pub struct ItemAnswer {
+    pub id: str
+    pub key: str
+    pub result: Option<ItemOutcome>
+    pub numeric_value: Option<f64>
+    pub text_value: Option<str>
+    pub photo: Option<PhotoEvidence>
+    pub finding: Option<str>
+}
+
+pub struct InspectionRecord {
+    pub id: str
+    pub template_id: str
+    pub asset_id: Option<str>
+    pub work_order_id: Option<str>
+    pub status: InspectionStatus
+    pub items: Vec<ItemAnswer>
+    pub completed_at: Option<str>
+    pub rejection_reason: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+// Tenant-scoped helpers. A record may only be exposed to the same non-empty
+// organization; unknown or foreign tenants look exactly like a missing key.
+pub fn tenant_visible(record_organization: str, request_organization: str) -> bool {
+    !record_organization.is_empty() && !request_organization.is_empty() &&
+        record_organization == request_organization
+}
+
+pub fn identifier_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_ID_LEN { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let lower = b >= 97 && b <= 122
+        let upper = b >= 65 && b <= 90
+        let digit = b >= 48 && b <= 57
+        let punctuation = b == 45 || b == 46 || b == 95
+        if !lower && !upper && !digit && !punctuation { return false }
+    }
+    true
+}
+
+priv fn safe_text(value: str, max_len: u64, allow_empty: bool) -> bool {
+    if value.len() > max_len { return false }
+    if !allow_empty && value.trim().is_empty() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 && b != 9 && b != 10 && b != 13 { return false }
+        if b == 127 { return false }
+    }
+    true
+}
+
+priv fn bounded_number(value: f64) -> bool {
+    value == value && value >= -MAX_NUMERIC_ABS && value <= MAX_NUMERIC_ABS
+}
+
+pub fn timestamp_valid(value: str) -> bool {
+    if value.len() != 20 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let separator = (i == 4 || i == 7) && b == 45 ||
+            i == 10 && b == 84 ||
+            (i == 13 || i == 16) && b == 58 ||
+            i == 19 && b == 90
+        let digit = b >= 48 && b <= 57
+        if !separator && !digit { return false }
+    }
+    true
+}
+
+priv fn timestamp_pair_valid(created_at: str, updated_at: str) -> bool {
+    timestamp_valid(created_at) && timestamp_valid(updated_at) &&
+        created_at <= updated_at
+}
+
+pub fn can_transition(current: InspectionStatus, next: InspectionStatus) -> bool {
+    match current {
+        .Draft => next is .InProgress | .Cancelled,
+        .InProgress => next is .Completed | .Rejected | .Cancelled,
+        .Completed => false,
+        .Rejected => false,
+        .Cancelled => false
+    }
+}
+
+pub fn validate_photo(photo: PhotoEvidence) -> Result<(), InspectionError> {
+    let reference = photo.reference
+    if reference.starts_with("data:") || reference.contains(",") ||
+        reference.contains("base64") {
+        return .Err(.RawPhotoBytes)
+    }
+    if reference.len() > MAX_PHOTO_REF_LEN ||
+        !reference.starts_with("evidence://") || reference.len() <= 11 {
+        return .Err(.InvalidPhotoEvidence)
+    }
+    for i in 0..reference.len() {
+        let b = reference.byte(i)
+        if b < 32 || b == 127 { return .Err(.RawPhotoBytes) }
+        if b == 32 { return .Err(.InvalidPhotoEvidence) }
+    }
+    let media_ok = photo.content_type == "image/jpeg" ||
+        photo.content_type == "image/png" || photo.content_type == "image/webp"
+    if !media_ok { return .Err(.InvalidPhotoEvidence) }
+    if photo.size_bytes == 0 || photo.size_bytes > MAX_PHOTO_BYTES {
+        return .Err(.InvalidPhotoEvidence)
+    }
+    .Ok(())
+}
+
+priv fn validate_item_definition(item: TemplateItem) -> Result<(), InspectionError> {
+    if !identifier_valid(item.id) || !identifier_valid(item.key) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !safe_text(item.prompt, MAX_PROMPT_LEN, false) {
+        return .Err(.InvalidPrompt)
+    }
+    match item.kind {
+        .PassFail => {
+            let clean = item.min.is_none() && item.max.is_none() &&
+                item.unit.is_none() && item.max_length.is_none()
+            if !clean { return .Err(.UnsupportedField) }
+        }
+        .Numeric => {
+            if item.max_length.is_some() { return .Err(.UnsupportedField) }
+            let .Some(min) = item.min else { return .Err(.InvalidNumericBounds) }
+            let .Some(max) = item.max else { return .Err(.InvalidNumericBounds) }
+            if !bounded_number(min) || !bounded_number(max) || min > max {
+                return .Err(.InvalidNumericBounds)
+            }
+            let .Some(unit) = item.unit else { return .Err(.InvalidNumericUnit) }
+            if !safe_text(unit, MAX_UNIT_LEN, false) {
+                return .Err(.InvalidNumericUnit)
+            }
+        }
+        .Text => {
+            if item.min.is_some() || item.max.is_some() || item.unit.is_some() {
+                return .Err(.UnsupportedField)
+            }
+            let .Some(max_length) = item.max_length else {
+                return .Err(.InvalidTextLength)
+            }
+            if max_length == 0 || max_length > MAX_TEXT_LEN {
+                return .Err(.InvalidTextLength)
+            }
+        }
+        .Photo => {
+            let clean = item.min.is_none() && item.max.is_none() &&
+                item.unit.is_none() && item.max_length.is_none()
+            if !clean { return .Err(.UnsupportedField) }
+        }
+    }
+    .Ok(())
+}
+
+pub fn validate_template(template: ChecklistTemplate) -> Result<(), InspectionError> {
+    if !identifier_valid(template.id) { return .Err(.InvalidIdentifier) }
+    if !safe_text(template.name, MAX_NAME_LEN, false) {
+        return .Err(.InvalidName)
+    }
+    if template.version == 0 || template.version > 1000000 {
+        return .Err(.InvalidVersion)
+    }
+    if !timestamp_pair_valid(template.created_at, template.updated_at) {
+        return .Err(.InvalidTimestamp)
+    }
+    if template.items.is_empty() || template.items.len() > MAX_ITEMS {
+        return .Err(.InvalidItemCount)
+    }
+    let seen_ids: Vec<str> = []
+    let seen_keys: Vec<str> = []
+    for item in template.items {
+        if !identifier_valid(item.id) || !identifier_valid(item.key) {
+            return .Err(.InvalidIdentifier)
+        }
+        if seen_ids.contains(item.id) { return .Err(.DuplicateItemId) }
+        if seen_keys.contains(item.key) { return .Err(.DuplicateItemKey) }
+        seen_ids.push(item.id.clone())
+        seen_keys.push(item.key.clone())
+        match validate_item_definition(item) {
+            .Err(error) => return .Err(error),
+            .Ok(_) => {}
+        }
+    }
+    .Ok(())
+}
+
+priv fn find_template_item(template: ChecklistTemplate, id: str) -> Option<TemplateItem> {
+    for item in template.items {
+        if item.id == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+priv fn validate_finding(finding: Option<str>) -> Result<(), InspectionError> {
+    let .Some(text) = finding else { return .Ok(()) }
+    if !safe_text(text, MAX_FINDING_LEN, false) {
+        return .Err(.InvalidFinding)
+    }
+    .Ok(())
+}
+
+priv fn validate_answer(spec: TemplateItem, answer: ItemAnswer) -> Result<(), InspectionError> {
+    match validate_finding(answer.finding) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    let .Some(outcome) = answer.result else {
+        let junk = answer.numeric_value.is_some() || answer.text_value.is_some() ||
+            answer.photo.is_some() || answer.finding.is_some()
+        if junk { return .Err(.UnexpectedAnswerValue) }
+        return .Ok(())
+    }
+    if outcome == .Fail && answer.finding.is_none() {
+        return .Err(.FindingRequired)
+    }
+    if outcome == .NotApplicable {
+        if spec.required { return .Err(.RequiredNotApplicable) }
+        if answer.numeric_value.is_some() || answer.text_value.is_some() ||
+            answer.photo.is_some() {
+            return .Err(.UnexpectedAnswerValue)
+        }
+        return .Ok(())
+    }
+    match spec.kind {
+        .PassFail => {
+            let clean = answer.numeric_value.is_none() && answer.text_value.is_none() &&
+                answer.photo.is_none()
+            if !clean { return .Err(.UnexpectedAnswerValue) }
+            .Ok(())
+        }
+        .Numeric => {
+            if answer.text_value.is_some() || answer.photo.is_some() {
+                return .Err(.UnexpectedAnswerValue)
+            }
+            let .Some(value) = answer.numeric_value else {
+                return .Err(.InvalidNumericValue)
+            }
+            if !bounded_number(value) { return .Err(.InvalidNumericValue) }
+            let .Some(min) = spec.min else { return .Err(.InvalidNumericBounds) }
+            let .Some(max) = spec.max else { return .Err(.InvalidNumericBounds) }
+            if outcome == .Pass && (value < min || value > max) {
+                return .Err(.OutOfRange)
+            }
+            .Ok(())
+        }
+        .Text => {
+            if answer.numeric_value.is_some() || answer.photo.is_some() {
+                return .Err(.UnexpectedAnswerValue)
+            }
+            let .Some(text) = answer.text_value else {
+                return .Err(.InvalidTextValue)
+            }
+            let .Some(max_length) = spec.max_length else {
+                return .Err(.InvalidTextLength)
+            }
+            if !safe_text(text, max_length, !spec.required) {
+                return .Err(.InvalidTextValue)
+            }
+            .Ok(())
+        }
+        .Photo => {
+            if answer.numeric_value.is_some() || answer.text_value.is_some() {
+                return .Err(.UnexpectedAnswerValue)
+            }
+            let .Some(photo) = answer.photo else {
+                return .Err(.InvalidPhotoEvidence)
+            }
+            validate_photo(photo)
+        }
+    }
+}
+
+priv fn find_answer(record: InspectionRecord, id: str) -> Option<ItemAnswer> {
+    for item in record.items {
+        if item.id == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+pub fn failed_item_count(record: InspectionRecord) -> u64 {
+    let count: u64 = 0
+    for item in record.items {
+        if item.result is .Some(.Fail) { count += 1 }
+    }
+    count
+}
+
+pub fn completion_outcome(record: InspectionRecord) -> str {
+    match record.status {
+        .Draft => "DRAFT"
+        .InProgress => "IN_PROGRESS"
+        .Rejected => "REJECTED"
+        .Cancelled => "CANCELLED"
+        .Completed => {
+            if failed_item_count(record) > 0 {
+                "COMPLETED_WITH_FAILURES"
+            } else {
+                "COMPLETED_PASS"
+            }
+        }
+    }
+}
+
+pub fn validate_result(
+    template: ChecklistTemplate,
+    record: InspectionRecord
+) -> Result<(), InspectionError> {
+    match validate_template(template) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    if !identifier_valid(record.id) { return .Err(.InvalidIdentifier) }
+    if record.template_id != template.id { return .Err(.TemplateMismatch) }
+    if record.asset_id.is_none() && record.work_order_id.is_none() {
+        return .Err(.MissingSubject)
+    }
+    if record.asset_id is .Some(asset_id) {
+        if !identifier_valid(asset_id) { return .Err(.InvalidSubject) }
+    }
+    if record.work_order_id is .Some(work_order_id) {
+        if !identifier_valid(work_order_id) { return .Err(.InvalidSubject) }
+    }
+    if !timestamp_pair_valid(record.created_at, record.updated_at) {
+        return .Err(.InvalidTimestamp)
+    }
+    if record.items.len() > template.items.len() {
+        return .Err(.InvalidItemCount)
+    }
+    let seen_ids: Vec<str> = []
+    let seen_keys: Vec<str> = []
+    for answer in record.items {
+        if !identifier_valid(answer.id) || !identifier_valid(answer.key) {
+            return .Err(.InvalidIdentifier)
+        }
+        if seen_ids.contains(answer.id) { return .Err(.DuplicateItemId) }
+        if seen_keys.contains(answer.key) { return .Err(.DuplicateItemKey) }
+        seen_ids.push(answer.id.clone())
+        seen_keys.push(answer.key.clone())
+        let .Some(spec) = find_template_item(template, answer.id) else {
+            return .Err(.UnknownItem)
+        }
+        if spec.key != answer.key { return .Err(.KeyMismatch) }
+        match validate_answer(spec, answer) {
+            .Err(error) => return .Err(error),
+            .Ok(_) => {}
+        }
+    }
+    match record.status {
+        .Completed => {
+            let .Some(completed_at) = record.completed_at else {
+                return .Err(.CompletedAtMismatch)
+            }
+            if !timestamp_valid(completed_at) ||
+                completed_at < record.created_at || completed_at > record.updated_at {
+                return .Err(.InvalidTimestamp)
+            }
+            if record.rejection_reason.is_some() {
+                return .Err(.InvalidRejectionReason)
+            }
+            for spec in template.items {
+                if spec.required {
+                    let .Some(answer) = find_answer(record, spec.id) else {
+                        return .Err(.RequiredUnanswered)
+                    }
+                    let .Some(outcome) = answer.result else {
+                        return .Err(.RequiredUnanswered)
+                    }
+                    if outcome == .NotApplicable {
+                        return .Err(.RequiredNotApplicable)
+                    }
+                }
+            }
+        }
+        .Rejected => {
+            if record.completed_at.is_some() {
+                return .Err(.CompletedAtMismatch)
+            }
+            let .Some(reason) = record.rejection_reason else {
+                return .Err(.RejectionReasonRequired)
+            }
+            if !safe_text(reason, MAX_FINDING_LEN, false) {
+                return .Err(.InvalidRejectionReason)
+            }
+        }
+        .Draft => {
+            if record.completed_at.is_some() {
+                return .Err(.CompletedAtMismatch)
+            }
+            if record.rejection_reason.is_some() {
+                return .Err(.InvalidRejectionReason)
+            }
+        }
+        .InProgress => {
+            if record.completed_at.is_some() {
+                return .Err(.CompletedAtMismatch)
+            }
+            if record.rejection_reason.is_some() {
+                return .Err(.InvalidRejectionReason)
+            }
+        }
+        .Cancelled => {
+            if record.completed_at.is_some() {
+                return .Err(.CompletedAtMismatch)
+            }
+            if record.rejection_reason.is_some() {
+                return .Err(.InvalidRejectionReason)
+            }
+        }
+    }
+    .Ok(())
+}
+
+// Applies one legal transition to a copy and validates the resulting record.
+// Illegal transitions, unanswered required items, missing failure findings and
+// missing rejection reasons all leave the caller's original record untouched.
+pub fn transition(
+    template: ChecklistTemplate,
+    record: InspectionRecord,
+    next: InspectionStatus,
+    at: str,
+    reason: Option<str>
+) -> Result<InspectionRecord, InspectionError> {
+    if !can_transition(record.status, next) {
+        return .Err(.InvalidTransition)
+    }
+    if !timestamp_valid(at) { return .Err(.InvalidTimestamp) }
+    let updated = record.clone()
+    updated.status = next
+    updated.updated_at = at.clone()
+    if next == .Completed {
+        updated.completed_at = .Some(at.clone())
+        updated.rejection_reason = .None
+    } else if next == .Rejected {
+        updated.completed_at = .None
+        updated.rejection_reason = reason.clone()
+    } else {
+        updated.completed_at = .None
+        updated.rejection_reason = .None
+    }
+    match validate_result(template, updated) {
+        .Err(error) => .Err(error),
+        .Ok(_) => .Ok(updated)
+    }
+}
+
+@derive(std.Json)
+priv struct WirePhoto {
+    reference: str
+    content_type: str
+    size_bytes: u64
+}
+
+@derive(std.Json)
+priv struct WireTemplateItem {
+    id: str
+    key: str
+    kind: str
+    prompt: str
+    required: bool
+    min: Option<f64>
+    max: Option<f64>
+    unit: Option<str>
+    max_length: Option<u64>
+}
+
+@derive(std.Json)
+priv struct WireTemplate {
+    id: str
+    name: str
+    version: u64
+    items: Vec<WireTemplateItem>
+    created_at: str
+    updated_at: str
+}
+
+@derive(std.Json)
+priv struct TemplateDetail { data: WireTemplate }
+
+@derive(std.Json)
+priv struct WireAnswer {
+    id: str
+    template_item_id: str
+    key: str
+    kind: str
+    required: bool
+    result: Option<str>
+    numeric_value: Option<f64>
+    text_value: Option<str>
+    photo: Option<WirePhoto>
+    finding: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireInspection {
+    id: str
+    template_id: str
+    asset_id: Option<str>
+    work_order_id: Option<str>
+    status: str
+    items: Vec<WireAnswer>
+    failed_count: u64
+    completion: str
+    completed_at: Option<str>
+    rejection_reason: Option<str>
+    created_at: str
+    updated_at: str
+}
+
+@derive(std.Json)
+priv struct InspectionDetail { data: WireInspection }
+
+priv fn wire_photo(photo: PhotoEvidence) -> WirePhoto {
+    WirePhoto {
+        reference: photo.reference.clone(),
+        content_type: photo.content_type.clone(),
+        size_bytes: photo.size_bytes
+    }
+}
+
+priv fn wire_template(template: ChecklistTemplate) -> WireTemplate {
+    let items: Vec<WireTemplateItem> = []
+    for item in template.items {
+        items.push(WireTemplateItem {
+            id: item.id.clone(), key: item.key.clone(), kind: kind_name(item.kind),
+            prompt: item.prompt.clone(), required: item.required,
+            min: item.min, max: item.max,
+            unit: item.unit, max_length: item.max_length
+        })
+    }
+    WireTemplate {
+        id: template.id.clone(), name: template.name.clone(), version: template.version,
+        items, created_at: template.created_at.clone(), updated_at: template.updated_at.clone()
+    }
+}
+
+priv fn wire_answer(spec: TemplateItem, answer: ItemAnswer) -> WireAnswer {
+    let photo: Option<WirePhoto> = match answer.photo {
+        .Some(value) => .Some(wire_photo(value)),
+        .None => .None
+    }
+    let result: Option<str> = match answer.result {
+        .Some(value) => .Some(outcome_name(value)),
+        .None => .None
+    }
+    WireAnswer {
+        id: answer.id.clone(), template_item_id: spec.id.clone(),
+        key: answer.key.clone(), kind: kind_name(spec.kind), required: spec.required,
+        result, numeric_value: answer.numeric_value,
+        text_value: answer.text_value.clone(), photo, finding: answer.finding.clone()
+    }
+}
+
+priv fn wire_inspection(
+    template: ChecklistTemplate,
+    record: InspectionRecord
+) -> WireInspection {
+    let items: Vec<WireAnswer> = []
+    for answer in record.items {
+        let .Some(spec) = find_template_item(template, answer.id) else {
+            continue
+        }
+        items.push(wire_answer(spec, answer))
+    }
+    WireInspection {
+        id: record.id.clone(), template_id: record.template_id.clone(),
+        asset_id: record.asset_id.clone(), work_order_id: record.work_order_id.clone(),
+        status: status_name(record.status), items,
+        failed_count: failed_item_count(record), completion: completion_outcome(record),
+        completed_at: record.completed_at.clone(),
+        rejection_reason: record.rejection_reason.clone(),
+        created_at: record.created_at.clone(), updated_at: record.updated_at.clone()
+    }
+}
+
+pub fn serialize_template(template: ChecklistTemplate) -> Result<str, InspectionError> {
+    match validate_template(template) {
+        .Err(error) => .Err(error),
+        .Ok(_) => {
+            let detail = TemplateDetail { data: wire_template(template) }
+            .Ok(std.json.encode(detail))
+        }
+    }
+}
+
+pub fn serialize_inspection(
+    template: ChecklistTemplate,
+    record: InspectionRecord
+) -> Result<str, InspectionError> {
+    match validate_result(template, record) {
+        .Err(error) => .Err(error),
+        .Ok(_) => {
+            let detail = InspectionDetail { data: wire_inspection(template, record) }
+            .Ok(std.json.encode(detail))
+        }
+    }
+}
+
+// ─── Synthetic north/south fixtures ─────────────────────────────────────────
+
+priv fn fixture_template_item(
+    id: str,
+    key: str,
+    kind: ItemKind,
+    prompt: str,
+    required: bool,
+    min: Option<f64>,
+    max: Option<f64>,
+    unit: Option<str>,
+    max_length: Option<u64>
+) -> TemplateItem {
+    TemplateItem {
+        id: id.clone(), key: key.clone(), kind, prompt: prompt.clone(), required,
+        min, max, unit: unit.clone(), max_length
+    }
+}
+
+pub fn fixture_template(organization: str) -> Option<ChecklistTemplate> {
+    if !tenant_visible("north", organization) &&
+        !tenant_visible("south", organization) {
+        return .None
+    }
+    let items: Vec<TemplateItem> = [
+        fixture_template_item(
+            "TI1", "visual_leak", .PassFail, "Any visible fluid leak?",
+            true, .None, .None, .None, .None
+        ),
+        fixture_template_item(
+            "TI2", "belt_tension", .Numeric, "Measure belt tension",
+            true, .Some(45.0), .Some(55.0), .Some("PSI"), .None
+        ),
+        fixture_template_item(
+            "TI3", "technician_note", .Text, "Record condition notes",
+            true, .None, .None, .None, .Some(280)
+        ),
+        fixture_template_item(
+            "TI4", "bearing_photo", .Photo, "Attach bearing evidence reference",
+            true, .None, .None, .None, .None
+        )
+    ]
+    let name = if tenant_visible("north", organization) {
+        "North pump inspection"
+    } else {
+        "South pump inspection"
+    }
+    .Some(ChecklistTemplate {
+        id: "T1", name, version: 1,
+        items, created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-02T00:00:00Z"
+    })
+}
+
+priv fn fixture_answer(
+    id: str,
+    key: str,
+    result: Option<ItemOutcome>,
+    numeric_value: Option<f64>,
+    text_value: Option<str>,
+    photo: Option<PhotoEvidence>,
+    finding: Option<str>
+) -> ItemAnswer {
+    ItemAnswer {
+        id: id.clone(), key: key.clone(), result, numeric_value,
+        text_value: text_value.clone(), photo: photo.clone(), finding: finding.clone()
+    }
+}
+
+pub fn fixture_inspection(organization: str) -> Option<InspectionRecord> {
+    let .Some(template) = fixture_template(organization) else { return .None }
+    if tenant_visible("north", organization) {
+        return .Some(InspectionRecord {
+            id: "I1", template_id: template.id.clone(),
+            asset_id: .Some("A1"), work_order_id: .Some("W1"),
+            status: .Completed,
+            items: [
+                fixture_answer(
+                    "TI1", "visual_leak", .Some(.Pass), .None, .None, .None, .None
+                ),
+                fixture_answer(
+                    "TI2", "belt_tension", .Some(.Fail), .Some(30.0), .None, .None,
+                    .Some("Belt tension at 30 PSI; specification is 45-55 PSI")
+                ),
+                fixture_answer(
+                    "TI3", "technician_note", .Some(.Pass), .None,
+                    .Some("Synthetic pump; bearing inspection required"), .None, .None
+                ),
+                fixture_answer(
+                    "TI4", "bearing_photo", .Some(.Pass), .None, .None,
+                    .Some(PhotoEvidence {
+                        reference: "evidence://north/I1/bearing.jpg",
+                        content_type: "image/jpeg", size_bytes: 184320
+                    }),
+                    .None
+                )
+            ],
+            completed_at: .Some("2026-01-03T12:30:00Z"),
+            rejection_reason: .None,
+            created_at: "2026-01-03T12:00:00Z",
+            updated_at: "2026-01-03T12:30:00Z"
+        })
+    }
+    if tenant_visible("south", organization) {
+        return .Some(InspectionRecord {
+            id: "I1", template_id: template.id.clone(),
+            asset_id: .Some("A1"), work_order_id: .Some("W1"),
+            status: .InProgress,
+            items: [
+                fixture_answer(
+                    "TI1", "visual_leak", .Some(.Pass), .None, .None, .None, .None
+                ),
+                fixture_answer(
+                    "TI2", "belt_tension", .Some(.Pass), .Some(50.0), .None, .None, .None
+                )
+            ],
+            completed_at: .None,
+            rejection_reason: .None,
+            created_at: "2026-01-03T12:00:00Z",
+            updated_at: "2026-01-03T12:10:00Z"
+        })
+    }
+    .None
+}
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-inspections", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["inspection:read"], capabilities: ["sip_inspections_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+priv fn find(organization: str, key: str) -> Option<str> {
+    if key == "T1" {
+        let .Some(template) = fixture_template(organization) else { return .None }
+        return match serialize_template(template) {
+            .Ok(text) => .Some(text),
+            .Err(_) => .None
+        }
+    }
+    if key == "I1" {
+        let .Some(template) = fixture_template(organization) else { return .None }
+        let .Some(record) = fixture_inspection(organization) else { return .None }
+        return match serialize_inspection(template, record) {
+            .Ok(text) => .Some(text),
+            .Err(_) => .None
+        }
+    }
+    .None
+}
