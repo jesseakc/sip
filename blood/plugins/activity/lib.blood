@@ -1,0 +1,1909 @@
+namespace activity
+
+// SIP service history and activity timeline plugin. It owns an immutable,
+// hash-chained, per-tenant service-history log with allowlisted event fields,
+// deterministic IDs, idempotent append, bounded queries, deterministic timeline
+// projections, redaction checks and retention/delete decisions. It is separate
+// from the kernel security audit chain but uses compatible event semantics
+// (versioned event, tenant, actor, action, outcome, UTC occurrence time,
+// correlation, trace and hashes). All fixtures are synthetic; no credentials,
+// raw payloads or arbitrary metadata maps can enter an event.
+
+pub const SCHEMA_VERSION: u64 = 1
+pub const MAX_ID_LEN: u64 = 64
+pub const MAX_REFERENCE_LEN: u64 = 256
+pub const MAX_EVIDENCE_REFS: u64 = 8
+pub const MAX_EVENTS_PER_TENANT: u64 = 1024
+pub const MAX_PAGE_SIZE: u64 = 50
+pub const MAX_SCAN_EVENTS: u64 = 128
+pub const READ_PERMISSION: str = "activity:read"
+pub const APPEND_PERMISSION: str = "activity:append"
+pub const PURGE_PERMISSION: str = "activity:purge"
+pub const DELETE_PERMISSION: str = "activity:delete"
+
+// ---------------------------------------------------------------------------
+// SDK binding and telemetry conformance hooks
+// ---------------------------------------------------------------------------
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-activity", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["activity:read"], capabilities: ["sip_activity_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stable domain types and error codes
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ActorType { Human, Agent, System, Integration }
+
+@derive(Copy, Eq)
+pub enum Outcome { Success, Failed, Denied, Pending, Scheduled, Skipped }
+
+@derive(Copy, Eq)
+pub enum ActivityError {
+    InvalidTenant,
+    InvalidSchemaVersion,
+    InvalidActor,
+    InvalidIdentifier,
+    InvalidAction,
+    InvalidOutcome,
+    InvalidReason,
+    InvalidTimestamp,
+    InvalidScheduledFor,
+    InvalidTrace,
+    InvalidEvidence,
+    SensitiveContent,
+    MissingSubject,
+    InvalidFilter,
+    InvalidLimit,
+    InvalidCursor,
+    LogFull,
+    Denied,
+    IdempotencyConflict,
+    MalformedLog,
+    TruncatedLog,
+    TamperedLog,
+    InvalidRetentionPolicy,
+    InvalidDeleteRequest
+}
+
+pub fn actor_type_wire(value: ActorType) -> str {
+    match value {
+        .Human => "human",
+        .Agent => "agent",
+        .System => "system",
+        .Integration => "integration"
+    }
+}
+
+pub fn outcome_wire(value: Outcome) -> str {
+    match value {
+        .Success => "success",
+        .Failed => "failed",
+        .Denied => "denied",
+        .Pending => "pending",
+        .Scheduled => "scheduled",
+        .Skipped => "skipped"
+    }
+}
+
+priv fn parse_actor_type(value: str) -> Option<ActorType> {
+    match value {
+        "human" => .Some(.Human),
+        "agent" => .Some(.Agent),
+        "system" => .Some(.System),
+        "integration" => .Some(.Integration),
+        _ => .None
+    }
+}
+
+priv fn parse_outcome(value: str) -> Option<Outcome> {
+    match value {
+        "success" => .Some(.Success),
+        "failed" => .Some(.Failed),
+        "denied" => .Some(.Denied),
+        "pending" => .Some(.Pending),
+        "scheduled" => .Some(.Scheduled),
+        "skipped" => .Some(.Skipped),
+        _ => .None
+    }
+}
+
+pub fn error_code(error: ActivityError) -> str {
+    match error {
+        .InvalidTenant => "invalid_tenant",
+        .InvalidSchemaVersion => "invalid_schema_version",
+        .InvalidActor => "invalid_actor",
+        .InvalidIdentifier => "invalid_identifier",
+        .InvalidAction => "invalid_action",
+        .InvalidOutcome => "invalid_outcome",
+        .InvalidReason => "invalid_reason",
+        .InvalidTimestamp => "invalid_timestamp",
+        .InvalidScheduledFor => "invalid_scheduled_for",
+        .InvalidTrace => "invalid_trace",
+        .InvalidEvidence => "invalid_evidence",
+        .SensitiveContent => "sensitive_content",
+        .MissingSubject => "missing_subject",
+        .InvalidFilter => "invalid_filter",
+        .InvalidLimit => "invalid_limit",
+        .InvalidCursor => "invalid_cursor",
+        .LogFull => "log_full",
+        .Denied => "denied",
+        .IdempotencyConflict => "idempotency_conflict",
+        .MalformedLog => "malformed_log",
+        .TruncatedLog => "truncated_log",
+        .TamperedLog => "tampered_log",
+        .InvalidRetentionPolicy => "invalid_retention_policy",
+        .InvalidDeleteRequest => "invalid_delete_request"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event draft and immutable hash-chained record
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ActivityDraft {
+    pub schema_version: u64
+    pub tenant_ref: u64
+    pub actor_type: ActorType
+    pub actor_ref: str
+    pub asset_id: Option<str>
+    pub work_order_id: Option<str>
+    pub part_id: Option<str>
+    pub location_id: Option<str>
+    pub customer_ref: Option<str>
+    pub action: str
+    pub outcome: Outcome
+    pub reason_code: Option<str>
+    pub occurred_at: str
+    pub recorded_at: str
+    pub scheduled_for: Option<str>
+    pub correlation_id: Option<str>
+    pub traceparent: Option<str>
+    pub evidence_refs: Vec<str>
+}
+
+@derive(Eq)
+pub struct ActivityRecord {
+    pub schema_version: u64
+    pub event_id: str
+    pub sequence: u64
+    pub tenant_ref: u64
+    pub actor_type: ActorType
+    pub actor_ref: str
+    pub asset_id: Option<str>
+    pub work_order_id: Option<str>
+    pub part_id: Option<str>
+    pub location_id: Option<str>
+    pub customer_ref: Option<str>
+    pub action: str
+    pub outcome: Outcome
+    pub reason_code: Option<str>
+    pub occurred_at: str
+    pub recorded_at: str
+    pub scheduled_for: Option<str>
+    pub correlation_id: Option<str>
+    pub traceparent: Option<str>
+    pub evidence_refs: Vec<str>
+    pub prev_hash: str
+    pub record_hash: str
+}
+
+@derive(Eq)
+pub struct IdempotencyEntry {
+    pub key: str
+    pub request_digest: str
+    pub event_id: str
+    pub sequence: u64
+}
+
+@derive(Eq)
+pub struct TenantLog {
+    pub tenant_ref: u64
+    pub records: Vec<ActivityRecord>
+    pub idempotency: Vec<IdempotencyEntry>
+    pub head_sequence: u64
+    pub head_hash: str
+}
+
+pub struct AppendResult {
+    pub log: TenantLog
+    pub record: ActivityRecord
+    pub replayed: bool
+}
+
+@derive(Eq)
+pub struct Principal {
+    pub tenant_ref: u64
+    pub actor_ref: str
+    pub permissions: Vec<str>
+    pub active: bool
+    pub revoked: bool
+    pub epoch: u64
+    pub current_epoch: u64
+}
+
+// ---------------------------------------------------------------------------
+// Validation, redaction allowlist and deterministic hashing
+// ---------------------------------------------------------------------------
+
+pub fn genesis_hash() -> str {
+    "0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+pub fn activity_event_id(tenant_ref: u64, sequence: u64) -> str {
+    "activity:$tenant_ref:$sequence"
+}
+
+priv fn is_alpha_num(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn stable_id(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len { return false }
+    let first = value.byte(0)
+    if !(is_alpha_num(first) || first == 95 || first == 45) { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(is_alpha_num(b) || b == 95 || b == 45 || b == 46) { return false }
+    }
+    true
+}
+
+pub fn reference_valid(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len { return false }
+    let first = value.byte(0)
+    if !(is_alpha_num(first) || first == 95 || first == 45) { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(is_alpha_num(b) || b == 95 || b == 45 || b == 46 || b == 58) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn canonical_utc(value: str) -> bool {
+    if value.is_empty() || value.len() > 40 || !value.ends_with("Z") { return false }
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(ts) = parsed else { return false }
+    std.time.format_rfc3339(ts) == value
+}
+
+pub fn hash_hex_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+priv fn ascii_lower(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Secret-like markers and raw payload markers are refused even in otherwise
+// valid identifiers. Structured events only carry opaque references/codes.
+priv fn sensitive_text(value: str) -> bool {
+    let lower = ascii_lower(value)
+    let markers: Vec<str> = [
+        "secret", "password", "passwd", "bearer", "authorization",
+        "api_key", "apikey", "private_key", "data:", "base64",
+        "raw_payload", "credential", "access_token", "refresh_token"
+    ]
+    for marker in markers {
+        if lower.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn safe_optional_id(value: Option<str>, max_len: u64) -> bool {
+    match value {
+        .Some(text) => stable_id(text, max_len) && !sensitive_text(text),
+        .None => true
+    }
+}
+
+pub fn evidence_ref_valid(value: str) -> bool {
+    if value.len() <= 11 || value.len() > MAX_REFERENCE_LEN {
+        return false
+    }
+    if !value.starts_with("evidence://") || value.contains("..") {
+        return false
+    }
+    if sensitive_text(value) { return false }
+    for i in 11..value.len() {
+        let b = value.byte(i)
+        if !(is_alpha_num(b) || b == 45 || b == 46 || b == 95 || b == 47) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_draft(draft: ActivityDraft) -> Result<(), ActivityError> {
+    if draft.schema_version != SCHEMA_VERSION {
+        return .Err(.InvalidSchemaVersion)
+    }
+    if draft.tenant_ref == 0 { return .Err(.InvalidTenant) }
+    if !stable_id(draft.actor_ref, MAX_ID_LEN) || sensitive_text(draft.actor_ref) {
+        return .Err(.InvalidActor)
+    }
+    let has_subject = draft.asset_id.is_some() ||
+        draft.work_order_id.is_some() || draft.customer_ref.is_some()
+    if !has_subject { return .Err(.MissingSubject) }
+    if !safe_optional_id(draft.asset_id, MAX_ID_LEN) ||
+        !safe_optional_id(draft.work_order_id, MAX_ID_LEN) ||
+        !safe_optional_id(draft.part_id, MAX_ID_LEN) ||
+        !safe_optional_id(draft.location_id, MAX_ID_LEN) ||
+        !safe_optional_id(draft.customer_ref, MAX_ID_LEN) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !sdk.stable_code_valid(draft.action) || sensitive_text(draft.action) {
+        return .Err(.InvalidAction)
+    }
+    let reason_ok = match draft.reason_code {
+        .Some(code) => sdk.stable_code_valid(code) && !sensitive_text(code),
+        .None => true
+    }
+    if !reason_ok { return .Err(.InvalidReason) }
+    if !canonical_utc(draft.occurred_at) || !canonical_utc(draft.recorded_at) ||
+        draft.recorded_at < draft.occurred_at ||
+        sensitive_text(draft.occurred_at) || sensitive_text(draft.recorded_at) {
+        return .Err(.InvalidTimestamp)
+    }
+    let schedule_ok = match draft.scheduled_for {
+        .Some(value) => canonical_utc(value) &&
+            (draft.action != "service.scheduled_next" || value > draft.occurred_at),
+        .None => draft.action != "service.scheduled_next"
+    }
+    if !schedule_ok { return .Err(.InvalidScheduledFor) }
+    if (draft.action == "part.replaced" || draft.action == "part.consumable_used") &&
+        draft.part_id.is_none() {
+        return .Err(.InvalidIdentifier)
+    }
+    let correlation_ok = match draft.correlation_id {
+        .Some(value) => reference_valid(value, MAX_ID_LEN) && !sensitive_text(value),
+        .None => true
+    }
+    if !correlation_ok { return .Err(.InvalidIdentifier) }
+    let trace_ok = match draft.traceparent {
+        .Some(value) => sdk.validate_traceparent(value),
+        .None => true
+    }
+    if !trace_ok { return .Err(.InvalidTrace) }
+    if draft.evidence_refs.len() > MAX_EVIDENCE_REFS {
+        return .Err(.InvalidEvidence)
+    }
+    let seen: Vec<str> = []
+    for evidence in draft.evidence_refs {
+        if !evidence_ref_valid(evidence) || seen.contains(evidence) {
+            return .Err(.InvalidEvidence)
+        }
+        seen.push(evidence.clone())
+    }
+    .Ok(())
+}
+
+@derive(std.Json)
+priv struct RecordHashInput {
+    schema_version: u64
+    event_id: str
+    sequence: u64
+    tenant_ref: u64
+    actor_type: str
+    actor_ref: str
+    asset_id: Option<str>
+    work_order_id: Option<str>
+    part_id: Option<str>
+    location_id: Option<str>
+    customer_ref: Option<str>
+    action: str
+    outcome: str
+    reason_code: Option<str>
+    occurred_at: str
+    recorded_at: str
+    scheduled_for: Option<str>
+    correlation_id: Option<str>
+    traceparent: Option<str>
+    evidence_refs: Vec<str>
+    prev_hash: str
+}
+
+priv fn hash_input(record: ActivityRecord) -> RecordHashInput {
+    RecordHashInput {
+        schema_version: record.schema_version,
+        event_id: record.event_id.clone(),
+        sequence: record.sequence,
+        tenant_ref: record.tenant_ref,
+        actor_type: actor_type_wire(record.actor_type),
+        actor_ref: record.actor_ref.clone(),
+        asset_id: record.asset_id.clone(),
+        work_order_id: record.work_order_id.clone(),
+        part_id: record.part_id.clone(),
+        location_id: record.location_id.clone(),
+        customer_ref: record.customer_ref.clone(),
+        action: record.action.clone(),
+        outcome: outcome_wire(record.outcome),
+        reason_code: record.reason_code.clone(),
+        occurred_at: record.occurred_at.clone(),
+        recorded_at: record.recorded_at.clone(),
+        scheduled_for: record.scheduled_for.clone(),
+        correlation_id: record.correlation_id.clone(),
+        traceparent: record.traceparent.clone(),
+        evidence_refs: record.evidence_refs.clone(),
+        prev_hash: record.prev_hash.clone()
+    }
+}
+
+pub fn activity_record_hash(record: ActivityRecord) -> str {
+    let input = hash_input(record)
+    let encoded = std.json.encode(input)
+    let digest = std.crypto.sha256(std.bytes.of_str(encoded))
+    std.enc.hex_32(digest)
+}
+
+pub fn build_record(
+    draft: ActivityDraft,
+    sequence: u64,
+    prev_hash: str
+) -> Result<ActivityRecord, ActivityError> {
+    match validate_draft(draft) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    if sequence == 0 { return .Err(.InvalidIdentifier) }
+    if !hash_hex_valid(prev_hash) { return .Err(.MalformedLog) }
+    let event_id = activity_event_id(draft.tenant_ref, sequence)
+    let record = ActivityRecord {
+        schema_version: SCHEMA_VERSION,
+        event_id,
+        sequence,
+        tenant_ref: draft.tenant_ref,
+        actor_type: draft.actor_type,
+        actor_ref: draft.actor_ref.clone(),
+        asset_id: draft.asset_id.clone(),
+        work_order_id: draft.work_order_id.clone(),
+        part_id: draft.part_id.clone(),
+        location_id: draft.location_id.clone(),
+        customer_ref: draft.customer_ref.clone(),
+        action: draft.action.clone(),
+        outcome: draft.outcome,
+        reason_code: draft.reason_code.clone(),
+        occurred_at: draft.occurred_at.clone(),
+        recorded_at: draft.recorded_at.clone(),
+        scheduled_for: draft.scheduled_for.clone(),
+        correlation_id: draft.correlation_id.clone(),
+        traceparent: draft.traceparent.clone(),
+        evidence_refs: draft.evidence_refs.clone(),
+        prev_hash: prev_hash.clone(),
+        record_hash: ""
+    }
+    let digest = activity_record_hash(record)
+    let hashed = record.clone()
+    hashed.record_hash = digest
+    .Ok(hashed)
+}
+
+pub fn record_draft(record: ActivityRecord) -> ActivityDraft {
+    ActivityDraft {
+        schema_version: record.schema_version,
+        tenant_ref: record.tenant_ref,
+        actor_type: record.actor_type,
+        actor_ref: record.actor_ref.clone(),
+        asset_id: record.asset_id.clone(),
+        work_order_id: record.work_order_id.clone(),
+        part_id: record.part_id.clone(),
+        location_id: record.location_id.clone(),
+        customer_ref: record.customer_ref.clone(),
+        action: record.action.clone(),
+        outcome: record.outcome,
+        reason_code: record.reason_code.clone(),
+        occurred_at: record.occurred_at.clone(),
+        recorded_at: record.recorded_at.clone(),
+        scheduled_for: record.scheduled_for.clone(),
+        correlation_id: record.correlation_id.clone(),
+        traceparent: record.traceparent.clone(),
+        evidence_refs: record.evidence_refs.clone()
+    }
+}
+
+pub fn validate_record(record: ActivityRecord) -> Result<(), ActivityError> {
+    match validate_draft(record_draft(record)) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    if record.sequence == 0 ||
+        record.event_id != activity_event_id(record.tenant_ref, record.sequence) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !hash_hex_valid(record.prev_hash) || !hash_hex_valid(record.record_hash) {
+        return .Err(.MalformedLog)
+    }
+    if record.record_hash != activity_record_hash(record) {
+        return .Err(.TamperedLog)
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Serialization allowlist and fail-closed parsing
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct WireRecord {
+    schema_version: u64
+    event_id: str
+    sequence: u64
+    tenant_ref: u64
+    actor_type: str
+    actor_ref: str
+    asset_id: Option<str>
+    work_order_id: Option<str>
+    part_id: Option<str>
+    location_id: Option<str>
+    customer_ref: Option<str>
+    action: str
+    outcome: str
+    reason_code: Option<str>
+    occurred_at: str
+    recorded_at: str
+    scheduled_for: Option<str>
+    correlation_id: Option<str>
+    traceparent: Option<str>
+    evidence_refs: Vec<str>
+    prev_hash: str
+    record_hash: str
+}
+
+priv fn wire_record(record: ActivityRecord) -> WireRecord {
+    WireRecord {
+        schema_version: record.schema_version,
+        event_id: record.event_id.clone(),
+        sequence: record.sequence,
+        tenant_ref: record.tenant_ref,
+        actor_type: actor_type_wire(record.actor_type),
+        actor_ref: record.actor_ref.clone(),
+        asset_id: record.asset_id.clone(),
+        work_order_id: record.work_order_id.clone(),
+        part_id: record.part_id.clone(),
+        location_id: record.location_id.clone(),
+        customer_ref: record.customer_ref.clone(),
+        action: record.action.clone(),
+        outcome: outcome_wire(record.outcome),
+        reason_code: record.reason_code.clone(),
+        occurred_at: record.occurred_at.clone(),
+        recorded_at: record.recorded_at.clone(),
+        scheduled_for: record.scheduled_for.clone(),
+        correlation_id: record.correlation_id.clone(),
+        traceparent: record.traceparent.clone(),
+        evidence_refs: record.evidence_refs.clone(),
+        prev_hash: record.prev_hash.clone(),
+        record_hash: record.record_hash.clone()
+    }
+}
+
+priv fn record_from_wire(wire: WireRecord) -> Result<ActivityRecord, ActivityError> {
+    let actor_type = match parse_actor_type(wire.actor_type) {
+        .Some(value) => value,
+        .None => { return .Err(.InvalidActor) }
+    }
+    let outcome = match parse_outcome(wire.outcome) {
+        .Some(value) => value,
+        .None => { return .Err(.InvalidOutcome) }
+    }
+    let record = ActivityRecord {
+        schema_version: wire.schema_version,
+        event_id: wire.event_id.clone(),
+        sequence: wire.sequence,
+        tenant_ref: wire.tenant_ref,
+        actor_type,
+        actor_ref: wire.actor_ref.clone(),
+        asset_id: wire.asset_id.clone(),
+        work_order_id: wire.work_order_id.clone(),
+        part_id: wire.part_id.clone(),
+        location_id: wire.location_id.clone(),
+        customer_ref: wire.customer_ref.clone(),
+        action: wire.action.clone(),
+        outcome,
+        reason_code: wire.reason_code.clone(),
+        occurred_at: wire.occurred_at.clone(),
+        recorded_at: wire.recorded_at.clone(),
+        scheduled_for: wire.scheduled_for.clone(),
+        correlation_id: wire.correlation_id.clone(),
+        traceparent: wire.traceparent.clone(),
+        evidence_refs: wire.evidence_refs.clone(),
+        prev_hash: wire.prev_hash.clone(),
+        record_hash: wire.record_hash.clone()
+    }
+    match validate_record(record) {
+        .Err(error) => .Err(error),
+        .Ok(_) => .Ok(record)
+    }
+}
+
+priv fn record_field_allowed(name: str) -> bool {
+    match name {
+        "schema_version" => true,
+        "event_id" => true,
+        "sequence" => true,
+        "tenant_ref" => true,
+        "actor_type" => true,
+        "actor_ref" => true,
+        "asset_id" => true,
+        "work_order_id" => true,
+        "part_id" => true,
+        "location_id" => true,
+        "customer_ref" => true,
+        "action" => true,
+        "outcome" => true,
+        "reason_code" => true,
+        "occurred_at" => true,
+        "recorded_at" => true,
+        "scheduled_for" => true,
+        "correlation_id" => true,
+        "traceparent" => true,
+        "evidence_refs" => true,
+        "prev_hash" => true,
+        "record_hash" => true,
+        _ => false
+    }
+}
+
+pub fn validate_record_json(encoded: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let names: Vec<str> = []
+    loop {
+        let next = try c.next_field()
+        let .Ok(item) = next else { return false }
+        let .Some(field) = item else { break }
+        let key = try field.key_str()
+        let .Ok(name) = key else { return false }
+        if !record_field_allowed(name) || names.contains(name) { return false }
+        names.push(name.clone())
+    }
+    if !std.json.Cursor.at_end(c) { return false }
+    if names.len() != 22 { return false }
+    let required: Vec<str> = [
+        "schema_version", "event_id", "sequence", "tenant_ref", "actor_type",
+        "actor_ref", "asset_id", "work_order_id", "part_id", "location_id",
+        "customer_ref", "action", "outcome", "reason_code", "occurred_at",
+        "recorded_at", "scheduled_for", "correlation_id", "traceparent",
+        "evidence_refs", "prev_hash", "record_hash"
+    ]
+    for name in required {
+        if !names.contains(name) { return false }
+    }
+    let decoded = try std.json.decode<WireRecord>(encoded)
+    let .Ok(wire) = decoded else { return false }
+    match record_from_wire(wire) {
+        .Ok(_) => true,
+        .Err(_) => false
+    }
+}
+
+pub fn empty_log(tenant_ref: u64) -> TenantLog {
+    let records: Vec<ActivityRecord> = []
+    let idempotency: Vec<IdempotencyEntry> = []
+    TenantLog {
+        tenant_ref,
+        records,
+        idempotency,
+        head_sequence: 0,
+        head_hash: genesis_hash()
+    }
+}
+
+pub fn serialize_log(log: TenantLog) -> Result<str, ActivityError> {
+    match verify_log(log) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    let lines: Vec<str> = []
+    for record in log.records {
+        lines.push(std.json.encode(wire_record(record)))
+    }
+    let joined = std.text.join(lines, "\n")
+    if joined.is_empty() { return .Ok("") }
+    .Ok("${joined}\n")
+}
+
+// Parse a complete unpruned tenant chain. Trailing text without a newline is a
+// truncated log; unknown fields, missing fields, bad hashes, gaps or a tenant
+// mismatch fail closed without returning a partial chain.
+pub fn parse_log(tenant_ref: u64, text: str) -> Result<TenantLog, ActivityError> {
+    if tenant_ref == 0 { return .Err(.InvalidTenant) }
+    if text.is_empty() { return .Ok(empty_log(tenant_ref)) }
+    if !text.ends_with("\n") { return .Err(.TruncatedLog) }
+    let records: Vec<ActivityRecord> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        if !validate_record_json(line) { return .Err(.MalformedLog) }
+        let decoded = try std.json.decode<WireRecord>(line)
+        let .Ok(wire) = decoded else { return .Err(.MalformedLog) }
+        let parsed = record_from_wire(wire)
+        let .Ok(record) = parsed else { return .Err(.MalformedLog) }
+        if record.tenant_ref != tenant_ref { return .Err(.MalformedLog) }
+        records.push(record)
+    }
+    let head_sequence = records.len()
+    let head_hash = if records.is_empty() {
+        genesis_hash()
+    } else {
+        records[records.len() - 1].record_hash.clone()
+    }
+    let idempotency: Vec<IdempotencyEntry> = []
+    let log = TenantLog { tenant_ref, records, idempotency, head_sequence, head_hash }
+    match verify_log(log) {
+        .Err(error) => .Err(error),
+        .Ok(_) => .Ok(log)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-tenant chain verification and idempotent append
+// ---------------------------------------------------------------------------
+
+priv fn validate_idempotency(log: TenantLog) -> bool {
+    let keys: Vec<str> = []
+    for entry in log.idempotency {
+        if !stable_id(entry.key, 128) || !hash_hex_valid(entry.request_digest) ||
+            entry.sequence == 0 || entry.sequence > log.head_sequence ||
+            entry.event_id != activity_event_id(log.tenant_ref, entry.sequence) {
+            return false
+        }
+        if keys.contains(entry.key) { return false }
+        keys.push(entry.key.clone())
+    }
+    true
+}
+
+pub fn verify_log(log: TenantLog) -> Result<(), ActivityError> {
+    if log.tenant_ref == 0 || !hash_hex_valid(log.head_hash) {
+        return .Err(.MalformedLog)
+    }
+    if log.head_sequence != log.records.len() {
+        return .Err(.TamperedLog)
+    }
+    if log.records.is_empty() {
+        if log.head_sequence != 0 || log.head_hash != genesis_hash() {
+            return .Err(.MalformedLog)
+        }
+    } else {
+        let expected_sequence: u64 = 1
+        let expected_prev = genesis_hash()
+        for record in log.records {
+            if record.sequence != expected_sequence || record.prev_hash != expected_prev ||
+                record.tenant_ref != log.tenant_ref {
+                return .Err(.TamperedLog)
+            }
+            match validate_record(record) {
+                .Err(_) => return .Err(.TamperedLog),
+                .Ok(_) => {}
+            }
+            expected_prev = record.record_hash.clone()
+            expected_sequence += 1
+        }
+        if expected_sequence - 1 != log.head_sequence ||
+            log.head_hash != expected_prev {
+            return .Err(.TamperedLog)
+        }
+    }
+    if !validate_idempotency(log) { return .Err(.MalformedLog) }
+    .Ok(())
+}
+
+pub fn draft_digest(draft: ActivityDraft) -> str {
+    let input = RecordHashInput {
+        schema_version: draft.schema_version,
+        event_id: "",
+        sequence: 0,
+        tenant_ref: draft.tenant_ref,
+        actor_type: actor_type_wire(draft.actor_type),
+        actor_ref: draft.actor_ref.clone(),
+        asset_id: draft.asset_id.clone(),
+        work_order_id: draft.work_order_id.clone(),
+        part_id: draft.part_id.clone(),
+        location_id: draft.location_id.clone(),
+        customer_ref: draft.customer_ref.clone(),
+        action: draft.action.clone(),
+        outcome: outcome_wire(draft.outcome),
+        reason_code: draft.reason_code.clone(),
+        occurred_at: draft.occurred_at.clone(),
+        recorded_at: draft.recorded_at.clone(),
+        scheduled_for: draft.scheduled_for.clone(),
+        correlation_id: draft.correlation_id.clone(),
+        traceparent: draft.traceparent.clone(),
+        evidence_refs: draft.evidence_refs.clone(),
+        prev_hash: ""
+    }
+    let encoded = std.json.encode(input)
+    let digest = std.crypto.sha256(std.bytes.of_str(encoded))
+    std.enc.hex_32(digest)
+}
+
+pub fn principal_valid(principal: Principal) -> bool {
+    principal.tenant_ref != 0 &&
+        stable_id(principal.actor_ref, MAX_ID_LEN) &&
+        principal.epoch != 0 && principal.current_epoch != 0
+}
+
+pub fn access_allowed(
+    principal: Principal,
+    target_tenant_ref: u64,
+    permission: str
+) -> bool {
+    if !principal_valid(principal) { return false }
+    if !principal.active || principal.revoked { return false }
+    if principal.epoch != principal.current_epoch { return false }
+    if target_tenant_ref == 0 || target_tenant_ref != principal.tenant_ref {
+        return false
+    }
+    if !sdk.stable_code_valid(permission) { return false }
+    principal.permissions.contains(permission)
+}
+
+pub fn revoke_principal(principal: Principal) -> Principal {
+    let next = principal.clone()
+    next.revoked = true
+    next
+}
+
+priv fn find_idempotency(log: TenantLog, key: str) -> Option<IdempotencyEntry> {
+    for entry in log.idempotency {
+        if entry.key == key { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn find_record(log: TenantLog, event_id: str) -> Option<ActivityRecord> {
+    for record in log.records {
+        if record.event_id == event_id { return .Some(record.clone()) }
+    }
+    .None
+}
+
+pub fn append_authorized(
+    log: TenantLog,
+    principal: Principal,
+    idempotency_key: Option<str>,
+    draft: ActivityDraft
+) -> Result<AppendResult, ActivityError> {
+    if !access_allowed(principal, log.tenant_ref, APPEND_PERMISSION) {
+        return .Err(.Denied)
+    }
+    if draft.tenant_ref != log.tenant_ref { return .Err(.Denied) }
+    match validate_draft(draft) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    match verify_log(log) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    let key_ok = match idempotency_key {
+        .Some(key) => stable_id(key, 128) && !sensitive_text(key),
+        .None => true
+    }
+    if !key_ok { return .Err(.InvalidIdentifier) }
+    let digest = draft_digest(draft)
+    if idempotency_key is .Some(key) {
+        match find_idempotency(log, key) {
+            .Some(entry) => {
+                if entry.request_digest != digest {
+                    return .Err(.IdempotencyConflict)
+                }
+                match find_record(log, entry.event_id) {
+                    .Some(record) => {
+                        return .Ok(AppendResult {
+                            log: log.clone(), record, replayed: true
+                        })
+                    }
+                    .None => { return .Err(.MalformedLog) }
+                }
+            }
+            .None => {}
+        }
+    }
+    if log.records.len() >= MAX_EVENTS_PER_TENANT {
+        return .Err(.LogFull)
+    }
+    let sequence = log.head_sequence + 1
+    let prev_hash = if log.records.is_empty() {
+        genesis_hash()
+    } else {
+        log.head_hash.clone()
+    }
+    let built = build_record(draft, sequence, prev_hash)
+    let record = match built {
+        .Ok(value) => value,
+        .Err(error) => { return .Err(error) }
+    }
+    let next = log.clone()
+    let records = log.records.clone()
+    records.push(record.clone())
+    next.records = records
+    next.head_sequence = sequence
+    next.head_hash = record.record_hash.clone()
+    if idempotency_key is .Some(key) {
+        let entries = log.idempotency.clone()
+        entries.push(IdempotencyEntry {
+            key: key.clone(),
+            request_digest: digest,
+            event_id: record.event_id.clone(),
+            sequence
+        })
+        next.idempotency = entries
+    }
+    .Ok(AppendResult { log: next, record, replayed: false })
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic queries, cursor pagination and bounded scans
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct HistoryFilter {
+    pub asset_id: Option<str>
+    pub work_order_id: Option<str>
+    pub customer_ref: Option<str>
+    pub action: Option<str>
+    pub from_occurred_at: Option<str>
+    pub to_occurred_at: Option<str>
+}
+
+pub struct HistoryPage {
+    pub items: Vec<ActivityRecord>
+    pub next_cursor: Option<str>
+    pub scanned: u64
+}
+
+pub fn empty_filter() -> HistoryFilter {
+    HistoryFilter {
+        asset_id: .None, work_order_id: .None, customer_ref: .None,
+        action: .None, from_occurred_at: .None, to_occurred_at: .None
+    }
+}
+
+@derive(std.Json)
+priv struct FilterKey {
+    asset_id: Option<str>
+    work_order_id: Option<str>
+    customer_ref: Option<str>
+    action: Option<str>
+    from_occurred_at: Option<str>
+    to_occurred_at: Option<str>
+}
+
+priv fn filter_digest(filter: HistoryFilter) -> str {
+    let key = FilterKey {
+        asset_id: filter.asset_id.clone(),
+        work_order_id: filter.work_order_id.clone(),
+        customer_ref: filter.customer_ref.clone(),
+        action: filter.action.clone(),
+        from_occurred_at: filter.from_occurred_at.clone(),
+        to_occurred_at: filter.to_occurred_at.clone()
+    }
+    let encoded = std.json.encode(key)
+    let digest = std.crypto.sha256(std.bytes.of_str(encoded))
+    std.enc.hex_32(digest)
+}
+
+pub fn validate_filter(filter: HistoryFilter) -> Result<(), ActivityError> {
+    if !safe_optional_id(filter.asset_id, MAX_ID_LEN) ||
+        !safe_optional_id(filter.work_order_id, MAX_ID_LEN) ||
+        !safe_optional_id(filter.customer_ref, MAX_ID_LEN) {
+        return .Err(.InvalidFilter)
+    }
+    if filter.action is .Some(action) {
+        if !sdk.stable_code_valid(action) || sensitive_text(action) {
+            return .Err(.InvalidFilter)
+        }
+    }
+    let from_ok = match filter.from_occurred_at {
+        .Some(value) => canonical_utc(value),
+        .None => true
+    }
+    let to_ok = match filter.to_occurred_at {
+        .Some(value) => canonical_utc(value),
+        .None => true
+    }
+    if !from_ok || !to_ok { return .Err(.InvalidFilter) }
+    if filter.from_occurred_at is .Some(from) && filter.to_occurred_at is .Some(to) {
+        if from > to { return .Err(.InvalidFilter) }
+    }
+    .Ok(())
+}
+
+pub fn filter_matches(record: ActivityRecord, filter: HistoryFilter) -> bool {
+    if filter.asset_id is .Some(asset_id) {
+        match record.asset_id {
+            .Some(value) => { if value != asset_id { return false } },
+            .None => { return false }
+        }
+    }
+    if filter.work_order_id is .Some(work_order_id) {
+        match record.work_order_id {
+            .Some(value) => { if value != work_order_id { return false } },
+            .None => { return false }
+        }
+    }
+    if filter.customer_ref is .Some(customer_ref) {
+        match record.customer_ref {
+            .Some(value) => { if value != customer_ref { return false } },
+            .None => { return false }
+        }
+    }
+    if filter.action is .Some(action) {
+        if record.action != action { return false }
+    }
+    if filter.from_occurred_at is .Some(from) {
+        if record.occurred_at < from { return false }
+    }
+    if filter.to_occurred_at is .Some(to) {
+        if record.occurred_at > to { return false }
+    }
+    true
+}
+
+priv fn parse_digits(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 10 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    .Some(value)
+}
+
+priv fn parse_cursor(cursor: Option<str>, digest: str) -> Result<u64, ActivityError> {
+    let .Some(text) = cursor else { return .Ok(0) }
+    let parts = text.split(":")
+    if parts.len() != 3 { return .Err(.InvalidCursor) }
+    if parts[0] != "cur1" || parts[1] != digest { return .Err(.InvalidCursor) }
+    let .Some(sequence) = parse_digits(parts[2]) else { return .Err(.InvalidCursor) }
+    if sequence == 0 || sequence > MAX_EVENTS_PER_TENANT {
+        return .Err(.InvalidCursor)
+    }
+    .Ok(sequence)
+}
+
+pub fn query_history(
+    log: TenantLog,
+    principal: Principal,
+    filter: HistoryFilter,
+    page_size: u64,
+    cursor: Option<str>
+) -> Result<HistoryPage, ActivityError> {
+    if !access_allowed(principal, log.tenant_ref, READ_PERMISSION) {
+        return .Err(.Denied)
+    }
+    match validate_filter(filter) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    if page_size == 0 || page_size > MAX_PAGE_SIZE {
+        return .Err(.InvalidLimit)
+    }
+    let digest = filter_digest(filter)
+    let cursor_sequence = match parse_cursor(cursor, digest) {
+        .Err(error) => return .Err(error),
+        .Ok(value) => value
+    }
+    match verify_log(log) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    let items: Vec<ActivityRecord> = []
+    let scanned: u64 = 0
+    let progress = cursor_sequence
+    let has_more = for i in 0..log.records.len() {
+        let record = log.records[i].clone()
+        if record.sequence <= cursor_sequence { continue }
+        if filter_matches(record, filter) {
+            if items.len() >= page_size { break true }
+        }
+        if scanned >= MAX_SCAN_EVENTS { break true }
+        scanned += 1
+        progress = record.sequence
+        if filter_matches(record, filter) {
+            items.push(record)
+        }
+    } else {
+        false
+    }
+    let next_cursor: Option<str> = if has_more {
+        .Some("cur1:$digest:$progress")
+    } else {
+        .None
+    }
+    .Ok(HistoryPage { items, next_cursor, scanned })
+}
+
+// Uniform authorized single-event lookup. A foreign tenant's log is denied
+// before any record work; an absent key in the caller's own tenant returns None.
+pub fn lookup_event(
+    log: TenantLog,
+    principal: Principal,
+    event_id: str
+) -> Result<Option<ActivityRecord>, ActivityError> {
+    if !access_allowed(principal, log.tenant_ref, READ_PERMISSION) {
+        return .Err(.Denied)
+    }
+    match verify_log(log) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    if !reference_valid(event_id, MAX_ID_LEN) { return .Ok(.None) }
+    for record in log.records {
+        if record.event_id == event_id { return .Ok(.Some(record.clone())) }
+    }
+    .Ok(.None)
+}
+
+// ---------------------------------------------------------------------------
+// Timeline projections and deterministic summaries
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct IssueSummary {
+    pub event_id: str
+    pub reason_code: str
+    pub work_order_id: Option<str>
+    pub occurred_at: str
+}
+
+@derive(Eq)
+pub struct PartHistoryEntry {
+    pub event_id: str
+    pub part_id: str
+    pub work_order_id: Option<str>
+    pub occurred_at: str
+    pub usage: str
+}
+
+@derive(Eq)
+pub struct TimelineEntry {
+    pub event_id: str
+    pub sequence: u64
+    pub actor_type: ActorType
+    pub actor_ref: str
+    pub asset_id: Option<str>
+    pub work_order_id: Option<str>
+    pub part_id: Option<str>
+    pub action: str
+    pub outcome: Outcome
+    pub reason_code: Option<str>
+    pub occurred_at: str
+}
+
+@derive(Eq)
+pub struct ServiceSummary {
+    pub asset_id: Option<str>
+    pub work_order_id: Option<str>
+    pub customer_ref: Option<str>
+    pub event_count: u64
+    pub last_service_at: Option<str>
+    pub last_service_work_order_id: Option<str>
+    pub last_service_outcome: Option<str>
+    pub next_service_at: Option<str>
+    pub next_service_work_order_id: Option<str>
+    pub open_issue_count: u64
+    pub open_issues: Vec<IssueSummary>
+    pub parts_replaced_count: u64
+    pub consumables_used_count: u64
+    pub parts_history: Vec<PartHistoryEntry>
+}
+
+pub struct Timeline {
+    pub summary: ServiceSummary
+    pub entries: Vec<TimelineEntry>
+    pub records: Vec<ActivityRecord>
+    pub scanned: u64
+    pub truncated: bool
+}
+
+priv fn issue_key(record: ActivityRecord) -> str {
+    match record.correlation_id {
+        .Some(value) => value.clone(),
+        .None => match record.work_order_id {
+            .Some(value) => value.clone(),
+            .None => record.event_id.clone()
+        }
+    }
+}
+
+pub fn summarize_records(records: Vec<ActivityRecord>) -> ServiceSummary {
+    let resolved: Vec<str> = []
+    let asset_id: Option<str> = .None
+    let work_order_id: Option<str> = .None
+    let customer_ref: Option<str> = .None
+    for record in records.clone() {
+        if asset_id.is_none() && record.asset_id.is_some() {
+            asset_id = record.asset_id.clone()
+        }
+        if work_order_id.is_none() && record.work_order_id.is_some() {
+            work_order_id = record.work_order_id.clone()
+        }
+        if customer_ref.is_none() && record.customer_ref.is_some() {
+            customer_ref = record.customer_ref.clone()
+        }
+        if record.action == "issue.resolved" {
+            let key = issue_key(record)
+            if !resolved.contains(key) { resolved.push(key) }
+        }
+    }
+    let last_service_at: Option<str> = .None
+    let last_service_work_order_id: Option<str> = .None
+    let last_service_outcome: Option<str> = .None
+    let last_service_sequence: u64 = 0
+    let next_service_at: Option<str> = .None
+    let next_service_work_order_id: Option<str> = .None
+    let next_service_sequence: u64 = 0
+    let open_issues: Vec<IssueSummary> = []
+    let parts_history: Vec<PartHistoryEntry> = []
+    let parts_replaced_count: u64 = 0
+    let consumables_used_count: u64 = 0
+    for record in records.clone() {
+        if record.action == "service.completed" {
+            let newer = match last_service_at {
+                .None => true,
+                .Some(value) => record.occurred_at > value ||
+                    (record.occurred_at == value && record.sequence > last_service_sequence)
+            }
+            if newer {
+                last_service_at = .Some(record.occurred_at.clone())
+                last_service_work_order_id = record.work_order_id.clone()
+                last_service_outcome = .Some(outcome_wire(record.outcome))
+                last_service_sequence = record.sequence
+            }
+        }
+        if record.action == "service.scheduled_next" {
+            if record.scheduled_for is .Some(scheduled) {
+                if record.sequence > next_service_sequence {
+                    next_service_at = .Some(scheduled.clone())
+                    next_service_work_order_id = record.work_order_id.clone()
+                    next_service_sequence = record.sequence
+                }
+            }
+        }
+        if record.action == "issue.opened" {
+            let key = issue_key(record)
+            if !resolved.contains(key) {
+                let reason_code = match record.reason_code {
+                    .Some(code) => code.clone(),
+                    .None => "unspecified"
+                }
+                open_issues.push(IssueSummary {
+                    event_id: record.event_id.clone(),
+                    reason_code,
+                    work_order_id: record.work_order_id.clone(),
+                    occurred_at: record.occurred_at.clone()
+                })
+            }
+        }
+        if record.action == "part.replaced" || record.action == "part.consumable_used" {
+            if record.part_id is .Some(part_id) {
+                let usage = if record.action == "part.replaced" {
+                    "replaced"
+                } else {
+                    "consumable"
+                }
+                if usage == "replaced" {
+                    parts_replaced_count += 1
+                } else {
+                    consumables_used_count += 1
+                }
+                parts_history.push(PartHistoryEntry {
+                    event_id: record.event_id.clone(),
+                    part_id: part_id.clone(),
+                    work_order_id: record.work_order_id.clone(),
+                    occurred_at: record.occurred_at.clone(),
+                    usage
+                })
+            }
+        }
+    }
+    ServiceSummary {
+        asset_id, work_order_id, customer_ref,
+        event_count: records.len(),
+        last_service_at, last_service_work_order_id, last_service_outcome,
+        next_service_at, next_service_work_order_id,
+        open_issue_count: open_issues.len(),
+        open_issues,
+        parts_replaced_count,
+        consumables_used_count,
+        parts_history
+    }
+}
+
+priv fn timeline_entry(record: ActivityRecord) -> TimelineEntry {
+    TimelineEntry {
+        event_id: record.event_id.clone(),
+        sequence: record.sequence,
+        actor_type: record.actor_type,
+        actor_ref: record.actor_ref.clone(),
+        asset_id: record.asset_id.clone(),
+        work_order_id: record.work_order_id.clone(),
+        part_id: record.part_id.clone(),
+        action: record.action.clone(),
+        outcome: record.outcome,
+        reason_code: record.reason_code.clone(),
+        occurred_at: record.occurred_at.clone()
+    }
+}
+
+priv fn build_timeline(
+    records: Vec<ActivityRecord>,
+    scanned: u64,
+    truncated: bool
+) -> Timeline {
+    let entries: Vec<TimelineEntry> = []
+    for record in records.clone() {
+        entries.push(timeline_entry(record))
+    }
+    let summary = summarize_records(records)
+    Timeline { summary, entries, records: records.clone(), scanned, truncated }
+}
+
+pub fn timeline_authorized(
+    log: TenantLog,
+    principal: Principal,
+    filter: HistoryFilter
+) -> Result<Timeline, ActivityError> {
+    if !access_allowed(principal, log.tenant_ref, READ_PERMISSION) {
+        return .Err(.Denied)
+    }
+    match validate_filter(filter) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    match verify_log(log) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    let matched: Vec<ActivityRecord> = []
+    let scanned: u64 = 0
+    let truncated = for record in log.records {
+        if scanned >= MAX_SCAN_EVENTS { break true }
+        scanned += 1
+        if filter_matches(record, filter) {
+            matched.push(record.clone())
+        }
+    } else {
+        false
+    }
+    .Ok(build_timeline(matched, scanned, truncated))
+}
+
+// ---------------------------------------------------------------------------
+// Revocation, deletion and retention/purge policy
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct RetentionPolicy {
+    pub retain_until: str
+    pub allow_purge: bool
+    pub legal_hold: bool
+}
+
+@derive(Copy, Eq)
+pub enum RetentionAction { Retain, Hold, EligibleForPurge }
+
+@derive(Eq)
+pub struct PurgePlan {
+    pub eligible_sequences: Vec<u64>
+    pub retained_sequences: Vec<u64>
+    pub held: bool
+    pub reason_code: str
+}
+
+@derive(Copy, Eq)
+pub enum DeleteDisposition { Preserved }
+
+@derive(Eq)
+pub struct DeletionRequest {
+    pub tenant_ref: u64
+    pub target_kind: str
+    pub target_ref: str
+    pub requested_at: str
+    pub approval_ref: Option<str>
+}
+
+@derive(Eq)
+pub struct DeleteDecision {
+    pub disposition: DeleteDisposition
+    pub reason_code: str
+    pub log: TenantLog
+}
+
+pub fn validate_retention_policy(policy: RetentionPolicy) -> Result<(), ActivityError> {
+    if !canonical_utc(policy.retain_until) { return .Err(.InvalidRetentionPolicy) }
+    .Ok(())
+}
+
+pub fn retention_action(
+    record: ActivityRecord,
+    policy: RetentionPolicy,
+    as_of: str
+) -> Result<RetentionAction, ActivityError> {
+    match validate_record(record) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    match validate_retention_policy(policy) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    if !canonical_utc(as_of) { return .Err(.InvalidTimestamp) }
+    if policy.legal_hold { return .Ok(.Hold) }
+    if !policy.allow_purge { return .Ok(.Retain) }
+    if as_of < policy.retain_until { return .Ok(.Retain) }
+    .Ok(.EligibleForPurge)
+}
+
+pub fn purge_plan(
+    log: TenantLog,
+    principal: Principal,
+    policy: RetentionPolicy,
+    as_of: str
+) -> Result<PurgePlan, ActivityError> {
+    if !access_allowed(principal, log.tenant_ref, PURGE_PERMISSION) {
+        return .Err(.Denied)
+    }
+    match validate_retention_policy(policy) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    if !canonical_utc(as_of) { return .Err(.InvalidTimestamp) }
+    match verify_log(log) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    let eligible: Vec<u64> = []
+    let retained: Vec<u64> = []
+    let held = policy.legal_hold
+    for record in log.records {
+        let action = match retention_action(record, policy, as_of) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error)
+        }
+        match action {
+            .EligibleForPurge => eligible.push(record.sequence),
+            _ => retained.push(record.sequence)
+        }
+    }
+    let reason_code = if held {
+        "legal_hold"
+    } else if !policy.allow_purge {
+        "purge_disabled"
+    } else if eligible.is_empty() {
+        "nothing_eligible"
+    } else {
+        "eligible"
+    }
+    .Ok(PurgePlan {
+        eligible_sequences: eligible,
+        retained_sequences: retained,
+        held,
+        reason_code
+    })
+}
+
+priv fn validate_deletion_request(request: DeletionRequest) -> Result<(), ActivityError> {
+    if request.tenant_ref == 0 || !reference_valid(request.target_ref, MAX_ID_LEN) ||
+        !canonical_utc(request.requested_at) {
+        return .Err(.InvalidDeleteRequest)
+    }
+    let kind_ok = request.target_kind == "asset" ||
+        request.target_kind == "work_order" ||
+        request.target_kind == "customer" ||
+        request.target_kind == "part" ||
+        request.target_kind == "location" ||
+        request.target_kind == "event"
+    if !kind_ok { return .Err(.InvalidDeleteRequest) }
+    let approval_ok = match request.approval_ref {
+        .Some(value) => stable_id(value, MAX_ID_LEN),
+        .None => true
+    }
+    if !approval_ok { return .Err(.InvalidDeleteRequest) }
+    .Ok(())
+}
+
+// Service history is authorized, immutable evidence. An individual delete
+// request never rewrites the chain; the disposition preserves the history and
+// reports a stable reason. Later retention processing uses the explicit policy.
+pub fn request_delete(
+    log: TenantLog,
+    principal: Principal,
+    request: DeletionRequest,
+    policy: RetentionPolicy
+) -> Result<DeleteDecision, ActivityError> {
+    if !access_allowed(principal, log.tenant_ref, DELETE_PERMISSION) {
+        return .Err(.Denied)
+    }
+    if request.tenant_ref != log.tenant_ref { return .Err(.Denied) }
+    match validate_deletion_request(request) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    match validate_retention_policy(policy) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    match verify_log(log) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    let reason_code = if policy.legal_hold {
+        "legal_hold"
+    } else {
+        "immutable_history_preserved"
+    }
+    .Ok(DeleteDecision {
+        disposition: .Preserved,
+        reason_code,
+        log: log.clone()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic north/south fixtures and read-only wire projection
+// ---------------------------------------------------------------------------
+
+priv fn fixture_principal(tenant_ref: u64) -> Principal {
+    Principal {
+        tenant_ref,
+        actor_ref: "fixture-producer",
+        permissions: [
+            "activity:read", "activity:append", "activity:purge", "activity:delete"
+        ],
+        active: true,
+        revoked: false,
+        epoch: 1,
+        current_epoch: 1
+    }
+}
+
+pub fn fixture_principal_read(tenant_ref: u64) -> Principal {
+    Principal {
+        tenant_ref,
+        actor_ref: "fixture-reader",
+        permissions: ["activity:read"],
+        active: true,
+        revoked: false,
+        epoch: 1,
+        current_epoch: 1
+    }
+}
+
+priv fn fixture_draft(
+    actor_ref: str,
+    tenant_ref: u64,
+    asset_id: str,
+    work_order_id: str,
+    actor_type: ActorType,
+    location_id: str,
+    customer_ref: str,
+    action: str,
+    outcome: Outcome,
+    reason_code: str,
+    occurred_at: str,
+    recorded_at: str
+) -> ActivityDraft {
+    ActivityDraft {
+        schema_version: SCHEMA_VERSION,
+        tenant_ref,
+        actor_type,
+        actor_ref: actor_ref.clone(),
+        asset_id: .Some(asset_id.clone()),
+        work_order_id: .Some(work_order_id.clone()),
+        part_id: .None,
+        location_id: .Some(location_id.clone()),
+        customer_ref: .Some(customer_ref.clone()),
+        action: action.clone(),
+        outcome,
+        reason_code: .Some(reason_code.clone()),
+        occurred_at: occurred_at.clone(),
+        recorded_at: recorded_at.clone(),
+        scheduled_for: .None,
+        correlation_id: .None,
+        traceparent: .None,
+        evidence_refs: []
+    }
+}
+
+priv fn fixture_drafts(tenant_ref: u64) -> Vec<ActivityDraft> {
+    let drafts: Vec<ActivityDraft> = []
+    if tenant_ref == 1 {
+        let open = fixture_draft(
+            "tech-1", 1, "A1", "W1", .Human, "L1", "C1",
+            "work_order.opened", .Success, "scheduled_service",
+            "2026-01-03T12:00:00Z", "2026-01-03T12:00:01Z"
+        )
+        open.correlation_id = .Some("corr-north-1")
+        drafts.push(open)
+
+        let completed = fixture_draft(
+            "tech-1", 1, "A1", "W1", .Human, "L1", "C1",
+            "service.completed", .Success, "completed",
+            "2026-01-03T12:30:00Z", "2026-01-03T12:30:05Z"
+        )
+        completed.correlation_id = .Some("corr-north-1")
+        completed.traceparent = .Some(
+            "00-00000000000000000000000000000001-0000000000000001-01"
+        )
+        completed.evidence_refs = ["evidence://north/ACT1/report.pdf"]
+        drafts.push(completed)
+
+        let replaced = fixture_draft(
+            "tech-1", 1, "A1", "W1", .Human, "L1", "C1",
+            "part.replaced", .Success, "bearing_wear",
+            "2026-01-03T12:31:00Z", "2026-01-03T12:31:02Z"
+        )
+        replaced.part_id = .Some("P1")
+        replaced.correlation_id = .Some("corr-north-1")
+        drafts.push(replaced)
+
+        let issue = fixture_draft(
+            "scheduler", 1, "A1", "W1", .System, "L1", "C1",
+            "issue.opened", .Pending, "belt_tension_low",
+            "2026-01-03T12:32:00Z", "2026-01-03T12:32:01Z"
+        )
+        issue.correlation_id = .Some("corr-north-issue-1")
+        drafts.push(issue)
+
+        let consumable = fixture_draft(
+            "tech-1", 1, "A1", "W1", .Human, "L1", "C1",
+            "part.consumable_used", .Success, "lubricant_used",
+            "2026-01-03T12:35:00Z", "2026-01-03T12:35:01Z"
+        )
+        consumable.part_id = .Some("P2")
+        consumable.correlation_id = .Some("corr-north-1")
+        drafts.push(consumable)
+
+        let scheduled = fixture_draft(
+            "planner-agent", 1, "A1", "W1", .Agent, "L1", "C1",
+            "service.scheduled_next", .Scheduled, "preventive_maintenance",
+            "2026-01-04T09:00:00Z", "2026-01-04T09:00:02Z"
+        )
+        scheduled.scheduled_for = .Some("2026-02-01T09:00:00Z")
+        scheduled.correlation_id = .Some("corr-north-2")
+        drafts.push(scheduled)
+    } else if tenant_ref == 2 {
+        let open = fixture_draft(
+            "tech-2", 2, "A2", "W2", .Human, "L2", "C2",
+            "work_order.opened", .Success, "corrective_service",
+            "2026-01-05T08:00:00Z", "2026-01-05T08:00:02Z"
+        )
+        open.correlation_id = .Some("corr-south-1")
+        drafts.push(open)
+
+        let issue = fixture_draft(
+            "field-app", 2, "A2", "W2", .Integration, "L2", "C2",
+            "issue.opened", .Pending, "pump_vibration",
+            "2026-01-05T08:10:00Z", "2026-01-05T08:10:03Z"
+        )
+        issue.correlation_id = .Some("corr-south-1")
+        drafts.push(issue)
+
+        let failed = fixture_draft(
+            "tech-2", 2, "A2", "W2", .Human, "L2", "C2",
+            "service.completed", .Failed, "parts_unavailable",
+            "2026-01-05T09:00:00Z", "2026-01-05T09:00:05Z"
+        )
+        failed.correlation_id = .Some("corr-south-1")
+        failed.evidence_refs = ["evidence://south/ACT1/field-note.pdf"]
+        drafts.push(failed)
+
+        let scheduled = fixture_draft(
+            "planner-agent", 2, "A2", "W2", .Agent, "L2", "C2",
+            "service.scheduled_next", .Scheduled, "follow_up_visit",
+            "2026-01-05T09:05:00Z", "2026-01-05T09:05:01Z"
+        )
+        scheduled.scheduled_for = .Some("2026-01-12T08:00:00Z")
+        scheduled.correlation_id = .Some("corr-south-2")
+        drafts.push(scheduled)
+    }
+    drafts
+}
+
+pub fn fixture_tenant_ref(organization: str) -> Option<u64> {
+    match organization {
+        "north" => .Some(1),
+        "south" => .Some(2),
+        _ => .None
+    }
+}
+
+pub fn fixture_log(organization: str) -> Option<TenantLog> {
+    let .Some(tenant_ref) = fixture_tenant_ref(organization) else { return .None }
+    let principal = fixture_principal(tenant_ref)
+    let current = empty_log(tenant_ref)
+    for draft in fixture_drafts(tenant_ref) {
+        let appended = append_authorized(current, principal, .None, draft)
+        let .Ok(result) = appended else { return .None }
+        current = result.log
+    }
+    match verify_log(current) {
+        .Ok(_) => .Some(current),
+        .Err(_) => .None
+    }
+}
+
+@derive(std.Json)
+priv struct WireTimelineEvent {
+    event_id: str
+    sequence: u64
+    actor_type: str
+    actor_ref: str
+    asset_id: Option<str>
+    work_order_id: Option<str>
+    part_id: Option<str>
+    location_id: Option<str>
+    customer_ref: Option<str>
+    action: str
+    outcome: str
+    reason_code: Option<str>
+    occurred_at: str
+    recorded_at: str
+    scheduled_for: Option<str>
+    correlation_id: Option<str>
+    traceparent: Option<str>
+    evidence_refs: Vec<str>
+    prev_hash: str
+    record_hash: str
+}
+
+@derive(std.Json)
+priv struct WireSummary {
+    event_count: u64
+    last_service_at: Option<str>
+    last_service_work_order_id: Option<str>
+    last_service_outcome: Option<str>
+    next_service_at: Option<str>
+    next_service_work_order_id: Option<str>
+    open_issue_count: u64
+    parts_replaced_count: u64
+    consumables_used_count: u64
+}
+
+@derive(std.Json)
+priv struct WireTimeline {
+    id: str
+    asset_id: Option<str>
+    work_order_id: Option<str>
+    customer_ref: Option<str>
+    summary: WireSummary
+    events: Vec<WireTimelineEvent>
+}
+
+@derive(std.Json)
+priv struct TimelineDetail { data: WireTimeline }
+
+priv fn wire_event(record: ActivityRecord) -> WireTimelineEvent {
+    WireTimelineEvent {
+        event_id: record.event_id.clone(),
+        sequence: record.sequence,
+        actor_type: actor_type_wire(record.actor_type),
+        actor_ref: record.actor_ref.clone(),
+        asset_id: record.asset_id.clone(),
+        work_order_id: record.work_order_id.clone(),
+        part_id: record.part_id.clone(),
+        location_id: record.location_id.clone(),
+        customer_ref: record.customer_ref.clone(),
+        action: record.action.clone(),
+        outcome: outcome_wire(record.outcome),
+        reason_code: record.reason_code.clone(),
+        occurred_at: record.occurred_at.clone(),
+        recorded_at: record.recorded_at.clone(),
+        scheduled_for: record.scheduled_for.clone(),
+        correlation_id: record.correlation_id.clone(),
+        traceparent: record.traceparent.clone(),
+        evidence_refs: record.evidence_refs.clone(),
+        prev_hash: record.prev_hash.clone(),
+        record_hash: record.record_hash.clone()
+    }
+}
+
+pub fn serialize_timeline(id: str, timeline: Timeline) -> Result<str, ActivityError> {
+    if !reference_valid(id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+    let events: Vec<WireTimelineEvent> = []
+    for record in timeline.records {
+        events.push(wire_event(record))
+    }
+    let summary = WireSummary {
+        event_count: timeline.summary.event_count,
+        last_service_at: timeline.summary.last_service_at.clone(),
+        last_service_work_order_id: timeline.summary.last_service_work_order_id.clone(),
+        last_service_outcome: timeline.summary.last_service_outcome.clone(),
+        next_service_at: timeline.summary.next_service_at.clone(),
+        next_service_work_order_id: timeline.summary.next_service_work_order_id.clone(),
+        open_issue_count: timeline.summary.open_issue_count,
+        parts_replaced_count: timeline.summary.parts_replaced_count,
+        consumables_used_count: timeline.summary.consumables_used_count
+    }
+    let detail = TimelineDetail {
+        data: WireTimeline {
+            id: id.clone(),
+            asset_id: timeline.summary.asset_id.clone(),
+            work_order_id: timeline.summary.work_order_id.clone(),
+            customer_ref: timeline.summary.customer_ref.clone(),
+            summary,
+            events
+        }
+    }
+    .Ok(std.json.encode(detail))
+}
+
+priv fn fixture_timeline(organization: str) -> Option<Timeline> {
+    let .Some(log) = fixture_log(organization) else { return .None }
+    let timeline = build_timeline(log.records, log.records.len(), false)
+    .Some(timeline)
+}
+
+priv fn fixture_timeline_json(organization: str) -> Option<str> {
+    let .Some(timeline) = fixture_timeline(organization) else { return .None }
+    match serialize_timeline("ACT1", timeline) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None
+    }
+}
+
+priv fn find(organization: str, key: str) -> Option<str> {
+    if key != "ACT1" { return .None }
+    fixture_timeline_json(organization)
+}

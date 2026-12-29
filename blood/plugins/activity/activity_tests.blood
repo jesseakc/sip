@@ -1,0 +1,1026 @@
+namespace activity
+
+// Native tests for the removable activity/service-history plugin: descriptor
+// and telemetry conformance, synthetic tenant fixtures, draft validation,
+// redaction allowlist, hash chain append/tamper/parse fail-closed, tenant
+// denial, idempotency, filtered cursor pagination, bounded scans, timeline
+// summaries and retention/delete/revocation semantics.
+
+priv fn reader(tenant_ref: u64) -> Principal {
+    fixture_principal_read(tenant_ref)
+}
+
+priv fn producer(tenant_ref: u64) -> Principal {
+    fixture_principal(tenant_ref)
+}
+
+priv fn base_draft() -> ActivityDraft {
+    ActivityDraft {
+        schema_version: SCHEMA_VERSION,
+        tenant_ref: 1,
+        actor_type: .Human,
+        actor_ref: "tech-1",
+        asset_id: .Some("A1"),
+        work_order_id: .Some("W1"),
+        part_id: .None,
+        location_id: .Some("L1"),
+        customer_ref: .Some("C1"),
+        action: "service.completed",
+        outcome: .Success,
+        reason_code: .Some("completed"),
+        occurred_at: "2026-01-03T12:30:00Z",
+        recorded_at: "2026-01-03T12:30:05Z",
+        scheduled_for: .None,
+        correlation_id: .Some("corr-1"),
+        traceparent: .None,
+        evidence_refs: []
+    }
+}
+
+priv fn append_ok(log: TenantLog, principal: Principal, draft: ActivityDraft) -> TenantLog {
+    let fallback = log.clone()
+    match append_authorized(log, principal, .None, draft) {
+        .Ok(result) => result.log,
+        .Err(error) => {
+            assert false
+            assert error == .Denied
+            fallback
+        }
+    }
+}
+
+priv fn expect_draft_err(draft: ActivityDraft, expected: ActivityError) {
+    match validate_draft(draft) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_append_err(
+    result: Result<AppendResult, ActivityError>,
+    expected: ActivityError
+) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_query_err(
+    result: Result<HistoryPage, ActivityError>,
+    expected: ActivityError
+) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_lookup_err(
+    result: Result<Option<ActivityRecord>, ActivityError>,
+    expected: ActivityError
+) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_log_err(result: Result<TenantLog, ActivityError>, expected: ActivityError) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_text_err(result: Result<str, ActivityError>, expected: ActivityError) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_timeline_err(
+    result: Result<Timeline, ActivityError>,
+    expected: ActivityError
+) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_purge_err(
+    result: Result<PurgePlan, ActivityError>,
+    expected: ActivityError
+) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_delete_err(
+    result: Result<DeleteDecision, ActivityError>,
+    expected: ActivityError
+) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+test "binding descriptor matches manifest and SDK conformance passes" {
+    let b = binding()
+    assert b.expected.id == "sip-activity"
+    assert b.expected.version == "0.1.0"
+    assert b.expected.sip_version == "0.1.0"
+    assert b.expected.plugin_type == "functional"
+    assert !b.expected.enabled_by_default
+    assert b.expected.permissions == ["activity:read"]
+    assert b.expected.capabilities == ["sip_activity_get"]
+    assert b.expected.dependencies.is_empty()
+    assert sdk.plugin_descriptor_valid(b.expected)
+    let report = sdk.check_conformance(b)
+    assert report.failed.is_empty()
+    assert report.passed.len() == 12
+    assert report.passed.contains("descriptor")
+    assert report.passed.contains("capability")
+    assert report.passed.contains("permissions")
+    assert report.passed.contains("dependencies")
+    assert report.passed.contains("lookup")
+    assert report.passed.contains("telemetry_interface")
+    assert report.passed.contains("health")
+    assert report.passed.contains("errors")
+    assert report.passed.contains("logs")
+    assert report.passed.contains("metrics")
+    assert report.passed.contains("traces")
+    assert report.passed.contains("audit")
+}
+
+test "synthetic north and south fixtures isolate tenants and expose deterministic timelines" {
+    let lookup = binding().lookup
+    let .Some(north_text) = lookup("north", "ACT1") else {
+        assert false
+        return
+    }
+    let .Some(north_again) = lookup("north", "ACT1") else {
+        assert false
+        return
+    }
+    let .Some(south_text) = lookup("south", "ACT1") else {
+        assert false
+        return
+    }
+    assert north_text == north_again
+    assert north_text != south_text
+    assert lookup("north", "ACT2").is_none()
+    assert lookup("east", "ACT1").is_none()
+    assert lookup("", "ACT1").is_none()
+
+    let decoded = try std.json.decode<TimelineDetail>(north_text)
+    let .Ok(north_detail) = decoded else {
+        assert false
+        return
+    }
+    assert north_detail.data.id == "ACT1"
+    assert north_detail.data.asset_id == .Some("A1")
+    assert north_detail.data.work_order_id == .Some("W1")
+    assert north_detail.data.customer_ref == .Some("C1")
+    assert north_detail.data.summary.event_count == 6
+    assert north_detail.data.summary.last_service_at == .Some("2026-01-03T12:30:00Z")
+    assert north_detail.data.summary.last_service_work_order_id == .Some("W1")
+    assert north_detail.data.summary.last_service_outcome == .Some("success")
+    assert north_detail.data.summary.next_service_at == .Some("2026-02-01T09:00:00Z")
+    assert north_detail.data.summary.next_service_work_order_id == .Some("W1")
+    assert north_detail.data.summary.open_issue_count == 1
+    assert north_detail.data.summary.parts_replaced_count == 1
+    assert north_detail.data.summary.consumables_used_count == 1
+    assert north_detail.data.events.len() == 6
+    assert north_detail.data.events[0].event_id == "activity:1:1"
+    assert north_detail.data.events[0].action == "work_order.opened"
+    assert north_detail.data.events[1].action == "service.completed"
+    assert north_detail.data.events[1].actor_type == "human"
+    assert north_detail.data.events[1].evidence_refs == ["evidence://north/ACT1/report.pdf"]
+    assert north_detail.data.events[2].part_id == .Some("P1")
+    assert north_detail.data.events[3].actor_type == "system"
+    assert north_detail.data.events[4].part_id == .Some("P2")
+    assert north_detail.data.events[5].actor_type == "agent"
+    assert north_detail.data.events[5].scheduled_for == .Some("2026-02-01T09:00:00Z")
+    assert north_text.len() > 0
+    assert !north_text.contains("secret")
+    assert !north_text.contains("password")
+    assert !north_text.contains("base64")
+
+    let south_decoded = try std.json.decode<TimelineDetail>(south_text)
+    let .Ok(south_detail) = south_decoded else {
+        assert false
+        return
+    }
+    assert south_detail.data.id == "ACT1"
+    assert south_detail.data.asset_id == .Some("A2")
+    assert south_detail.data.work_order_id == .Some("W2")
+    assert south_detail.data.customer_ref == .Some("C2")
+    assert south_detail.data.summary.event_count == 4
+    assert south_detail.data.summary.last_service_at == .Some("2026-01-05T09:00:00Z")
+    assert south_detail.data.summary.last_service_outcome == .Some("failed")
+    assert south_detail.data.summary.next_service_at == .Some("2026-01-12T08:00:00Z")
+    assert south_detail.data.summary.open_issue_count == 1
+    assert south_detail.data.summary.parts_replaced_count == 0
+    assert south_detail.data.summary.consumables_used_count == 0
+    assert south_detail.data.events.len() == 4
+    assert south_detail.data.events[0].event_id == "activity:2:1"
+    assert south_detail.data.events[1].actor_type == "integration"
+
+    let .Some(north_log) = fixture_log("north") else { assert false; return }
+    let .Some(south_log) = fixture_log("south") else { assert false; return }
+    assert north_log.tenant_ref == 1 && south_log.tenant_ref == 2
+    assert north_log.records.len() == 6 && south_log.records.len() == 4
+    assert verify_log(north_log).is_ok()
+    assert verify_log(south_log).is_ok()
+    assert serialize_log(north_log).is_ok()
+    let .Some(north_timeline) = fixture_timeline("north") else { assert false; return }
+    assert north_timeline.summary.open_issues.len() == 1
+    assert north_timeline.summary.open_issues[0].reason_code == "belt_tension_low"
+    assert north_timeline.summary.parts_history.len() == 2
+    assert north_timeline.summary.parts_history[0].part_id == "P1"
+    assert north_timeline.summary.parts_history[0].usage == "replaced"
+    assert north_timeline.summary.parts_history[1].part_id == "P2"
+    assert north_timeline.summary.parts_history[1].usage == "consumable"
+    assert north_timeline.entries.len() == 6
+    assert north_timeline.entries[0].sequence == 1
+    assert north_timeline.entries[5].sequence == 6
+    assert fixture_tenant_ref("north") == .Some(1)
+    assert fixture_tenant_ref("south") == .Some(2)
+    assert fixture_tenant_ref("east").is_none()
+    assert fixture_log("east").is_none()
+}
+
+test "draft validation enforces schema subjects refs timestamps trace evidence and redaction" {
+    match validate_draft(base_draft()) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert actor_type_wire(.Human) == "human"
+    assert actor_type_wire(.Agent) == "agent"
+    assert actor_type_wire(.System) == "system"
+    assert actor_type_wire(.Integration) == "integration"
+    assert outcome_wire(.Success) == "success"
+    assert outcome_wire(.Failed) == "failed"
+    assert outcome_wire(.Denied) == "denied"
+    assert outcome_wire(.Pending) == "pending"
+    assert outcome_wire(.Scheduled) == "scheduled"
+    assert outcome_wire(.Skipped) == "skipped"
+
+    let bad_schema = base_draft()
+    bad_schema.schema_version = 2
+    expect_draft_err(bad_schema, .InvalidSchemaVersion)
+
+    let no_tenant = base_draft()
+    no_tenant.tenant_ref = 0
+    expect_draft_err(no_tenant, .InvalidTenant)
+
+    let bad_actor = base_draft()
+    bad_actor.actor_ref = "tech 1"
+    expect_draft_err(bad_actor, .InvalidActor)
+
+    let secret_actor = base_draft()
+    secret_actor.actor_ref = "secret-agent"
+    expect_draft_err(secret_actor, .InvalidActor)
+
+    let no_subject = base_draft()
+    no_subject.asset_id = .None
+    no_subject.work_order_id = .None
+    no_subject.customer_ref = .None
+    expect_draft_err(no_subject, .MissingSubject)
+
+    let bad_asset = base_draft()
+    bad_asset.asset_id = .Some("A 1")
+    expect_draft_err(bad_asset, .InvalidIdentifier)
+
+    let secret_asset = base_draft()
+    secret_asset.asset_id = .Some("password-store")
+    expect_draft_err(secret_asset, .InvalidIdentifier)
+
+    let bad_action = base_draft()
+    bad_action.action = "Bad Action"
+    expect_draft_err(bad_action, .InvalidAction)
+
+    let secret_action = base_draft()
+    secret_action.action = "service.secret"
+    expect_draft_err(secret_action, .InvalidAction)
+
+    let bad_reason = base_draft()
+    bad_reason.reason_code = .Some("Bad Reason")
+    expect_draft_err(bad_reason, .InvalidReason)
+
+    let secret_reason = base_draft()
+    secret_reason.reason_code = .Some("password_reset")
+    expect_draft_err(secret_reason, .InvalidReason)
+
+    let bad_time = base_draft()
+    bad_time.occurred_at = "2026-01-03 12:30:00"
+    expect_draft_err(bad_time, .InvalidTimestamp)
+
+    let early_recorded = base_draft()
+    early_recorded.recorded_at = "2026-01-03T12:29:59Z"
+    expect_draft_err(early_recorded, .InvalidTimestamp)
+
+    let bad_corr = base_draft()
+    bad_corr.correlation_id = .Some("corr bad")
+    expect_draft_err(bad_corr, .InvalidIdentifier)
+
+    let missing_schedule = base_draft()
+    missing_schedule.action = "service.scheduled_next"
+    expect_draft_err(missing_schedule, .InvalidScheduledFor)
+
+    let past_schedule = base_draft()
+    past_schedule.action = "service.scheduled_next"
+    past_schedule.scheduled_for = .Some("2026-01-03T12:00:00Z")
+    expect_draft_err(past_schedule, .InvalidScheduledFor)
+
+    let bad_schedule_time = base_draft()
+    bad_schedule_time.scheduled_for = .Some("not-a-time")
+    expect_draft_err(bad_schedule_time, .InvalidScheduledFor)
+
+    let missing_part = base_draft()
+    missing_part.action = "part.replaced"
+    expect_draft_err(missing_part, .InvalidIdentifier)
+
+    let bad_trace = base_draft()
+    bad_trace.traceparent = .Some("not-a-traceparent")
+    expect_draft_err(bad_trace, .InvalidTrace)
+
+    let data_evidence = base_draft()
+    data_evidence.evidence_refs = ["data:image/png;base64,AAAA"]
+    expect_draft_err(data_evidence, .InvalidEvidence)
+
+    let url_evidence = base_draft()
+    url_evidence.evidence_refs = ["https://example.invalid/report.pdf"]
+    expect_draft_err(url_evidence, .InvalidEvidence)
+
+    let escape_evidence = base_draft()
+    escape_evidence.evidence_refs = ["evidence://north/../escape"]
+    expect_draft_err(escape_evidence, .InvalidEvidence)
+
+    let secret_evidence = base_draft()
+    secret_evidence.evidence_refs = ["evidence://north/secret/report.pdf"]
+    expect_draft_err(secret_evidence, .InvalidEvidence)
+
+    let duplicate_evidence = base_draft()
+    duplicate_evidence.evidence_refs = [
+        "evidence://north/ACT1/report.pdf", "evidence://north/ACT1/report.pdf"
+    ]
+    expect_draft_err(duplicate_evidence, .InvalidEvidence)
+
+    let too_many_evidence = base_draft()
+    for i in 0..9 {
+        too_many_evidence.evidence_refs.push("evidence://north/ACT1/ref-$i.pdf")
+    }
+    expect_draft_err(too_many_evidence, .InvalidEvidence)
+
+    let valid_schedule = base_draft()
+    valid_schedule.action = "service.scheduled_next"
+    valid_schedule.outcome = .Scheduled
+    valid_schedule.scheduled_for = .Some("2026-02-01T09:00:00Z")
+    valid_schedule.traceparent = .Some(
+        "00-00000000000000000000000000000001-0000000000000001-01"
+    )
+    valid_schedule.evidence_refs = ["evidence://north/ACT1/report.pdf"]
+    match validate_draft(valid_schedule) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert evidence_ref_valid("evidence://north/ACT1/report.pdf")
+    assert !evidence_ref_valid("evidence://")
+    assert !evidence_ref_valid("evidence://north/raw_payload")
+}
+
+test "append builds deterministic hash chain and detects tampering and malformed input" {
+    let log = empty_log(1)
+    assert verify_log(log).is_ok()
+    let first = base_draft()
+    let appended = append_authorized(log, producer(1), .None, first)
+    let .Ok(result1) = appended else { assert false; return }
+    assert !result1.replayed
+    assert result1.record.event_id == "activity:1:1"
+    assert result1.record.sequence == 1
+    assert result1.record.prev_hash == genesis_hash()
+    assert hash_hex_valid(result1.record.record_hash)
+    assert result1.record.record_hash == activity_record_hash(result1.record)
+    assert result1.log.head_sequence == 1
+    assert result1.log.head_hash == result1.record.record_hash
+
+    let second = base_draft()
+    second.action = "part.replaced"
+    second.part_id = .Some("P1")
+    second.reason_code = .Some("bearing_wear")
+    second.occurred_at = "2026-01-03T12:31:00Z"
+    second.recorded_at = "2026-01-03T12:31:02Z"
+    let appended2 = append_authorized(result1.log, producer(1), .None, second)
+    let .Ok(result2) = appended2 else { assert false; return }
+    assert result2.record.event_id == "activity:1:2"
+    assert result2.record.sequence == 2
+    assert result2.record.prev_hash == result1.record.record_hash
+    assert result2.log.head_sequence == 2
+    assert verify_log(result2.log).is_ok()
+    assert validate_record(result2.record).is_ok()
+
+    let encoded = serialize_log(result2.log)
+    let .Ok(text) = encoded else { assert false; return }
+    assert text.ends_with("\n")
+    let parsed = parse_log(1, text)
+    let .Ok(roundtrip) = parsed else { assert false; return }
+    assert roundtrip.records == result2.log.records
+    assert verify_log(roundtrip).is_ok()
+    expect_log_err(parse_log(2, text), .MalformedLog)
+    expect_log_err(parse_log(0, ""), .InvalidTenant)
+    expect_log_err(parse_log(1, text[0..text.len() - 1]), .TruncatedLog)
+    expect_log_err(parse_log(1, "{\"bad\":true}\n"), .MalformedLog)
+    expect_log_err(parse_log(1, "${text}not-json\n"), .MalformedLog)
+
+    // In-memory tampering: action, hash, tenant, sequence gap, tail truncation
+    // and head mismatch all fail closed.
+    let tampered_action = result2.log.clone()
+    tampered_action.records[0].action = "service.failed"
+    match verify_log(tampered_action) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .TamperedLog
+    }
+    let tampered_hash = result2.log.clone()
+    tampered_hash.head_hash = genesis_hash()
+    match verify_log(tampered_hash) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .TamperedLog
+    }
+    let tampered_tenant = result2.log.clone()
+    tampered_tenant.tenant_ref = 2
+    match verify_log(tampered_tenant) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .TamperedLog
+    }
+    let sequence_gap = result2.log.clone()
+    sequence_gap.records[1].sequence = 3
+    match verify_log(sequence_gap) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .TamperedLog
+    }
+    let truncated_tail = result2.log.clone()
+    let kept: Vec<ActivityRecord> = [result2.log.records[0].clone()]
+    truncated_tail.records = kept
+    match verify_log(truncated_tail) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .TamperedLog
+    }
+    let bad_record = result2.record.clone()
+    bad_record.record_hash = genesis_hash()
+    match validate_record(bad_record) {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .TamperedLog
+    }
+
+    let line = text.split("\n")[0].clone()
+    assert validate_record_json(line)
+    let extra = line.replace("\"schema_version\":1", "\"extra\":1,\"schema_version\":1")
+    assert !validate_record_json(extra)
+    let duplicate = line.replace(
+        "\"schema_version\":1", "\"schema_version\":1,\"schema_version\":1"
+    )
+    assert !validate_record_json(duplicate)
+    let missing = line.replace("\"schema_version\":1,", "")
+    assert !validate_record_json(missing)
+
+    let tampered_two_step = result2.log.clone()
+    tampered_two_step.records[0].asset_id = .Some("A9")
+    let append_tampered = append_authorized(
+        tampered_two_step, producer(1), .None, base_draft()
+    )
+    expect_append_err(append_tampered, .TamperedLog)
+}
+
+test "idempotent append deduplicates exact retries and rejects payload reuse" {
+    let log = append_ok(empty_log(1), producer(1), base_draft())
+    let first = append_authorized(log, producer(1), .Some("idem-1"), base_draft())
+    let .Ok(result) = first else { assert false; return }
+    assert !result.replayed && result.record.sequence == 2
+    let retry = append_authorized(
+        result.log, producer(1), .Some("idem-1"), base_draft()
+    )
+    let .Ok(replay) = retry else { assert false; return }
+    assert replay.replayed
+    assert replay.record.event_id == "activity:1:2"
+    assert replay.log.head_sequence == 2
+    assert replay.log.records.len() == 2
+
+    let changed = base_draft()
+    changed.action = "service.failed"
+    changed.reason_code = .Some("failed")
+    let conflict = append_authorized(
+        result.log, producer(1), .Some("idem-1"), changed
+    )
+    expect_append_err(conflict, .IdempotencyConflict)
+
+    let new_key = append_authorized(
+        result.log, producer(1), .Some("idem-2"), base_draft()
+    )
+    let .Ok(result2) = new_key else { assert false; return }
+    assert !result2.replayed && result2.record.sequence == 3
+    assert result2.log.idempotency.len() == 2
+    assert verify_log(result2.log).is_ok()
+
+    let bad_key = append_authorized(
+        result2.log, producer(1), .Some("bad key"), base_draft()
+    )
+    expect_append_err(bad_key, .InvalidIdentifier)
+}
+
+test "tenant denial covers foreign logs revoked stale inactive principals and foreign drafts" {
+    let .Some(north_log) = fixture_log("north") else { assert false; return }
+    let .Some(south_log) = fixture_log("south") else { assert false; return }
+    let north = reader(1)
+    let south = reader(2)
+
+    expect_query_err(
+        query_history(north_log, south, empty_filter(), 10, .None),
+        .Denied
+    )
+    expect_query_err(
+        query_history(south_log, north, empty_filter(), 10, .None),
+        .Denied
+    )
+    expect_timeline_err(
+        timeline_authorized(north_log, south, empty_filter()),
+        .Denied
+    )
+    expect_timeline_err(
+        timeline_authorized(south_log, north, empty_filter()),
+        .Denied
+    )
+    expect_lookup_err(
+        lookup_event(north_log, south, "activity:1:1"),
+        .Denied
+    )
+
+    let no_permission = reader(1)
+    no_permission.permissions = []
+    expect_query_err(
+        query_history(north_log, no_permission, empty_filter(), 10, .None),
+        .Denied
+    )
+    expect_append_err(
+        append_authorized(south_log, no_permission, .None, base_draft()),
+        .Denied
+    )
+    assert error_code(.Denied) == "denied"
+
+    let foreign_draft = base_draft()
+    foreign_draft.tenant_ref = 2
+    expect_append_err(
+        append_authorized(north_log, producer(1), .None, foreign_draft),
+        .Denied
+    )
+    expect_append_err(
+        append_authorized(north_log, producer(2), .None, base_draft()),
+        .Denied
+    )
+    expect_append_err(
+        append_authorized(north_log, reader(1), .None, base_draft()),
+        .Denied
+    )
+    let revoked_reader = revoke_principal(north)
+    expect_query_err(
+        query_history(north_log, revoked_reader, empty_filter(), 10, .None),
+        .Denied
+    )
+}
+
+test "service history queries filter order paginate and reject invalid cursors" {
+    let .Some(log) = fixture_log("north") else { assert false; return }
+    let principal = reader(1)
+    let all = empty_filter()
+
+    let first = query_history(log, principal, all, 2, .None)
+    let .Ok(page1) = first else { assert false; return }
+    assert page1.items.len() == 2
+    assert page1.items[0].sequence == 1
+    assert page1.items[1].sequence == 2
+    assert page1.scanned == 2
+    assert page1.next_cursor.is_some()
+
+    let .Some(cursor1) = page1.next_cursor.clone() else { assert false; return }
+    let second = query_history(
+        log, principal, all, 2, .Some(cursor1)
+    )
+    let .Ok(page2) = second else { assert false; return }
+    assert page2.items.len() == 2
+    assert page2.items[0].sequence == 3
+    assert page2.items[1].sequence == 4
+    assert page2.next_cursor.is_some()
+    let .Some(cursor2) = page2.next_cursor.clone() else { assert false; return }
+    let third = query_history(
+        log, principal, all, 2, .Some(cursor2)
+    )
+    let .Ok(page3) = third else { assert false; return }
+    assert page3.items.len() == 2
+    assert page3.items[0].sequence == 5
+    assert page3.items[1].sequence == 6
+    assert page3.next_cursor.is_none()
+
+    // Deterministic repeated query returns identical ordering and cursor.
+    let repeat = query_history(log, principal, all, 2, .None)
+    let .Ok(page1_again) = repeat else { assert false; return }
+    assert page1_again.items == page1.items
+    assert page1_again.next_cursor == page1.next_cursor
+
+    let by_asset = empty_filter()
+    by_asset.asset_id = .Some("A1")
+    let asset_page = query_history(log, principal, by_asset, 50, .None)
+    let .Ok(asset_result) = asset_page else { assert false; return }
+    assert asset_result.items.len() == 6
+
+    let foreign_asset = empty_filter()
+    foreign_asset.asset_id = .Some("A9")
+    let foreign_page = query_history(log, principal, foreign_asset, 50, .None)
+    let .Ok(foreign_result) = foreign_page else { assert false; return }
+    assert foreign_result.items.is_empty() && foreign_result.next_cursor.is_none()
+
+    let by_work_order = empty_filter()
+    by_work_order.work_order_id = .Some("W1")
+    let wo_page = query_history(log, principal, by_work_order, 50, .None)
+    let .Ok(wo_result) = wo_page else { assert false; return }
+    assert wo_result.items.len() == 6
+
+    let by_customer = empty_filter()
+    by_customer.customer_ref = .Some("C1")
+    let cust_page = query_history(log, principal, by_customer, 50, .None)
+    let .Ok(cust_result) = cust_page else { assert false; return }
+    assert cust_result.items.len() == 6
+
+    let by_action = empty_filter()
+    by_action.action = .Some("part.replaced")
+    let action_page = query_history(log, principal, by_action, 50, .None)
+    let .Ok(action_result) = action_page else { assert false; return }
+    assert action_result.items.len() == 1
+    assert action_result.items[0].sequence == 3
+    assert action_result.items[0].part_id == .Some("P1")
+
+    let by_range = empty_filter()
+    by_range.from_occurred_at = .Some("2026-01-03T12:31:00Z")
+    by_range.to_occurred_at = .Some("2026-01-03T12:35:00Z")
+    let range_page = query_history(log, principal, by_range, 50, .None)
+    let .Ok(range_result) = range_page else { assert false; return }
+    assert range_result.items.len() == 3
+    assert range_result.items[0].sequence == 3
+    assert range_result.items[2].sequence == 5
+
+    let backwards = empty_filter()
+    backwards.from_occurred_at = .Some("2026-01-04T00:00:00Z")
+    backwards.to_occurred_at = .Some("2026-01-03T00:00:00Z")
+    expect_query_err(
+        query_history(log, principal, backwards, 10, .None),
+        .InvalidFilter
+    )
+    let bad_filter = empty_filter()
+    bad_filter.asset_id = .Some("bad id")
+    expect_query_err(
+        query_history(log, principal, bad_filter, 10, .None),
+        .InvalidFilter
+    )
+    let bad_action_filter = empty_filter()
+    bad_action_filter.action = .Some("Bad Action")
+    expect_query_err(
+        query_history(log, principal, bad_action_filter, 10, .None),
+        .InvalidFilter
+    )
+    let bad_time_filter = empty_filter()
+    bad_time_filter.from_occurred_at = .Some("not-a-time")
+    expect_query_err(
+        query_history(log, principal, bad_time_filter, 10, .None),
+        .InvalidFilter
+    )
+    expect_query_err(
+        query_history(log, principal, all, 0, .None),
+        .InvalidLimit
+    )
+    expect_query_err(
+        query_history(log, principal, all, 51, .None),
+        .InvalidLimit
+    )
+    expect_query_err(
+        query_history(log, principal, all, 10, .Some("bad")),
+        .InvalidCursor
+    )
+    let cursor_page = query_history(
+        log, principal, all, 1, .None
+    )
+    let .Ok(cursor_result) = cursor_page else { assert false; return }
+    assert cursor_result.items.len() == 1
+    // Cursor is bound to the filter digest; reuse with another filter fails.
+    let action_cursor_value = cursor_result.next_cursor.clone()
+    match action_cursor_value {
+        .Some(value) => {
+            expect_query_err(
+                query_history(
+                    log, principal, by_action, 10, .Some(value)
+                ),
+                .InvalidCursor
+            )
+        }
+        .None => assert false
+    }
+
+    // Bounded scan: sparse filters advance one bounded scan page at a time.
+    let big = empty_log(1)
+    let current = big
+    for _ in 0..(MAX_SCAN_EVENTS + 5) {
+        let d = base_draft()
+        d.action = "service.completed"
+        d.recorded_at = "2026-01-03T12:30:05Z"
+        current = append_ok(current, producer(1), d)
+    }
+    let sparse = empty_filter()
+    sparse.action = .Some("issue.opened")
+    let scan_page = query_history(current, principal, sparse, 10, .None)
+    let .Ok(scan1) = scan_page else { assert false; return }
+    assert scan1.items.is_empty()
+    assert scan1.scanned == MAX_SCAN_EVENTS
+    assert scan1.next_cursor.is_some()
+    let .Some(scan_cursor) = scan1.next_cursor.clone() else { assert false; return }
+    let scan_next = query_history(
+        current, principal, sparse, 10, .Some(scan_cursor)
+    )
+    let .Ok(scan2) = scan_next else { assert false; return }
+    assert scan2.items.is_empty()
+    assert scan2.scanned == 5
+    assert scan2.next_cursor.is_none()
+}
+
+test "timeline summaries derive last next open issues and parts deterministically" {
+    let .Some(log) = fixture_log("north") else { assert false; return }
+    let principal = reader(1)
+    let timeline_result = timeline_authorized(log, principal, empty_filter())
+    let .Ok(timeline) = timeline_result else { assert false; return }
+    assert timeline.scanned == 6 && !timeline.truncated
+    assert timeline.entries.len() == 6
+    assert timeline.summary.event_count == 6
+    assert timeline.summary.last_service_at == .Some("2026-01-03T12:30:00Z")
+    assert timeline.summary.last_service_outcome == .Some("success")
+    assert timeline.summary.next_service_at == .Some("2026-02-01T09:00:00Z")
+    assert timeline.summary.open_issue_count == 1
+    assert timeline.summary.open_issues[0].reason_code == "belt_tension_low"
+    assert timeline.summary.parts_replaced_count == 1
+    assert timeline.summary.consumables_used_count == 1
+    assert timeline.summary.parts_history.len() == 2
+
+    let resolved = base_draft()
+    resolved.action = "issue.resolved"
+    resolved.outcome = .Success
+    resolved.reason_code = .Some("resolved")
+    resolved.occurred_at = "2026-01-03T13:00:00Z"
+    resolved.recorded_at = "2026-01-03T13:00:01Z"
+    resolved.correlation_id = .Some("corr-north-issue-1")
+    let closed_log = append_ok(log, producer(1), resolved)
+    let closed_timeline = timeline_authorized(
+        closed_log, principal, empty_filter()
+    )
+    let .Ok(closed) = closed_timeline else { assert false; return }
+    assert closed.summary.event_count == 7
+    assert closed.summary.open_issue_count == 0
+    assert closed.summary.open_issues.is_empty()
+    assert closed.summary.last_service_at == .Some("2026-01-03T12:30:00Z")
+
+    let only_issues = empty_filter()
+    only_issues.action = .Some("issue.opened")
+    let filtered = timeline_authorized(closed_log, principal, only_issues)
+    let .Ok(issue_timeline) = filtered else { assert false; return }
+    assert issue_timeline.summary.event_count == 1
+    assert issue_timeline.summary.open_issue_count == 1
+    assert issue_timeline.entries.len() == 1
+
+    let none_filter = empty_filter()
+    none_filter.asset_id = .Some("A9")
+    let empty_timeline = timeline_authorized(log, principal, none_filter)
+    let .Ok(empty_result) = empty_timeline else { assert false; return }
+    assert empty_result.summary.event_count == 0
+    assert empty_result.summary.last_service_at.is_none()
+    assert empty_result.summary.next_service_at.is_none()
+    assert empty_result.entries.is_empty()
+
+    // Summaries are pure and repeatable for the same records.
+    let summary_a = summarize_records(log.records)
+    let summary_b = summarize_records(log.records)
+    assert summary_a == summary_b
+}
+
+test "redaction allowlist rejects secrets raw payloads and unknown record fields" {
+    let .Some(log) = fixture_log("north") else { assert false; return }
+    let .Ok(text) = serialize_log(log) else { assert false; return }
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        assert validate_record_json(line)
+        assert !line.contains("secret")
+        assert !line.contains("password")
+        assert !line.contains("data:")
+        assert !line.contains("base64")
+        assert !line.contains("raw_payload")
+        assert !line.contains("metadata")
+    }
+    let secret_evidence = base_draft()
+    secret_evidence.evidence_refs = ["evidence://north/ACT1/base64.pdf"]
+    expect_draft_err(secret_evidence, .InvalidEvidence)
+    let secret_asset = base_draft()
+    secret_asset.asset_id = .Some("bearer-token")
+    expect_draft_err(secret_asset, .InvalidIdentifier)
+    let secret_key = append_authorized(
+        log, producer(1), .Some("secret-key"), base_draft()
+    )
+    expect_append_err(secret_key, .InvalidIdentifier)
+    assert error_code(.SensitiveContent) == "sensitive_content"
+}
+
+test "revocation deletion and retention policy preserve authorized history" {
+    let .Some(log) = fixture_log("north") else { assert false; return }
+    let full = producer(1)
+    let read = reader(1)
+    assert query_history(log, read, empty_filter(), 50, .None).is_ok()
+
+    let revoked = revoke_principal(read)
+    assert revoked.revoked && read.active
+    expect_query_err(
+        query_history(log, revoked, empty_filter(), 50, .None),
+        .Denied
+    )
+    assert log.records.len() == 6 && verify_log(log).is_ok()
+    assert query_history(log, read, empty_filter(), 50, .None).is_ok()
+
+    let inactive = read.clone()
+    inactive.active = false
+    expect_query_err(
+        query_history(log, inactive, empty_filter(), 50, .None),
+        .Denied
+    )
+    let stale = read.clone()
+    stale.current_epoch = 2
+    expect_query_err(
+        query_history(log, stale, empty_filter(), 50, .None),
+        .Denied
+    )
+    let wrong_tenant = reader(2)
+    expect_query_err(
+        query_history(log, wrong_tenant, empty_filter(), 50, .None),
+        .Denied
+    )
+    expect_lookup_err(
+        lookup_event(log, wrong_tenant, "activity:1:1"),
+        .Denied
+    )
+    let missing_event = lookup_event(log, read, "activity:1:99")
+    let .Ok(absent) = missing_event else { assert false; return }
+    assert absent.is_none()
+    let found_event = lookup_event(log, read, "activity:1:1")
+    let .Ok(found) = found_event else { assert false; return }
+    assert found.is_some()
+
+    let policy = RetentionPolicy {
+        retain_until: "2026-02-01T00:00:00Z",
+        allow_purge: true,
+        legal_hold: false
+    }
+    let request = DeletionRequest {
+        tenant_ref: 1,
+        target_kind: "asset",
+        target_ref: "A1",
+        requested_at: "2026-03-01T00:00:00Z",
+        approval_ref: .Some("approval-1")
+    }
+    let delete_result = request_delete(log, full, request, policy)
+    let .Ok(decision) = delete_result else { assert false; return }
+    assert decision.disposition == .Preserved
+    assert decision.reason_code == "immutable_history_preserved"
+    assert decision.log.records == log.records
+    assert decision.log.head_sequence == log.head_sequence
+    assert verify_log(decision.log).is_ok()
+
+    let hold_policy = RetentionPolicy {
+        retain_until: "2026-02-01T00:00:00Z",
+        allow_purge: true,
+        legal_hold: true
+    }
+    let held_delete = request_delete(log, full, request, hold_policy)
+    let .Ok(held_decision) = held_delete else { assert false; return }
+    assert held_decision.reason_code == "legal_hold"
+    assert held_decision.disposition == .Preserved
+
+    expect_delete_err(
+        request_delete(log, reader(1), request, policy),
+        .Denied
+    )
+    let foreign_request = request.clone()
+    foreign_request.tenant_ref = 2
+    expect_delete_err(
+        request_delete(log, full, foreign_request, policy),
+        .Denied
+    )
+    let bad_request = request.clone()
+    bad_request.target_kind = "all"
+    expect_delete_err(
+        request_delete(log, full, bad_request, policy),
+        .InvalidDeleteRequest
+    )
+    let bad_target = request.clone()
+    bad_target.target_ref = "bad id"
+    expect_delete_err(
+        request_delete(log, full, bad_target, policy),
+        .InvalidDeleteRequest
+    )
+
+    let record = log.records[0].clone()
+    let action_early = retention_action(record, policy, "2026-01-15T00:00:00Z")
+    let .Ok(early) = action_early else { assert false; return }
+    assert early == .Retain
+    let action_late = retention_action(record, policy, "2026-02-02T00:00:00Z")
+    let .Ok(late) = action_late else { assert false; return }
+    assert late == .EligibleForPurge
+    let action_hold = retention_action(
+        record, hold_policy, "2026-02-02T00:00:00Z"
+    )
+    let .Ok(hold) = action_hold else { assert false; return }
+    assert hold == .Hold
+    let disabled_policy = RetentionPolicy {
+        retain_until: "2026-02-01T00:00:00Z",
+        allow_purge: false,
+        legal_hold: false
+    }
+    let action_disabled = retention_action(
+        record, disabled_policy, "2026-02-02T00:00:00Z"
+    )
+    let .Ok(disabled) = action_disabled else { assert false; return }
+    assert disabled == .Retain
+
+    let invalid_policy = RetentionPolicy {
+        retain_until: "not-a-time", allow_purge: true, legal_hold: false
+    }
+    match retention_action(record, invalid_policy, "2026-02-02T00:00:00Z") {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .InvalidRetentionPolicy
+    }
+    match retention_action(record, policy, "bad-time") {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == .InvalidTimestamp
+    }
+
+    let plan_late = purge_plan(log, full, policy, "2026-02-02T00:00:00Z")
+    let .Ok(plan1) = plan_late else { assert false; return }
+    assert plan1.eligible_sequences.len() == 6
+    assert plan1.retained_sequences.is_empty()
+    assert !plan1.held && plan1.reason_code == "eligible"
+
+    let plan_early = purge_plan(log, full, policy, "2026-01-15T00:00:00Z")
+    let .Ok(plan2) = plan_early else { assert false; return }
+    assert plan2.eligible_sequences.is_empty()
+    assert plan2.retained_sequences.len() == 6
+    assert plan2.reason_code == "nothing_eligible"
+
+    let plan_hold = purge_plan(log, full, hold_policy, "2026-02-02T00:00:00Z")
+    let .Ok(plan3) = plan_hold else { assert false; return }
+    assert plan3.held && plan3.reason_code == "legal_hold"
+    assert plan3.eligible_sequences.is_empty()
+    assert plan3.retained_sequences.len() == 6
+
+    let plan_disabled = purge_plan(
+        log, full, disabled_policy, "2027-01-01T00:00:00Z"
+    )
+    let .Ok(plan4) = plan_disabled else { assert false; return }
+    assert plan4.reason_code == "purge_disabled"
+    assert plan4.retained_sequences.len() == 6
+
+    expect_purge_err(
+        purge_plan(log, reader(1), policy, "2026-02-02T00:00:00Z"),
+        .Denied
+    )
+    expect_purge_err(
+        purge_plan(log, full, invalid_policy, "2026-02-02T00:00:00Z"),
+        .InvalidRetentionPolicy
+    )
+}
+
+test "error codes are stable bounded unique and leak no payload data" {
+    let all: Vec<ActivityError> = [
+        .InvalidTenant, .InvalidSchemaVersion, .InvalidActor, .InvalidIdentifier,
+        .InvalidAction, .InvalidOutcome, .InvalidReason, .InvalidTimestamp,
+        .InvalidScheduledFor, .InvalidTrace, .InvalidEvidence, .SensitiveContent,
+        .MissingSubject, .InvalidFilter, .InvalidLimit, .InvalidCursor, .LogFull,
+        .Denied, .IdempotencyConflict, .MalformedLog, .TruncatedLog,
+        .TamperedLog, .InvalidRetentionPolicy, .InvalidDeleteRequest
+    ]
+    let seen: Vec<str> = []
+    for item in all {
+        let code = error_code(item)
+        assert !code.is_empty() && code.len() <= 32
+        assert !seen.contains(code)
+        assert !code.contains(" ")
+        assert !code.contains("secret")
+        seen.push(code.clone())
+    }
+    assert seen.len() == 24
+}
