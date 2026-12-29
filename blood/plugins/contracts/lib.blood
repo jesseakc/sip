@@ -1,0 +1,1721 @@
+namespace contracts
+
+// SIP Contracts foundation: removable service agreements, immutable agreement
+// revisions, entitlement scope, and a deterministic coverage decision engine.
+// Pure Blood domain: no filesystem, clock, network, AI or hidden state. Every
+// decision is computed from the supplied agreement revisions, request and usage
+// snapshot, and recorded decisions are append-only audit history.
+
+pub const SCHEMA_VERSION: u64 = 1
+pub const RULE_REVISION: u64 = 1
+pub const MAX_ID_LEN: u64 = 64
+pub const MAX_TEXT_LEN: u64 = 256
+pub const MAX_REASON_LEN: u64 = 256
+pub const MAX_REFERENCE_LEN: u64 = 256
+pub const MAX_ASSETS: u64 = 64
+pub const MAX_EXCLUSIONS: u64 = 32
+pub const MAX_EVIDENCE: u64 = 16
+pub const MAX_CATEGORIES: u64 = 8
+pub const MAX_AGREEMENTS: u64 = 64
+pub const MAX_REVISIONS: u64 = 128
+pub const MAX_ASSET_REGISTRY: u64 = 256
+pub const MAX_DECISIONS: u64 = 256
+pub const MAX_AMOUNT_MINOR: u64 = 1_000_000_000_000_000
+pub const MAX_SLA_HOURS: u64 = 8760
+pub const MAX_PRIORITY: u64 = 1000
+
+// ---------------------------------------------------------------------------
+// SDK binding and synthetic north/south fixture
+// ---------------------------------------------------------------------------
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-contracts", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["contract:read"], capabilities: ["sip_contracts_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+@derive(std.Json)
+priv struct FixtureAgreement {
+    id: str
+    revision_id: str
+    revision_number: u64
+    customer_id: str
+    currency: str
+    tier: str
+    effective_from: str
+    effective_to: str
+    covered_assets: Vec<str>
+    excluded_assets: Vec<str>
+    exclusions: Vec<str>
+    deductible_minor: u64
+    annual_cap_minor: u64
+    per_request_cap_minor: u64
+    response_hours: u64
+    resolution_hours: u64
+    after_hours_response_hours: u64
+    priority: u64
+    evidence_reference: str
+}
+
+@derive(std.Json)
+priv struct FixtureCoverage {
+    request_id: str
+    asset_id: str
+    service_date: str
+    category: str
+    outcome: str
+    rule_id: str
+    rule_revision: u64
+    currency: str
+    covered_minor: u64
+    non_covered_minor: u64
+    deductible_applied_minor: u64
+    coinsurance_withheld_minor: u64
+    remaining_cap_minor: u64
+    provenance: str
+}
+
+@derive(std.Json)
+priv struct ContractFixture {
+    schema_version: u64
+    agreement: FixtureAgreement
+    coverage: FixtureCoverage
+}
+
+// Deliberately reuse the local key "C1" across synthetic organizations.
+pub fn find(organization: str, key: str) -> Option<str> {
+    if key != "C1" { return .None }
+    let fixture = match organization {
+        "north" => ContractFixture {
+            schema_version: 1,
+            agreement: FixtureAgreement {
+                id: "C1", revision_id: "C1-R1", revision_number: 1,
+                customer_id: "CUST-N1", currency: "USD", tier: "standard",
+                effective_from: "2026-01-01", effective_to: "2026-12-31",
+                covered_assets: ["A1"], excluded_assets: ["A2"],
+                exclusions: ["travel: TRAVEL_EXCLUDED"],
+                deductible_minor: 10000, annual_cap_minor: 500000,
+                per_request_cap_minor: 250000, response_hours: 4,
+                resolution_hours: 24, after_hours_response_hours: 2,
+                priority: 10, evidence_reference: "doc://contracts/C1/EV1"
+            },
+            coverage: FixtureCoverage {
+                request_id: "CR-N1", asset_id: "A1", service_date: "2026-06-15",
+                category: "labor", outcome: "partially_covered",
+                rule_id: "coverage.partially_covered", rule_revision: 1,
+                currency: "USD", covered_minor: 8000, non_covered_minor: 12000,
+                deductible_applied_minor: 10000, coinsurance_withheld_minor: 2000,
+                remaining_cap_minor: 392000, provenance: "deterministic_engine_v1"
+            }
+        },
+        "south" => ContractFixture {
+            schema_version: 1,
+            agreement: FixtureAgreement {
+                id: "C1", revision_id: "C1-R1", revision_number: 1,
+                customer_id: "CUST-S1", currency: "AUD", tier: "essential",
+                effective_from: "2026-02-01", effective_to: "2027-01-31",
+                covered_assets: ["S-A1"], excluded_assets: ["S-A2"],
+                exclusions: ["travel: TRAVEL_EXCLUDED"],
+                deductible_minor: 5000, annual_cap_minor: 200000,
+                per_request_cap_minor: 100000, response_hours: 8,
+                resolution_hours: 48, after_hours_response_hours: 4,
+                priority: 5, evidence_reference: "doc://contracts/C1/EV1"
+            },
+            coverage: FixtureCoverage {
+                request_id: "CR-S1", asset_id: "S-A1", service_date: "2026-07-10",
+                category: "parts", outcome: "partially_covered",
+                rule_id: "coverage.partially_covered", rule_revision: 1,
+                currency: "AUD", covered_minor: 7000, non_covered_minor: 8000,
+                deductible_applied_minor: 5000, coinsurance_withheld_minor: 3000,
+                remaining_cap_minor: 193000, provenance: "deterministic_engine_v1"
+            }
+        },
+        _ => { return .None }
+    }
+    .Some(std.json.encode(fixture))
+}
+
+// ---------------------------------------------------------------------------
+// Stable error codes
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ContractError {
+    InvalidIdentifier,
+    InvalidCustomer,
+    InvalidAsset,
+    InvalidTimestamp,
+    InvalidDate,
+    InvalidDateRange,
+    InvalidCurrency,
+    InvalidMoney,
+    AmountNotPositive,
+    AmountTooLarge,
+    InvalidSla,
+    InvalidExclusion,
+    InvalidEvidence,
+    DuplicateEvidence,
+    DuplicateAsset,
+    InvalidCategory,
+    InvalidReason,
+    InvalidPriority,
+    InvalidTier,
+    InvalidRequest,
+    InvalidUsage,
+    DuplicateAgreement,
+    DuplicateRevision,
+    DuplicateRequest,
+    UnknownAgreement,
+    RevisionMismatch,
+    RetroactiveAmendment,
+    TooManyAgreements,
+    TooManyRevisions,
+    TooManyAssets,
+    TooManyExclusions,
+    TooManyEvidence,
+    AssetLimit,
+    DecisionLimit,
+    TenantMismatch,
+    CrossTenantDenied,
+    ForeignAsset,
+    Unauthorized,
+    UnknownDecision,
+    AlreadyOverridden,
+    OverrideNotAllowed,
+    OverrideAmountInvalid,
+    InvalidOverride,
+    ManualOverrideReasonRequired
+}
+
+pub fn error_code(error: ContractError) -> str {
+    match error {
+        .InvalidIdentifier => "invalid_identifier",
+        .InvalidCustomer => "invalid_customer",
+        .InvalidAsset => "invalid_asset",
+        .InvalidTimestamp => "invalid_timestamp",
+        .InvalidDate => "invalid_date",
+        .InvalidDateRange => "invalid_date_range",
+        .InvalidCurrency => "invalid_currency",
+        .InvalidMoney => "invalid_money",
+        .AmountNotPositive => "amount_not_positive",
+        .AmountTooLarge => "amount_too_large",
+        .InvalidSla => "invalid_sla",
+        .InvalidExclusion => "invalid_exclusion",
+        .InvalidEvidence => "invalid_evidence",
+        .DuplicateEvidence => "duplicate_evidence",
+        .DuplicateAsset => "duplicate_asset",
+        .InvalidCategory => "invalid_category",
+        .InvalidReason => "invalid_reason",
+        .InvalidPriority => "invalid_priority",
+        .InvalidTier => "invalid_tier",
+        .InvalidRequest => "invalid_request",
+        .InvalidUsage => "invalid_usage",
+        .DuplicateAgreement => "duplicate_agreement",
+        .DuplicateRevision => "duplicate_revision",
+        .DuplicateRequest => "duplicate_request",
+        .UnknownAgreement => "unknown_agreement",
+        .RevisionMismatch => "revision_mismatch",
+        .RetroactiveAmendment => "retroactive_amendment",
+        .TooManyAgreements => "too_many_agreements",
+        .TooManyRevisions => "too_many_revisions",
+        .TooManyAssets => "too_many_assets",
+        .TooManyExclusions => "too_many_exclusions",
+        .TooManyEvidence => "too_many_evidence",
+        .AssetLimit => "asset_limit",
+        .DecisionLimit => "decision_limit",
+        .TenantMismatch => "tenant_mismatch",
+        .CrossTenantDenied => "cross_tenant_denied",
+        .ForeignAsset => "foreign_asset",
+        .Unauthorized => "unauthorized",
+        .UnknownDecision => "unknown_decision",
+        .AlreadyOverridden => "already_overridden",
+        .OverrideNotAllowed => "override_not_allowed",
+        .OverrideAmountInvalid => "override_amount_invalid",
+        .InvalidOverride => "invalid_override",
+        .ManualOverrideReasonRequired => "manual_override_reason_required"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text, identifier, date, currency and money primitives
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_alpha_num(b: u8) -> bool {
+    is_ascii_upper(b) || is_ascii_lower(b) || is_digit(b)
+}
+
+pub fn stable_id(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len { return false }
+    let first = value.byte(0)
+    if !(is_alpha_num(first) || first == 95 || first == 45) { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(is_alpha_num(b) || b == 95 || b == 45 || b == 46) { return false }
+    }
+    true
+}
+
+pub fn valid_text(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len { return false }
+    if value.trim() != value { return false }
+    let visible = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+        if b != 32 { visible = true }
+    }
+    visible
+}
+
+pub fn hash_hex_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(is_digit(b) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+pub fn valid_document_reference(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_REFERENCE_LEN ||
+        value.trim() != value {
+        return false
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let punctuation = b == 47 || b == 58 || b == 46 || b == 95 || b == 45
+        if !(is_alpha_num(b) || punctuation) { return false }
+    }
+    true
+}
+
+pub fn canonical_date(value: str) -> bool {
+    if value.len() != 10 { return false }
+    for i in 0..10 {
+        let b = value.byte(i)
+        if i == 4 || i == 7 {
+            if b != 45 { return false }
+        } else if !is_digit(b) { return false }
+    }
+    let iso = "${value}T00:00:00Z"
+    let parsed = try std.time.parse_rfc3339(iso)
+    let .Ok(ts) = parsed else { return false }
+    std.time.format_rfc3339(ts) == iso
+}
+
+pub fn canonical_utc(value: str) -> bool {
+    if value.is_empty() || value.len() > 40 || !value.ends_with("Z") {
+        return false
+    }
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(ts) = parsed else { return false }
+    std.time.format_rfc3339(ts) == value
+}
+
+priv fn iso_codes() -> Vec<str> {
+    [
+        "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN",
+        "BAM", "BBD", "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BOV",
+        "BRL", "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", "CDF", "CHE", "CHF",
+        "CHW", "CLF", "CLP", "CNY", "COP", "COU", "CRC", "CUC", "CUP", "CVE",
+        "CZK", "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD",
+        "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD",
+        "HNL", "HTG", "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", "JMD",
+        "JOD", "JPY", "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD",
+        "KZT", "LAK", "LBP", "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA",
+        "MKD", "MMK", "MNT", "MOP", "MRU", "MUR", "MVR", "MWK", "MXN", "MXV",
+        "MYR", "MZN", "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB",
+        "PEN", "PGK", "PHP", "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB",
+        "RWF", "SAR", "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SLL",
+        "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL", "THB", "TJS", "TMT",
+        "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "USN",
+        "UYI", "UYU", "UYW", "UZS", "VED", "VES", "VND", "VUV", "WST", "XAF",
+        "XAG", "XAU", "XBA", "XBB", "XBC", "XBD", "XCD", "XDR", "XOF", "XPD",
+        "XPF", "XPT", "XSU", "XUA", "YER", "ZAR", "ZMW", "ZWL"
+    ]
+}
+
+pub fn currency_exponent(code: str) -> Option<u64> {
+    if !iso_codes().contains(code) { return .None }
+    if code == "CLF" || code == "UYW" || code == "UYI" { return .Some(4) }
+    if code == "BHD" || code == "IQD" || code == "JOD" || code == "KWD" ||
+        code == "LYD" || code == "OMR" || code == "TND" {
+        return .Some(3)
+    }
+    if code == "BIF" || code == "CLP" || code == "DJF" || code == "GNF" ||
+        code == "ISK" || code == "JPY" || code == "KMF" || code == "KRW" ||
+        code == "PYG" || code == "RWF" || code == "UGX" || code == "VND" ||
+        code == "VUV" || code == "XAF" || code == "XOF" || code == "XPF" {
+        return .Some(0)
+    }
+    .Some(2)
+}
+
+pub fn valid_currency(code: str) -> bool {
+    currency_exponent(code).is_some()
+}
+
+@derive(Eq, std.Json)
+pub struct Money {
+    pub amount_minor: u64
+    pub currency: str
+}
+
+pub fn money_valid(money: Money) -> bool {
+    valid_currency(money.currency) && money.amount_minor > 0 &&
+        money.amount_minor <= MAX_AMOUNT_MINOR
+}
+
+priv fn check_money(money: Money) -> Result<(), ContractError> {
+    if !valid_currency(money.currency) { return .Err(.InvalidCurrency) }
+    if money.amount_minor == 0 { return .Err(.AmountNotPositive) }
+    if money.amount_minor > MAX_AMOUNT_MINOR { return .Err(.AmountTooLarge) }
+    .Ok(())
+}
+
+priv fn money_currency_matches(money: Option<Money>, currency: str) -> bool {
+    match money {
+        .Some(m) => m.currency == currency,
+        .None => true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agreement, revision, SLA, exclusion, evidence and request models
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Role { Viewer, Reviewer, Approver }
+
+@derive(Copy, Eq)
+pub enum Action { Read, Manage, Review, Override }
+
+pub fn role_wire(role: Role) -> str {
+    match role {
+        .Viewer => "viewer",
+        .Reviewer => "reviewer",
+        .Approver => "approver"
+    }
+}
+
+pub fn permitted(role: Role, action: Action) -> bool {
+    match role {
+        .Viewer => action is .Read,
+        .Reviewer => action is .Read | .Review,
+        .Approver => action is .Read | .Manage | .Review | .Override
+    }
+}
+
+@derive(Eq)
+pub struct Actor {
+    pub id: str
+    pub tenant_id: str
+    pub role: Role
+}
+
+@derive(Copy, Eq)
+pub enum ServiceCategory { Labor, Parts, Travel, AfterHours, Diagnostic, Other }
+
+pub fn category_wire(category: ServiceCategory) -> str {
+    match category {
+        .Labor => "labor",
+        .Parts => "parts",
+        .Travel => "travel",
+        .AfterHours => "after_hours",
+        .Diagnostic => "diagnostic",
+        .Other => "other"
+    }
+}
+
+pub fn parse_category(text: str) -> Option<ServiceCategory> {
+    match text {
+        "labor" => .Some(.Labor),
+        "parts" => .Some(.Parts),
+        "travel" => .Some(.Travel),
+        "after_hours" => .Some(.AfterHours),
+        "diagnostic" => .Some(.Diagnostic),
+        "other" => .Some(.Other),
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CoverageTier { Essential, Standard, Comprehensive }
+
+pub fn tier_wire(tier: CoverageTier) -> str {
+    match tier {
+        .Essential => "essential",
+        .Standard => "standard",
+        .Comprehensive => "comprehensive"
+    }
+}
+
+pub fn parse_tier(text: str) -> Option<CoverageTier> {
+    match text {
+        "essential" => .Some(.Essential),
+        "standard" => .Some(.Standard),
+        "comprehensive" => .Some(.Comprehensive),
+        _ => .None
+    }
+}
+
+// Integer basis points of eligible cost paid by the plan for each tier.
+pub fn tier_percent_bp(tier: CoverageTier) -> u64 {
+    match tier {
+        .Essential => 7000,
+        .Standard => 8000,
+        .Comprehensive => 10000
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CoverageOutcome { Covered, PartiallyCovered, NotCovered, NeedsReview }
+
+pub fn outcome_wire(outcome: CoverageOutcome) -> str {
+    match outcome {
+        .Covered => "covered",
+        .PartiallyCovered => "partially_covered",
+        .NotCovered => "not_covered",
+        .NeedsReview => "needs_review"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SlaTerms {
+    pub response_hours: u64
+    pub resolution_hours: u64
+    pub after_hours_response_hours: u64
+}
+
+pub fn sla_valid(sla: SlaTerms) -> bool {
+    if sla.response_hours == 0 || sla.response_hours > MAX_SLA_HOURS {
+        return false
+    }
+    if sla.resolution_hours < sla.response_hours ||
+        sla.resolution_hours > MAX_SLA_HOURS {
+        return false
+    }
+    if sla.after_hours_response_hours == 0 ||
+        sla.after_hours_response_hours > MAX_SLA_HOURS {
+        return false
+    }
+    true
+}
+
+// Response target hours selected by category; after-hours requests use the
+// explicit after-hours SLA term rather than silently falling back.
+pub fn response_target_hours(sla: SlaTerms, category: ServiceCategory) -> u64 {
+    if category == .AfterHours {
+        sla.after_hours_response_hours
+    } else {
+        sla.response_hours
+    }
+}
+
+@derive(Eq)
+pub struct EvidenceRef {
+    pub id: str
+    pub document_reference: str
+    pub sha256: str
+    pub provenance: str
+}
+
+pub fn evidence_valid(ref: EvidenceRef) -> bool {
+    stable_id(ref.id, MAX_ID_LEN) &&
+        valid_document_reference(ref.document_reference) &&
+        hash_hex_valid(ref.sha256) &&
+        stable_id(ref.provenance, MAX_ID_LEN)
+}
+
+@derive(Eq)
+pub struct Exclusion {
+    pub category: ServiceCategory
+    pub code: str
+    pub citation: str
+}
+
+pub fn exclusion_valid(exclusion: Exclusion) -> bool {
+    stable_id(exclusion.code, MAX_ID_LEN) &&
+        valid_text(exclusion.citation, MAX_TEXT_LEN)
+}
+
+@derive(Eq)
+pub struct AgreementRevision {
+    pub revision_id: str
+    pub agreement_id: str
+    pub tenant_id: str
+    pub revision_number: u64
+    pub effective_from: str
+    pub effective_to: Option<str>
+    pub customer_id: str
+    pub asset_ids: Vec<str>
+    pub excluded_asset_ids: Vec<str>
+    pub tier: CoverageTier
+    pub covered_categories: Vec<ServiceCategory>
+    pub sla: SlaTerms
+    pub exclusions: Vec<Exclusion>
+    pub deductible: Option<Money>
+    pub annual_cap: Option<Money>
+    pub per_request_cap: Option<Money>
+    pub requires_evidence_above: Option<u64>
+    pub evidence_refs: Vec<EvidenceRef>
+    pub currency: str
+    pub priority: u64
+    pub prior_revision_id: Option<str>
+    pub amendment_reason: str
+    pub created_at: str
+}
+
+@derive(Eq)
+pub struct AgreementRecord {
+    pub id: str
+    pub tenant_id: str
+    pub customer_id: str
+    pub currency: str
+    pub current_revision_id: str
+    pub current_revision_number: u64
+    pub created_at: str
+}
+
+@derive(Eq)
+pub struct UsageSnapshot {
+    pub currency: str
+    pub cap_used_minor: u64
+    pub deductible_met_minor: u64
+}
+
+pub fn usage_valid(usage: UsageSnapshot) -> bool {
+    valid_currency(usage.currency) &&
+        usage.cap_used_minor <= MAX_AMOUNT_MINOR &&
+        usage.deductible_met_minor <= MAX_AMOUNT_MINOR
+}
+
+@derive(Eq)
+pub struct ServiceRequest {
+    pub request_id: str
+    pub tenant_id: str
+    pub customer_id: str
+    pub asset_id: str
+    pub service_date: str
+    pub category: ServiceCategory
+    pub cost: Money
+    pub evidence_refs: Vec<EvidenceRef>
+    pub manual_review_reason: Option<str>
+}
+
+@derive(Eq)
+pub struct Citation {
+    pub clause: str
+    pub reference: str
+    pub detail: str
+}
+
+@derive(Eq)
+pub struct BillingProjection {
+    pub currency: str
+    pub submitted_minor: u64
+    pub covered_minor: u64
+    pub non_covered_minor: u64
+    pub deductible_applied_minor: u64
+    pub coinsurance_withheld_minor: u64
+    pub cap_reduction_minor: u64
+    pub remaining_cap_minor: Option<u64>
+    pub provenance: str
+}
+
+@derive(Eq)
+pub struct CoverageDecision {
+    pub request_id: str
+    pub tenant_id: str
+    pub customer_id: str
+    pub asset_id: str
+    pub service_date: str
+    pub category: ServiceCategory
+    pub outcome: CoverageOutcome
+    pub rule_id: str
+    pub rule_revision: u64
+    pub agreement_id: Option<str>
+    pub revision_id: Option<str>
+    pub agreement_revision_number: Option<u64>
+    pub tier: Option<CoverageTier>
+    pub sla: Option<SlaTerms>
+    pub rationale: str
+    pub citations: Vec<Citation>
+    pub unknowns: Vec<str>
+    pub billing: BillingProjection
+    pub review_required: bool
+    pub override_applied: bool
+    pub provenance: str
+}
+
+@derive(Copy, Eq)
+pub enum DecisionRecordKind { Decision, Override }
+
+@derive(Eq)
+pub struct DecisionRecord {
+    pub sequence: u64
+    pub kind: DecisionRecordKind
+    pub request_id: str
+    pub decision: CoverageDecision
+    pub actor_id: str
+    pub recorded_at: str
+    pub approval_reason: Option<str>
+    pub override_evidence: Option<EvidenceRef>
+    pub supersedes: Option<u64>
+}
+
+@derive(Eq)
+pub struct ContractBook {
+    pub tenant_id: str
+    pub assets: Vec<str>
+    pub agreements: Vec<AgreementRecord>
+    pub revisions: Vec<AgreementRevision>
+    pub decisions: Vec<DecisionRecord>
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+priv fn unique_id_list_valid(values: Vec<str>, limit: u64) -> bool {
+    if values.is_empty() || values.len() > limit { return false }
+    let seen: Vec<str> = []
+    for value in values {
+        if !stable_id(value, MAX_ID_LEN) { return false }
+        if seen.contains(value) { return false }
+        seen.push(value.clone())
+    }
+    true
+}
+
+priv fn asset_list_valid(values: Vec<str>, allow_wildcard: bool) -> bool {
+    if values.is_empty() || values.len() > MAX_ASSETS { return false }
+    let seen: Vec<str> = []
+    let wildcard = false
+    for value in values {
+        if allow_wildcard && value == "*" {
+            wildcard = true
+        } else if !stable_id(value, MAX_ID_LEN) {
+            return false
+        }
+        if seen.contains(value) { return false }
+        seen.push(value.clone())
+    }
+    if wildcard && values.len() != 1 { return false }
+    true
+}
+
+priv fn categories_valid(values: Vec<ServiceCategory>) -> bool {
+    if values.is_empty() || values.len() > MAX_CATEGORIES { return false }
+    let seen: Vec<ServiceCategory> = []
+    for value in values {
+        if seen.contains(value) { return false }
+        seen.push(value)
+    }
+    true
+}
+
+priv fn evidence_list_valid(values: Vec<EvidenceRef>) -> Result<(), ContractError> {
+    if values.len() > MAX_EVIDENCE { return .Err(.TooManyEvidence) }
+    let seen: Vec<str> = []
+    for ref in values {
+        if !evidence_valid(ref) { return .Err(.InvalidEvidence) }
+        if seen.contains(ref.id) { return .Err(.DuplicateEvidence) }
+        seen.push(ref.id.clone())
+    }
+    .Ok(())
+}
+
+pub fn revision_valid(revision: AgreementRevision) -> Result<(), ContractError> {
+    if !stable_id(revision.revision_id, MAX_ID_LEN) ||
+        !stable_id(revision.agreement_id, MAX_ID_LEN) ||
+        !stable_id(revision.tenant_id, MAX_ID_LEN) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !stable_id(revision.customer_id, MAX_ID_LEN) {
+        return .Err(.InvalidCustomer)
+    }
+    if revision.revision_number == 0 { return .Err(.InvalidIdentifier) }
+    if revision.priority > MAX_PRIORITY { return .Err(.InvalidPriority) }
+    if !valid_currency(revision.currency) { return .Err(.InvalidCurrency) }
+    if !canonical_date(revision.effective_from) { return .Err(.InvalidDate) }
+    if revision.effective_to is .Some(to) {
+        if !canonical_date(to) { return .Err(.InvalidDate) }
+        if to < revision.effective_from { return .Err(.InvalidDateRange) }
+    }
+    if !asset_list_valid(revision.asset_ids, true) {
+        return .Err(.InvalidAsset)
+    }
+    if revision.asset_ids.len() > MAX_ASSETS { return .Err(.TooManyAssets) }
+    if !revision.excluded_asset_ids.is_empty() {
+        if revision.excluded_asset_ids.len() > MAX_ASSETS {
+            return .Err(.TooManyAssets)
+        }
+        let seen: Vec<str> = []
+        for asset in revision.excluded_asset_ids {
+            if !stable_id(asset, MAX_ID_LEN) { return .Err(.InvalidAsset) }
+            if seen.contains(asset) { return .Err(.InvalidAsset) }
+            seen.push(asset.clone())
+        }
+    }
+    if !categories_valid(revision.covered_categories) {
+        return .Err(.InvalidCategory)
+    }
+    if !sla_valid(revision.sla) { return .Err(.InvalidSla) }
+    if revision.exclusions.len() > MAX_EXCLUSIONS {
+        return .Err(.TooManyExclusions)
+    }
+    let seen_codes: Vec<str> = []
+    for exclusion in revision.exclusions {
+        if !exclusion_valid(exclusion) { return .Err(.InvalidExclusion) }
+        if seen_codes.contains(exclusion.code) { return .Err(.InvalidExclusion) }
+        seen_codes.push(exclusion.code.clone())
+    }
+    match revision.deductible {
+        .Some(money) => {
+            check_money(money)?
+            if money.currency != revision.currency { return .Err(.InvalidMoney) }
+        },
+        .None => {}
+    }
+    match revision.annual_cap {
+        .Some(money) => {
+            check_money(money)?
+            if money.currency != revision.currency { return .Err(.InvalidMoney) }
+        },
+        .None => {}
+    }
+    match revision.per_request_cap {
+        .Some(money) => {
+            check_money(money)?
+            if money.currency != revision.currency { return .Err(.InvalidMoney) }
+        },
+        .None => {}
+    }
+    if revision.annual_cap is .Some(annual) && revision.per_request_cap is .Some(per) {
+        if per.amount_minor > annual.amount_minor { return .Err(.InvalidMoney) }
+    }
+    if revision.requires_evidence_above is .Some(threshold) {
+        if threshold == 0 || threshold > MAX_AMOUNT_MINOR {
+            return .Err(.InvalidMoney)
+        }
+    }
+    evidence_list_valid(revision.evidence_refs)?
+    if revision.prior_revision_id is .Some(prior) {
+        if !stable_id(prior, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+    }
+    if !valid_text(revision.amendment_reason, MAX_REASON_LEN) {
+        return .Err(.InvalidReason)
+    }
+    if !canonical_utc(revision.created_at) {
+        return .Err(.InvalidTimestamp)
+    }
+    .Ok(())
+}
+
+pub fn request_valid(request: ServiceRequest) -> Result<(), ContractError> {
+    if !stable_id(request.request_id, MAX_ID_LEN) ||
+        !stable_id(request.tenant_id, MAX_ID_LEN) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !stable_id(request.customer_id, MAX_ID_LEN) {
+        return .Err(.InvalidCustomer)
+    }
+    if !stable_id(request.asset_id, MAX_ID_LEN) {
+        return .Err(.InvalidAsset)
+    }
+    if !canonical_date(request.service_date) { return .Err(.InvalidDate) }
+    check_money(request.cost)?
+    evidence_list_valid(request.evidence_refs)?
+    if request.manual_review_reason is .Some(reason) {
+        if !valid_text(reason, MAX_REASON_LEN) {
+            return .Err(.InvalidReason)
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Contract book mutations (tenant-scoped, bounded, append-only revisions)
+// ---------------------------------------------------------------------------
+
+pub fn ContractBook.new(tenant_id: str) -> ContractBook {
+    ContractBook {
+        tenant_id: tenant_id.clone(),
+        assets: [],
+        agreements: [],
+        revisions: [],
+        decisions: []
+    }
+}
+
+pub fn agreement_lookup(book: ContractBook, agreement_id: str) -> Option<AgreementRecord> {
+    for agreement in book.agreements {
+        if agreement.id == agreement_id { return .Some(agreement.clone()) }
+    }
+    .None
+}
+
+pub fn revision_lookup(book: ContractBook, revision_id: str) -> Option<AgreementRevision> {
+    for revision in book.revisions {
+        if revision.revision_id == revision_id { return .Some(revision.clone()) }
+    }
+    .None
+}
+
+pub fn revisions_for(book: ContractBook, agreement_id: str) -> Vec<AgreementRevision> {
+    let out: Vec<AgreementRevision> = []
+    for revision in book.revisions {
+        if revision.agreement_id == agreement_id {
+            out.push(revision.clone())
+        }
+    }
+    out
+}
+
+pub fn ContractBook.register_asset(
+    mut book: ContractBook,
+    actor: Actor,
+    asset_id: str
+) -> Result<(), ContractError> {
+    if actor.tenant_id != book.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Manage) { return .Err(.Unauthorized) }
+    if !stable_id(asset_id, MAX_ID_LEN) { return .Err(.InvalidAsset) }
+    if book.assets.contains(asset_id) { return .Err(.DuplicateAsset) }
+    if book.assets.len() >= MAX_ASSET_REGISTRY { return .Err(.AssetLimit) }
+    book.assets.push(asset_id.clone())
+    .Ok(())
+}
+
+priv fn tenant_assets_contain(book: ContractBook, asset_id: str) -> bool {
+    book.assets.contains(asset_id)
+}
+
+priv fn revision_asset_refs_registered(
+    book: ContractBook,
+    revision: AgreementRevision
+) -> bool {
+    if !revision.asset_ids.contains("*") {
+        for asset in revision.asset_ids {
+            if !tenant_assets_contain(book, asset) { return false }
+        }
+    }
+    for asset in revision.excluded_asset_ids {
+        if !tenant_assets_contain(book, asset) { return false }
+    }
+    true
+}
+
+pub fn ContractBook.add_agreement(
+    mut book: ContractBook,
+    actor: Actor,
+    revision: AgreementRevision
+) -> Result<(), ContractError> {
+    if actor.tenant_id != book.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Manage) { return .Err(.Unauthorized) }
+    if revision.tenant_id != book.tenant_id { return .Err(.TenantMismatch) }
+    revision_valid(revision)?
+    if revision.revision_number != 1 { return .Err(.RevisionMismatch) }
+    if revision.prior_revision_id.is_some() { return .Err(.RevisionMismatch) }
+    if agreement_lookup(book, revision.agreement_id) is .Some {
+        return .Err(.DuplicateAgreement)
+    }
+    if revision_lookup(book, revision.revision_id) is .Some {
+        return .Err(.DuplicateRevision)
+    }
+    if book.agreements.len() >= MAX_AGREEMENTS {
+        return .Err(.TooManyAgreements)
+    }
+    if book.revisions.len() >= MAX_REVISIONS {
+        return .Err(.TooManyRevisions)
+    }
+    if !revision_asset_refs_registered(book, revision) {
+        return .Err(.ForeignAsset)
+    }
+    book.revisions.push(revision.clone())
+    book.agreements.push(AgreementRecord {
+        id: revision.agreement_id.clone(),
+        tenant_id: revision.tenant_id.clone(),
+        customer_id: revision.customer_id.clone(),
+        currency: revision.currency.clone(),
+        current_revision_id: revision.revision_id.clone(),
+        current_revision_number: revision.revision_number,
+        created_at: revision.created_at.clone()
+    })
+    .Ok(())
+}
+
+// Adds a new immutable revision. Prior revisions are never rewritten; an
+// amendment cannot begin before the revision it supersedes. The prior revision
+// continues to govern service dates before the new effective date.
+pub fn ContractBook.amend_agreement(
+    mut book: ContractBook,
+    actor: Actor,
+    revision: AgreementRevision
+) -> Result<(), ContractError> {
+    if actor.tenant_id != book.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Manage) { return .Err(.Unauthorized) }
+    if revision.tenant_id != book.tenant_id { return .Err(.TenantMismatch) }
+    revision_valid(revision)?
+    let .Some(agreement) = agreement_lookup(book, revision.agreement_id) else {
+        return .Err(.UnknownAgreement)
+    }
+    if revision.customer_id != agreement.customer_id ||
+        revision.currency != agreement.currency {
+        return .Err(.RevisionMismatch)
+    }
+    if revision.revision_number != agreement.current_revision_number + 1 {
+        return .Err(.RevisionMismatch)
+    }
+    match revision.prior_revision_id {
+        .Some(prior_id) => {
+            if prior_id != agreement.current_revision_id {
+                return .Err(.RevisionMismatch)
+            }
+        },
+        .None => { return .Err(.RevisionMismatch) }
+    }
+    let .Some(prior) = revision_lookup(book, agreement.current_revision_id) else {
+        return .Err(.RevisionMismatch)
+    }
+    if revision.effective_from < prior.effective_from {
+        return .Err(.RetroactiveAmendment)
+    }
+    if revision_lookup(book, revision.revision_id) is .Some {
+        return .Err(.DuplicateRevision)
+    }
+    if book.revisions.len() >= MAX_REVISIONS {
+        return .Err(.TooManyRevisions)
+    }
+    if !revision_asset_refs_registered(book, revision) {
+        return .Err(.ForeignAsset)
+    }
+    book.revisions.push(revision.clone())
+    for i in 0..book.agreements.len() {
+        if book.agreements[i].id == revision.agreement_id {
+            book.agreements[i].current_revision_id = revision.revision_id.clone()
+            book.agreements[i].current_revision_number = revision.revision_number
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic coverage engine
+// ---------------------------------------------------------------------------
+
+priv fn base_billing(request: ServiceRequest, provenance: str) -> BillingProjection {
+    BillingProjection {
+        currency: request.cost.currency.clone(),
+        submitted_minor: request.cost.amount_minor,
+        covered_minor: 0,
+        non_covered_minor: request.cost.amount_minor,
+        deductible_applied_minor: 0,
+        coinsurance_withheld_minor: 0,
+        cap_reduction_minor: 0,
+        remaining_cap_minor: .None,
+        provenance: provenance.clone()
+    }
+}
+
+priv fn citation(clause: str, reference: str, detail: str) -> Citation {
+    Citation { clause: clause.clone(), reference: reference.clone(), detail: detail.clone() }
+}
+
+priv fn build_decision(
+    request: ServiceRequest,
+    outcome: CoverageOutcome,
+    rule_id: str,
+    revision: Option<AgreementRevision>,
+    rationale: str,
+    citations: Vec<Citation>,
+    unknowns: Vec<str>,
+    billing: BillingProjection,
+    review_required: bool,
+    provenance: str
+) -> CoverageDecision {
+    let agreement_id: Option<str> = .None
+    let revision_id: Option<str> = .None
+    let revision_number: Option<u64> = .None
+    let tier: Option<CoverageTier> = .None
+    let sla: Option<SlaTerms> = .None
+    match revision {
+        .Some(rev) => {
+            agreement_id = .Some(rev.agreement_id.clone())
+            revision_id = .Some(rev.revision_id.clone())
+            revision_number = .Some(rev.revision_number)
+            tier = .Some(rev.tier)
+            sla = .Some(rev.sla)
+        },
+        .None => {}
+    }
+    CoverageDecision {
+        request_id: request.request_id.clone(),
+        tenant_id: request.tenant_id.clone(),
+        customer_id: request.customer_id.clone(),
+        asset_id: request.asset_id.clone(),
+        service_date: request.service_date.clone(),
+        category: request.category,
+        outcome,
+        rule_id: rule_id.clone(),
+        rule_revision: RULE_REVISION,
+        agreement_id,
+        revision_id,
+        agreement_revision_number: revision_number,
+        tier,
+        sla,
+        rationale: rationale.clone(),
+        citations: citations.clone(),
+        unknowns: unknowns.clone(),
+        billing: billing.clone(),
+        review_required,
+        override_applied: false,
+        provenance: provenance.clone()
+    }
+}
+
+priv fn simple_no_coverage(
+    request: ServiceRequest,
+    rule_id: str,
+    rationale: str,
+    citations: Vec<Citation>
+) -> CoverageDecision {
+    let billing = base_billing(request, "deterministic_engine_v1")
+    let unknowns: Vec<str> = []
+    build_decision(request, .NotCovered, rule_id, .None, rationale, citations,
+        unknowns, billing, false, "deterministic_engine_v1")
+}
+
+priv fn asset_in_scope(revision: AgreementRevision, asset_id: str) -> bool {
+    if revision.asset_ids.contains("*") { return true }
+    revision.asset_ids.contains(asset_id)
+}
+
+priv fn asset_excluded(revision: AgreementRevision, asset_id: str) -> bool {
+    revision.excluded_asset_ids.contains(asset_id)
+}
+
+priv fn category_excluded(revision: AgreementRevision, category: ServiceCategory) -> Option<Exclusion> {
+    for exclusion in revision.exclusions {
+        if exclusion.category == category {
+            return .Some(exclusion.clone())
+        }
+    }
+    .None
+}
+
+priv fn category_included(revision: AgreementRevision, category: ServiceCategory) -> bool {
+    revision.covered_categories.contains(category)
+}
+
+priv fn remaining_cap_safe(
+    revision: AgreementRevision,
+    usage: UsageSnapshot,
+    request: ServiceRequest
+) -> Option<u64> {
+    let .Some(cap) = revision.annual_cap else { return .None }
+    if usage.currency != request.cost.currency ||
+        cap.currency != request.cost.currency {
+        return .None
+    }
+    if usage.cap_used_minor >= cap.amount_minor {
+        return .Some(0)
+    }
+    .Some(cap.amount_minor - usage.cap_used_minor)
+}
+
+priv fn needs_review_with_revision(
+    request: ServiceRequest,
+    revision: AgreementRevision,
+    usage: UsageSnapshot,
+    rule_id: str,
+    rationale: str,
+    citations: Vec<Citation>,
+    unknowns: Vec<str>
+) -> CoverageDecision {
+    let billing = base_billing(request, "deterministic_engine_v1")
+    billing.remaining_cap_minor = remaining_cap_safe(revision, usage, request)
+    let rev: Option<AgreementRevision> = .Some(revision.clone())
+    build_decision(request, .NeedsReview, rule_id, rev, rationale, citations,
+        unknowns, billing, true, "deterministic_engine_v1")
+}
+
+// Evaluate one explicitly selected agreement revision against a request and
+// usage snapshot. Deterministic and side-effect free.
+pub fn evaluate_revision(
+    revision: AgreementRevision,
+    request: ServiceRequest,
+    usage: UsageSnapshot
+) -> Result<CoverageDecision, ContractError> {
+    revision_valid(revision)?
+    request_valid(request)?
+    if !usage_valid(usage) { return .Err(.InvalidUsage) }
+    if revision.tenant_id != request.tenant_id {
+        return .Err(.CrossTenantDenied)
+    }
+    let rev_ref: Option<AgreementRevision> = .Some(revision.clone())
+    if request.customer_id != revision.customer_id {
+        let citations: Vec<Citation> = [citation("customer_scope", revision.revision_id, "customer is outside the agreement scope")]
+        let billing = base_billing(request, "deterministic_engine_v1")
+        let unknowns: Vec<str> = []
+        return .Ok(build_decision(request, .NotCovered, "coverage.not_covered.customer_scope",
+            rev_ref, "Customer is not the customer named on the agreement.", citations,
+            unknowns, billing, false, "deterministic_engine_v1"))
+    }
+    if request.service_date < revision.effective_from {
+        let citations: Vec<Citation> = [citation("effective_dates", revision.revision_id, "service date precedes effective_from")]
+        let billing = base_billing(request, "deterministic_engine_v1")
+        let unknowns: Vec<str> = []
+        return .Ok(build_decision(request, .NotCovered, "coverage.not_covered.not_yet_effective",
+            rev_ref, "Agreement revision is not yet effective on the service date.", citations,
+            unknowns, billing, false, "deterministic_engine_v1"))
+    }
+    if revision.effective_to is .Some(to) {
+        if request.service_date > to {
+            let citations: Vec<Citation> = [citation("effective_dates", revision.revision_id, "service date follows effective_to")]
+            let billing = base_billing(request, "deterministic_engine_v1")
+            let unknowns: Vec<str> = []
+            return .Ok(build_decision(request, .NotCovered, "coverage.not_covered.expired",
+                rev_ref, "Agreement revision expired before the service date.", citations,
+                unknowns, billing, false, "deterministic_engine_v1"))
+        }
+    }
+    if !asset_in_scope(revision, request.asset_id) {
+        let citations: Vec<Citation> = [citation("asset_scope", revision.revision_id, "asset is outside covered asset scope")]
+        let billing = base_billing(request, "deterministic_engine_v1")
+        let unknowns: Vec<str> = []
+        return .Ok(build_decision(request, .NotCovered, "coverage.not_covered.asset_not_covered",
+            rev_ref, "Asset is not listed in the agreement asset scope.", citations,
+            unknowns, billing, false, "deterministic_engine_v1"))
+    }
+    if request.manual_review_reason is .Some(_) {
+        let citations: Vec<Citation> = [citation("manual_review", revision.revision_id, "manual exception requested")]
+        let unknowns: Vec<str> = ["manual_review_requested"]
+        return .Ok(needs_review_with_revision(request, revision, usage,
+            "coverage.needs_review.manual_exception",
+            "Manual review was requested before applying agreement terms.", citations, unknowns))
+    }
+    if asset_excluded(revision, request.asset_id) {
+        let citations: Vec<Citation> = [citation("asset_exclusion", revision.revision_id, "asset is listed as excluded")]
+        let billing = base_billing(request, "deterministic_engine_v1")
+        let billing_with_cap = billing.clone()
+        billing_with_cap.remaining_cap_minor = remaining_cap_safe(revision, usage, request)
+        let unknowns: Vec<str> = []
+        return .Ok(build_decision(request, .NotCovered, "coverage.not_covered.asset_excluded",
+            rev_ref, "Asset is explicitly excluded by the agreement.", citations,
+            unknowns, billing_with_cap, false, "deterministic_engine_v1"))
+    }
+    match category_excluded(revision, request.category) {
+        .Some(exclusion) => {
+            let citations: Vec<Citation> = [citation("exclusion", revision.revision_id, exclusion.citation)]
+            let billing = base_billing(request, "deterministic_engine_v1")
+            billing.remaining_cap_minor = remaining_cap_safe(revision, usage, request)
+            let unknowns: Vec<str> = []
+            return .Ok(build_decision(request, .NotCovered, "coverage.not_covered.excluded_category",
+                rev_ref, "Service category is excluded by the agreement.", citations,
+                unknowns, billing, false, "deterministic_engine_v1"))
+        },
+        .None => {}
+    }
+    if !category_included(revision, request.category) {
+        let citations: Vec<Citation> = [citation("covered_categories", revision.revision_id, "category is not included by the agreement tier terms")]
+        let billing = base_billing(request, "deterministic_engine_v1")
+        billing.remaining_cap_minor = remaining_cap_safe(revision, usage, request)
+        let unknowns: Vec<str> = []
+        return .Ok(build_decision(request, .NotCovered, "coverage.not_covered.category_not_included",
+            rev_ref, "Service category is not included in the agreement coverage terms.", citations,
+            unknowns, billing, false, "deterministic_engine_v1"))
+    }
+    if request.cost.currency != revision.currency {
+        let citations: Vec<Citation> = [citation("billing_currency", revision.revision_id, "request currency differs from agreement currency")]
+        let unknowns: Vec<str> = ["currency_conversion_required"]
+        return .Ok(needs_review_with_revision(request, revision, usage,
+            "coverage.needs_review.currency_mismatch",
+            "Request currency does not match the agreement currency; conversion needs review.",
+            citations, unknowns))
+    }
+    if usage.currency != request.cost.currency {
+        let citations: Vec<Citation> = [citation("usage_currency", revision.revision_id, "usage currency differs from request currency")]
+        let unknowns: Vec<str> = ["usage_currency_mismatch"]
+        return .Ok(needs_review_with_revision(request, revision, usage,
+            "coverage.needs_review.usage_currency_mismatch",
+            "Usage accumulator currency does not match the request currency.",
+            citations, unknowns))
+    }
+    if revision.requires_evidence_above is .Some(threshold) {
+        if request.cost.amount_minor > threshold && request.evidence_refs.is_empty() {
+            let citations: Vec<Citation> = [citation("evidence_requirement", revision.revision_id, "evidence required above threshold")]
+            let unknowns: Vec<str> = ["missing_evidence"]
+            return .Ok(needs_review_with_revision(request, revision, usage,
+                "coverage.needs_review.missing_evidence",
+                "Evidence is required above the configured threshold and was not supplied.",
+                citations, unknowns))
+        }
+    }
+    match revision.annual_cap {
+        .Some(cap) => {
+            if usage.cap_used_minor > cap.amount_minor {
+                let citations: Vec<Citation> = [citation("annual_cap", revision.revision_id, "usage exceeds annual cap")]
+                let unknowns: Vec<str> = ["usage_exceeds_annual_cap"]
+                return .Ok(needs_review_with_revision(request, revision, usage,
+                    "coverage.needs_review.usage_inconsistent",
+                    "Recorded usage exceeds the annual cap; review accumulator state.",
+                    citations, unknowns))
+            }
+        },
+        .None => {}
+    }
+    match revision.deductible {
+        .Some(deductible) => {
+            if usage.deductible_met_minor > deductible.amount_minor {
+                let citations: Vec<Citation> = [citation("deductible", revision.revision_id, "usage exceeds deductible")]
+                let unknowns: Vec<str> = ["usage_exceeds_deductible"]
+                return .Ok(needs_review_with_revision(request, revision, usage,
+                    "coverage.needs_review.usage_inconsistent",
+                    "Recorded deductible met exceeds the agreement deductible; review accumulator state.",
+                    citations, unknowns))
+            }
+        },
+        .None => {}
+    }
+
+    let cap_remaining = remaining_cap_safe(revision, usage, request)
+    if cap_remaining is .Some(0) {
+        let citations: Vec<Citation> = [citation("annual_cap", revision.revision_id, "annual cap exhausted")]
+        let billing = base_billing(request, "deterministic_engine_v1")
+        billing.remaining_cap_minor = .Some(0)
+        let unknowns: Vec<str> = []
+        return .Ok(build_decision(request, .NotCovered, "coverage.not_covered.annual_cap_exhausted",
+            rev_ref, "Annual coverage cap is exhausted for this agreement.", citations,
+            unknowns, billing, false, "deterministic_engine_v1"))
+    }
+
+    let cost = request.cost.amount_minor
+    let deductible_limit: u64 = match revision.deductible {
+        .Some(d) => d.amount_minor,
+        .None => 0
+    }
+    let deductible_remaining = if usage.deductible_met_minor >= deductible_limit {
+        0
+    } else {
+        deductible_limit - usage.deductible_met_minor
+    }
+    let deductible_applied = if cost < deductible_remaining {
+        cost
+    } else {
+        deductible_remaining
+    }
+    let eligible = cost - deductible_applied
+    let percent_bp = tier_percent_bp(revision.tier)
+    let whole = eligible / 10000
+    let remainder = eligible % 10000
+    let coinsurance_covered = whole * percent_bp + (remainder * percent_bp) / 10000
+    let coinsurance_withheld = eligible - coinsurance_covered
+    let per_request_limit: u64 = match revision.per_request_cap {
+        .Some(cap) => cap.amount_minor,
+        .None => coinsurance_covered
+    }
+    let covered = coinsurance_covered
+    if covered > per_request_limit { covered = per_request_limit }
+    if cap_remaining is .Some(available) {
+        if covered > available { covered = available }
+    }
+    let cap_reduction = coinsurance_covered - covered
+    let remaining_after: Option<u64> = if cap_remaining is .Some(available) {
+        .Some(available - covered)
+    } else {
+        .None
+    }
+    let billing = BillingProjection {
+        currency: request.cost.currency.clone(),
+        submitted_minor: cost,
+        covered_minor: covered,
+        non_covered_minor: cost - covered,
+        deductible_applied_minor: deductible_applied,
+        coinsurance_withheld_minor: coinsurance_withheld,
+        cap_reduction_minor: cap_reduction,
+        remaining_cap_minor: remaining_after,
+        provenance: "deterministic_engine_v1"
+    }
+    let citations: Vec<Citation> = [
+        citation("agreement_terms", revision.revision_id, "selected agreement revision"),
+        citation("coverage_tier", revision.revision_id, tier_wire(revision.tier)),
+        citation("sla_terms", revision.revision_id, "response and resolution targets apply")
+    ]
+    let unknowns: Vec<str> = []
+    if covered == cost {
+        return .Ok(build_decision(request, .Covered, "coverage.covered",
+            rev_ref, "Service is covered by the selected agreement revision.", citations,
+            unknowns, billing, false, "deterministic_engine_v1"))
+    }
+    .Ok(build_decision(request, .PartiallyCovered, "coverage.partially_covered",
+        rev_ref, "Service is covered with deductible, coinsurance or cap sharing applied.",
+        citations, unknowns, billing, false, "deterministic_engine_v1"))
+}
+
+priv fn latest_revision_asof(
+    book: ContractBook,
+    agreement_id: str,
+    service_date: str
+) -> Option<AgreementRevision> {
+    let latest: Option<AgreementRevision> = .None
+    for revision in book.revisions {
+        if revision.agreement_id != agreement_id { continue }
+        if revision.effective_from > service_date { continue }
+        match latest {
+            .Some(current) => {
+                if revision.revision_number > current.revision_number {
+                    latest = .Some(revision.clone())
+                }
+            },
+            .None => { latest = .Some(revision.clone()) }
+        }
+    }
+    latest
+}
+
+priv fn earliest_future_revision(
+    book: ContractBook,
+    agreement_id: str,
+    service_date: str
+) -> Option<AgreementRevision> {
+    let future: Option<AgreementRevision> = .None
+    for revision in book.revisions {
+        if revision.agreement_id != agreement_id { continue }
+        if revision.effective_from <= service_date { continue }
+        match future {
+            .Some(current) => {
+                if revision.effective_from < current.effective_from ||
+                    (revision.effective_from == current.effective_from &&
+                        revision.revision_number < current.revision_number) {
+                    future = .Some(revision.clone())
+                }
+            },
+            .None => { future = .Some(revision.clone()) }
+        }
+    }
+    future
+}
+
+// Pure coverage decision from book state, actor, request and explicit usage.
+// The book is read-only here; use record_decision to append audit history.
+pub fn decide(
+    book: ContractBook,
+    actor: Actor,
+    request: ServiceRequest,
+    usage: UsageSnapshot
+) -> Result<CoverageDecision, ContractError> {
+    if actor.tenant_id != book.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Read) { return .Err(.Unauthorized) }
+    if request.tenant_id != book.tenant_id { return .Err(.CrossTenantDenied) }
+    request_valid(request)?
+    if !usage_valid(usage) { return .Err(.InvalidUsage) }
+    if !tenant_assets_contain(book, request.asset_id) {
+        return .Err(.ForeignAsset)
+    }
+
+    let active: Vec<AgreementRevision> = []
+    let future: Vec<AgreementRevision> = []
+    let expired: Vec<AgreementRevision> = []
+    let customer_has_agreement = false
+    let asset_scope_seen = false
+
+    for agreement in book.agreements {
+        if agreement.tenant_id != book.tenant_id { continue }
+        let customer_match = agreement.customer_id == request.customer_id
+        let latest = latest_revision_asof(book, agreement.id, request.service_date)
+        let future_rev = earliest_future_revision(book, agreement.id, request.service_date)
+        match latest {
+            .Some(revision) => {
+                if !customer_match { continue }
+                customer_has_agreement = true
+                if !asset_in_scope(revision, request.asset_id) { continue }
+                asset_scope_seen = true
+                if revision.effective_to is .Some(to) && request.service_date > to {
+                    expired.push(revision.clone())
+                } else {
+                    active.push(revision.clone())
+                }
+            },
+            .None => {
+                if !customer_match { continue }
+                customer_has_agreement = true
+                match future_rev {
+                    .Some(revision) => {
+                        if asset_in_scope(revision, request.asset_id) {
+                            asset_scope_seen = true
+                            future.push(revision.clone())
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        }
+    }
+
+    if active.is_empty() {
+        if !future.is_empty() && !expired.is_empty() {
+            let citations: Vec<Citation> = [
+                citation("effective_dates", future[0].revision_id.clone(), "future revision exists"),
+                citation("effective_dates", expired[0].revision_id.clone(), "expired revision exists")
+            ]
+            return .Ok(simple_no_coverage(request, "coverage.not_covered.no_active_agreement",
+                "Agreement revisions exist but none is effective on the service date.",
+                citations))
+        }
+        if !future.is_empty() {
+            let citations: Vec<Citation> = [citation("effective_dates", future[0].revision_id.clone(), "agreement begins after service date")]
+            return .Ok(simple_no_coverage(request, "coverage.not_covered.not_yet_effective",
+                "The agreement is not yet effective on the service date.", citations))
+        }
+        if !expired.is_empty() {
+            let citations: Vec<Citation> = [citation("effective_dates", expired[0].revision_id.clone(), "agreement ended before service date")]
+            return .Ok(simple_no_coverage(request, "coverage.not_covered.expired",
+                "The agreement expired before the service date.", citations))
+        }
+        if customer_has_agreement && !asset_scope_seen {
+            let citations: Vec<Citation> = []
+            return .Ok(simple_no_coverage(request, "coverage.not_covered.asset_not_covered",
+                "No agreement for this customer lists the asset in scope.", citations))
+        }
+        let citations: Vec<Citation> = []
+        return .Ok(simple_no_coverage(request, "coverage.not_covered.no_contract",
+            "No agreement covers this customer and asset on the service date.", citations))
+    }
+
+    // Explicit precedence: highest priority, then latest effective_from. If two
+    // different agreements tie on both, the overlap is ambiguous and requires
+    // review rather than an implicit lexical winner.
+    let best_priority: u64 = 0
+    let have_priority = false
+    for revision in active {
+        if !have_priority || revision.priority > best_priority {
+            best_priority = revision.priority
+            have_priority = true
+        }
+    }
+    let best_from = ""
+    let have_from = false
+    for revision in active {
+        if revision.priority != best_priority { continue }
+        if !have_from || revision.effective_from > best_from {
+            best_from = revision.effective_from.clone()
+            have_from = true
+        }
+    }
+    let top: Vec<AgreementRevision> = []
+    for revision in active {
+        if revision.priority == best_priority &&
+            revision.effective_from == best_from {
+            top.push(revision.clone())
+        }
+    }
+    if top.len() > 1 {
+        let citations: Vec<Citation> = []
+        for revision in top {
+            citations.push(citation("overlap", revision.revision_id,
+                "multiple agreements share precedence and effective date"))
+        }
+        let billing = base_billing(request, "deterministic_engine_v1")
+        let unknowns: Vec<str> = ["ambiguous_overlap"]
+        let none_rev: Option<AgreementRevision> = .None
+        return .Ok(build_decision(request, .NeedsReview,
+            "coverage.needs_review.ambiguous_overlap", none_rev,
+            "Multiple agreements with equal precedence and effective date overlap; manual review is required.",
+            citations, unknowns, billing, true, "deterministic_engine_v1"))
+    }
+    evaluate_revision(top[0].clone(), request, usage)
+}
+
+// ---------------------------------------------------------------------------
+// Decision audit history and manual override approval
+// ---------------------------------------------------------------------------
+
+pub fn record_decision(
+    mut book: ContractBook,
+    actor: Actor,
+    request: ServiceRequest,
+    usage: UsageSnapshot,
+    recorded_at: str
+) -> Result<DecisionRecord, ContractError> {
+    if actor.tenant_id != book.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Review) { return .Err(.Unauthorized) }
+    if !canonical_utc(recorded_at) { return .Err(.InvalidTimestamp) }
+    if book.decisions.len() >= MAX_DECISIONS { return .Err(.DecisionLimit) }
+    for existing in book.decisions {
+        if existing.request_id == request.request_id &&
+            existing.kind == .Decision {
+            return .Err(.DuplicateRequest)
+        }
+    }
+    let decision = decide(book, actor, request, usage)?
+    let sequence = book.decisions.len() + 1
+    let record = DecisionRecord {
+        sequence,
+        kind: .Decision,
+        request_id: request.request_id.clone(),
+        decision,
+        actor_id: actor.id.clone(),
+        recorded_at: recorded_at.clone(),
+        approval_reason: .None,
+        override_evidence: .None,
+        supersedes: .None
+    }
+    book.decisions.push(record.clone())
+    .Ok(record)
+}
+
+pub fn decision_history(book: ContractBook, request_id: str) -> Vec<DecisionRecord> {
+    let out: Vec<DecisionRecord> = []
+    for record in book.decisions {
+        if record.request_id == request_id {
+            out.push(record.clone())
+        }
+    }
+    out
+}
+
+pub fn latest_decision_record(book: ContractBook, request_id: str) -> Option<DecisionRecord> {
+    let latest: Option<DecisionRecord> = .None
+    for record in book.decisions {
+        if record.request_id == request_id {
+            match latest {
+                .Some(current) => {
+                    if record.sequence > current.sequence {
+                        latest = .Some(record.clone())
+                    }
+                },
+                .None => { latest = .Some(record.clone()) }
+            }
+        }
+    }
+    latest
+}
+
+pub fn override_decision(
+    mut book: ContractBook,
+    actor: Actor,
+    request_id: str,
+    outcome: CoverageOutcome,
+    approved_covered_minor: u64,
+    reason: str,
+    evidence: EvidenceRef,
+    recorded_at: str
+) -> Result<DecisionRecord, ContractError> {
+    if actor.tenant_id != book.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Override) { return .Err(.Unauthorized) }
+    if !stable_id(request_id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+    if !canonical_utc(recorded_at) { return .Err(.InvalidTimestamp) }
+    if !valid_text(reason, MAX_REASON_LEN) {
+        return .Err(.ManualOverrideReasonRequired)
+    }
+    if !evidence_valid(evidence) { return .Err(.InvalidEvidence) }
+    if outcome == .NeedsReview { return .Err(.InvalidOverride) }
+    if book.decisions.len() >= MAX_DECISIONS { return .Err(.DecisionLimit) }
+
+    let .Some(original) = latest_decision_record(book, request_id) else {
+        return .Err(.UnknownDecision)
+    }
+    // Manual overrides resolve an unresolved deterministic review decision;
+    // already finalized decisions remain immutable in history.
+    for record in book.decisions {
+        if record.request_id == request_id && record.kind == .Override {
+            return .Err(.AlreadyOverridden)
+        }
+    }
+    if original.decision.outcome != .NeedsReview {
+        return .Err(.OverrideNotAllowed)
+    }
+    let submitted = original.decision.billing.submitted_minor
+    let valid_amount = match outcome {
+        .Covered => approved_covered_minor == submitted,
+        .PartiallyCovered => approved_covered_minor > 0 &&
+            approved_covered_minor < submitted,
+        .NotCovered => approved_covered_minor == 0,
+        .NeedsReview => false
+    }
+    if !valid_amount { return .Err(.OverrideAmountInvalid) }
+
+    let adjusted = original.decision.clone()
+    adjusted.outcome = outcome
+    adjusted.rule_id = "manual_override"
+    adjusted.rationale = "Approved manual exception with recorded reason and evidence."
+    adjusted.unknowns = []
+    adjusted.citations.push(citation("manual_override", evidence.id,
+        "approved exception"))
+    adjusted.billing.covered_minor = approved_covered_minor
+    adjusted.billing.non_covered_minor = submitted - approved_covered_minor
+    adjusted.billing.deductible_applied_minor = 0
+    adjusted.billing.coinsurance_withheld_minor = 0
+    adjusted.billing.cap_reduction_minor = submitted - approved_covered_minor
+    adjusted.billing.provenance = "manual_override"
+    adjusted.review_required = false
+    adjusted.override_applied = true
+    adjusted.provenance = "manual_override"
+
+    let sequence = book.decisions.len() + 1
+    let record = DecisionRecord {
+        sequence,
+        kind: .Override,
+        request_id: request_id.clone(),
+        decision: adjusted,
+        actor_id: actor.id.clone(),
+        recorded_at: recorded_at.clone(),
+        approval_reason: .Some(reason.clone()),
+        override_evidence: .Some(evidence.clone()),
+        supersedes: .Some(original.sequence)
+    }
+    book.decisions.push(record.clone())
+    .Ok(record)
+}

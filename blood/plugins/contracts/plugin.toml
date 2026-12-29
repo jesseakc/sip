@@ -1,0 +1,9 @@
+id = "sip-contracts"
+name = "SIP Contracts"
+version = "0.1.0"
+sip_version = "0.1.0"
+plugin_type = "functional"
+enabled_by_default = false
+permissions = ["contract:read"]
+capabilities = ["sip_contracts_get"]
+dependencies = []

@@ -1,0 +1,1108 @@
+namespace contracts
+
+priv fn ts() -> str { "2026-03-01T09:00:00Z" }
+
+priv fn usd(minor: u64) -> Money {
+    Money { amount_minor: minor, currency: "USD" }
+}
+
+priv fn aud(minor: u64) -> Money {
+    Money { amount_minor: minor, currency: "AUD" }
+}
+
+priv fn ev_ref(id: str) -> EvidenceRef {
+    EvidenceRef {
+        id: id.clone(),
+        document_reference: "doc://contracts/EV1",
+        sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        provenance: "manual_upload"
+    }
+}
+
+priv fn viewer_north() -> Actor {
+    Actor { id: "viewer-1", tenant_id: "north", role: .Viewer }
+}
+
+priv fn reviewer_north() -> Actor {
+    Actor { id: "reviewer-1", tenant_id: "north", role: .Reviewer }
+}
+
+priv fn approver_north() -> Actor {
+    Actor { id: "approver-1", tenant_id: "north", role: .Approver }
+}
+
+priv fn approver_south() -> Actor {
+    Actor { id: "approver-2", tenant_id: "south", role: .Approver }
+}
+
+priv fn reviewer_south() -> Actor {
+    Actor { id: "reviewer-2", tenant_id: "south", role: .Reviewer }
+}
+
+priv fn base_sla() -> SlaTerms {
+    SlaTerms {
+        response_hours: 4,
+        resolution_hours: 24,
+        after_hours_response_hours: 2
+    }
+}
+
+priv fn base_rev() -> AgreementRevision {
+    AgreementRevision {
+        revision_id: "C1-R1",
+        agreement_id: "C1",
+        tenant_id: "north",
+        revision_number: 1,
+        effective_from: "2026-01-01",
+        effective_to: .Some("2026-12-31"),
+        customer_id: "CUST-N",
+        asset_ids: ["A1", "A2"],
+        excluded_asset_ids: ["A2"],
+        tier: .Standard,
+        covered_categories: [.Labor, .Parts, .Travel, .AfterHours, .Diagnostic],
+        sla: base_sla(),
+        exclusions: [
+            Exclusion {
+                category: .Travel,
+                code: "TRAVEL_EXCLUDED",
+                citation: "agreement clause 5.2 travel exclusion"
+            }
+        ],
+        deductible: .Some(usd(10000)),
+        annual_cap: .Some(usd(500000)),
+        per_request_cap: .Some(usd(250000)),
+        requires_evidence_above: .None,
+        evidence_refs: [ev_ref("EV1")],
+        currency: "USD",
+        priority: 10,
+        prior_revision_id: .None,
+        amendment_reason: "initial agreement",
+        created_at: ts()
+    }
+}
+
+priv fn base_request() -> ServiceRequest {
+    ServiceRequest {
+        request_id: "R1",
+        tenant_id: "north",
+        customer_id: "CUST-N",
+        asset_id: "A1",
+        service_date: "2026-06-15",
+        category: .Labor,
+        cost: usd(20000),
+        evidence_refs: [],
+        manual_review_reason: .None
+    }
+}
+
+priv fn base_usage() -> UsageSnapshot {
+    UsageSnapshot {
+        currency: "USD",
+        cap_used_minor: 0,
+        deductible_met_minor: 0
+    }
+}
+
+priv fn seed_book(rev: AgreementRevision) -> ContractBook {
+    let book = ContractBook.new("north")
+    match book.register_asset(approver_north(), "A1") {
+        .Ok(()) => {},
+        .Err(_) => { assert false }
+    }
+    match book.register_asset(approver_north(), "A2") {
+        .Ok(()) => {},
+        .Err(_) => { assert false }
+    }
+    match book.add_agreement(approver_north(), rev) {
+        .Ok(()) => {},
+        .Err(_) => { assert false }
+    }
+    book
+}
+
+priv fn empty_north_book() -> ContractBook {
+    let book = ContractBook.new("north")
+    match book.register_asset(approver_north(), "A1") {
+        .Ok(()) => {},
+        .Err(_) => { assert false }
+    }
+    match book.register_asset(approver_north(), "A2") {
+        .Ok(()) => {},
+        .Err(_) => { assert false }
+    }
+    book
+}
+
+priv fn dummy_decision() -> CoverageDecision {
+    CoverageDecision {
+        request_id: "", tenant_id: "", customer_id: "", asset_id: "",
+        service_date: "", category: .Other, outcome: .NotCovered,
+        rule_id: "", rule_revision: 0, agreement_id: .None, revision_id: .None,
+        agreement_revision_number: .None, tier: .None, sla: .None,
+        rationale: "", citations: [], unknowns: [],
+        billing: BillingProjection {
+            currency: "", submitted_minor: 0, covered_minor: 0,
+            non_covered_minor: 0, deductible_applied_minor: 0,
+            coinsurance_withheld_minor: 0, cap_reduction_minor: 0,
+            remaining_cap_minor: .None, provenance: ""
+        },
+        review_required: false, override_applied: false, provenance: ""
+    }
+}
+
+priv fn decide_ok(book: ContractBook, request: ServiceRequest, usage: UsageSnapshot) -> CoverageDecision {
+    match decide(book, reviewer_north(), request, usage) {
+        .Ok(decision) => decision,
+        .Err(_) => {
+            assert false
+            dummy_decision()
+        }
+    }
+}
+
+priv fn decide_err(book: ContractBook, request: ServiceRequest, usage: UsageSnapshot) -> ContractError {
+    match decide(book, reviewer_north(), request, usage) {
+        .Ok(_) => {
+            assert false
+            .InvalidRequest
+        },
+        .Err(error) => error
+    }
+}
+
+test "compiled manifest binding telemetry conformance and north south fixture" {
+    let binding = binding()
+    assert binding.expected.id == "sip-contracts"
+    assert binding.expected.version == "0.1.0"
+    assert binding.expected.sip_version == "0.1.0"
+    assert binding.expected.plugin_type == "functional"
+    assert !binding.expected.enabled_by_default
+    assert binding.expected.permissions == ["contract:read"]
+    assert binding.expected.capabilities == ["sip_contracts_get"]
+    assert binding.expected.dependencies.is_empty()
+    let report = sdk.check_conformance(binding)
+    assert sdk.report_ok(report)
+
+    assert find("north", "C1") is .Some
+    assert find("south", "C1") is .Some
+    assert find("unknown", "C1").is_none()
+    assert find("north", "C2").is_none()
+    let north = find("north", "C1") ?? ""
+    let south = find("south", "C1") ?? ""
+    assert north != south
+    assert north.contains("\"schema_version\":1")
+    assert north.contains("\"id\":\"C1\"")
+    assert north.contains("\"revision_id\":\"C1-R1\"")
+    assert north.contains("\"currency\":\"USD\"")
+    assert north.contains("\"deductible_minor\":10000")
+    assert north.contains("\"covered_minor\":8000")
+    assert north.contains("\"remaining_cap_minor\":392000")
+    assert north.contains("\"outcome\":\"partially_covered\"")
+    assert south.contains("\"currency\":\"AUD\"")
+    assert south.contains("\"covered_minor\":7000")
+    assert south.contains("\"remaining_cap_minor\":193000")
+    assert north == (find("north", "C1") ?? "different")
+}
+
+test "fixtures reproduce engine decisions and SLA response targets" {
+    let north_rev = AgreementRevision {
+        revision_id: "C1-R1", agreement_id: "C1", tenant_id: "north",
+        revision_number: 1, effective_from: "2026-01-01",
+        effective_to: .Some("2026-12-31"), customer_id: "CUST-N1",
+        asset_ids: ["A1"], excluded_asset_ids: ["A2"], tier: .Standard,
+        covered_categories: [.Labor, .Parts, .Travel, .AfterHours, .Diagnostic],
+        sla: SlaTerms {
+            response_hours: 4, resolution_hours: 24,
+            after_hours_response_hours: 2
+        },
+        exclusions: [
+            Exclusion {
+                category: .Travel, code: "TRAVEL_EXCLUDED",
+                citation: "agreement clause 5.2 travel exclusion"
+            }
+        ],
+        deductible: .Some(usd(10000)),
+        annual_cap: .Some(usd(500000)),
+        per_request_cap: .Some(usd(250000)),
+        requires_evidence_above: .None,
+        evidence_refs: [ev_ref("EV1")],
+        currency: "USD", priority: 10, prior_revision_id: .None,
+        amendment_reason: "initial fixture agreement", created_at: ts()
+    }
+    let north_book = ContractBook.new("north")
+    match north_book.register_asset(approver_north(), "A1") {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    match north_book.register_asset(approver_north(), "A2") {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    match north_book.add_agreement(approver_north(), north_rev) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let north_req = ServiceRequest {
+        request_id: "CR-N1", tenant_id: "north", customer_id: "CUST-N1",
+        asset_id: "A1", service_date: "2026-06-15", category: .Labor,
+        cost: usd(20000), evidence_refs: [], manual_review_reason: .None
+    }
+    let north_usage = UsageSnapshot {
+        currency: "USD", cap_used_minor: 100000, deductible_met_minor: 0
+    }
+    let north = decide_ok(north_book, north_req, north_usage)
+    assert north.outcome == .PartiallyCovered
+    assert north.rule_id == "coverage.partially_covered"
+    assert north.rule_revision == 1
+    assert north.billing.currency == "USD"
+    assert north.billing.covered_minor == 8000
+    assert north.billing.non_covered_minor == 12000
+    assert north.billing.deductible_applied_minor == 10000
+    assert north.billing.coinsurance_withheld_minor == 2000
+    assert north.billing.remaining_cap_minor == .Some(392000)
+    assert north.billing.provenance == "deterministic_engine_v1"
+    assert north.sla == .Some(base_sla())
+    assert response_target_hours(base_sla(), .Labor) == 4
+    assert response_target_hours(base_sla(), .AfterHours) == 2
+
+    let south_rev = AgreementRevision {
+        revision_id: "C1-R1", agreement_id: "C1", tenant_id: "south",
+        revision_number: 1, effective_from: "2026-02-01",
+        effective_to: .Some("2027-01-31"), customer_id: "CUST-S1",
+        asset_ids: ["S-A1"], excluded_asset_ids: ["S-A2"], tier: .Essential,
+        covered_categories: [.Labor, .Parts, .Travel, .AfterHours, .Diagnostic],
+        sla: SlaTerms {
+            response_hours: 8, resolution_hours: 48,
+            after_hours_response_hours: 4
+        },
+        exclusions: [
+            Exclusion {
+                category: .Travel, code: "TRAVEL_EXCLUDED",
+                citation: "south agreement clause 5.2 travel exclusion"
+            }
+        ],
+        deductible: .Some(aud(5000)),
+        annual_cap: .Some(aud(200000)),
+        per_request_cap: .Some(aud(100000)),
+        requires_evidence_above: .None,
+        evidence_refs: [ev_ref("EV1")],
+        currency: "AUD", priority: 5, prior_revision_id: .None,
+        amendment_reason: "initial south fixture agreement", created_at: ts()
+    }
+    let south_book = ContractBook.new("south")
+    match south_book.register_asset(approver_south(), "S-A1") {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    match south_book.register_asset(approver_south(), "S-A2") {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    match south_book.add_agreement(approver_south(), south_rev) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let south_req = ServiceRequest {
+        request_id: "CR-S1", tenant_id: "south", customer_id: "CUST-S1",
+        asset_id: "S-A1", service_date: "2026-07-10", category: .Parts,
+        cost: aud(15000), evidence_refs: [], manual_review_reason: .None
+    }
+    let south_usage = UsageSnapshot {
+        currency: "AUD", cap_used_minor: 0, deductible_met_minor: 0
+    }
+    let south = match decide(south_book, reviewer_south(), south_req, south_usage) {
+        .Ok(decision) => decision,
+        .Err(_) => { assert false; north.clone() }
+    }
+    assert south.outcome == .PartiallyCovered
+    assert south.billing.currency == "AUD"
+    assert south.billing.covered_minor == 7000
+    assert south.billing.non_covered_minor == 8000
+    assert south.billing.deductible_applied_minor == 5000
+    assert south.billing.coinsurance_withheld_minor == 3000
+    assert south.billing.remaining_cap_minor == .Some(193000)
+}
+
+test "agreement validation, tenant-local identifiers and asset registration" {
+    let book = ContractBook.new("north")
+    // Cross-tenant actor and mismatched record tenant fail closed.
+    assert book.register_asset(approver_south(), "A1") == .Err(.CrossTenantDenied)
+    assert book.register_asset(viewer_north(), "A1") == .Err(.Unauthorized)
+    match book.register_asset(approver_north(), "A1") {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    assert book.register_asset(approver_north(), "A1") == .Err(.DuplicateAsset)
+    match book.register_asset(approver_north(), "A2") {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let foreign_actor = Actor { id: "x", tenant_id: "south", role: .Approver }
+    assert book.add_agreement(foreign_actor, base_rev()) == .Err(.CrossTenantDenied)
+
+    let wrong_tenant = base_rev()
+    wrong_tenant.tenant_id = "south"
+    assert book.add_agreement(approver_north(), wrong_tenant) == .Err(.TenantMismatch)
+
+    let unregistered = base_rev()
+    unregistered.asset_ids = ["A9"]
+    unregistered.excluded_asset_ids = []
+    assert book.add_agreement(approver_north(), unregistered) == .Err(.ForeignAsset)
+
+    let wrong_number = base_rev()
+    wrong_number.revision_number = 2
+    assert book.add_agreement(approver_north(), wrong_number) == .Err(.RevisionMismatch)
+
+    let with_prior = base_rev()
+    with_prior.prior_revision_id = .Some("OLD-R1")
+    assert book.add_agreement(approver_north(), with_prior) == .Err(.RevisionMismatch)
+
+    match book.add_agreement(approver_north(), base_rev()) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    assert book.add_agreement(approver_north(), base_rev()) == .Err(.DuplicateAgreement)
+    assert agreement_lookup(book, "C1") is .Some
+    assert agreement_lookup(book, "C9").is_none()
+    assert revisions_for(book, "C1").len() == 1
+
+    // The same local identifier is independent in another tenant.
+    let south = ContractBook.new("south")
+    match south.register_asset(approver_south(), "S-A1") {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let south_rev = base_rev()
+    south_rev.tenant_id = "south"
+    south_rev.customer_id = "CUST-S"
+    south_rev.asset_ids = ["S-A1"]
+    south_rev.excluded_asset_ids = []
+    match south.add_agreement(approver_south(), south_rev) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    assert agreement_lookup(south, "C1") is .Some
+    let south_agreement = agreement_lookup(south, "C1") ?? AgreementRecord {
+        id: "", tenant_id: "", customer_id: "", currency: "",
+        current_revision_id: "", current_revision_number: 0, created_at: ""
+    }
+    assert south_agreement.id == "C1"
+    assert south_agreement.tenant_id == "south"
+    assert south_agreement.customer_id == "CUST-S"
+
+    // Invalid field values are rejected with stable codes.
+    let bad_date = base_rev()
+    bad_date.effective_from = "2026-13-01"
+    assert revision_valid(bad_date) == .Err(.InvalidDate)
+    let bad_range = base_rev()
+    bad_range.effective_to = .Some("2025-12-31")
+    assert revision_valid(bad_range) == .Err(.InvalidDateRange)
+    let bad_currency = base_rev()
+    bad_currency.currency = "usd"
+    assert revision_valid(bad_currency) == .Err(.InvalidCurrency)
+    let bad_sla = base_rev()
+    bad_sla.sla = SlaTerms {
+        response_hours: 8, resolution_hours: 4,
+        after_hours_response_hours: 2
+    }
+    assert revision_valid(bad_sla) == .Err(.InvalidSla)
+    let bad_exclusion = base_rev()
+    bad_exclusion.exclusions = [
+        Exclusion { category: .Travel, code: "bad code", citation: "clause" }
+    ]
+    assert revision_valid(bad_exclusion) == .Err(.InvalidExclusion)
+    let bad_evidence = base_rev()
+    bad_evidence.evidence_refs = [EvidenceRef {
+        id: "EV1", document_reference: "doc://contracts/EV1",
+        sha256: "short", provenance: "manual_upload"
+    }]
+    assert revision_valid(bad_evidence) == .Err(.InvalidEvidence)
+    let bad_money = base_rev()
+    bad_money.deductible = .Some(usd(0))
+    assert revision_valid(bad_money) == .Err(.AmountNotPositive)
+    let bad_cap_currency = base_rev()
+    bad_cap_currency.annual_cap = .Some(Money {
+        amount_minor: 500000, currency: "EUR"
+    })
+    assert revision_valid(bad_cap_currency) == .Err(.InvalidMoney)
+    let bad_reason = base_rev()
+    bad_reason.amendment_reason = " "
+    assert revision_valid(bad_reason) == .Err(.InvalidReason)
+    let bad_timestamp = base_rev()
+    bad_timestamp.created_at = "2026-03-01 09:00:00"
+    assert revision_valid(bad_timestamp) == .Err(.InvalidTimestamp)
+    let duplicate_categories = base_rev()
+    duplicate_categories.covered_categories = [.Labor, .Labor]
+    assert revision_valid(duplicate_categories) == .Err(.InvalidCategory)
+}
+
+test "versioned revisions are immutable and amendments cannot rewrite history" {
+    let book = seed_book(base_rev())
+    let original = revision_lookup(book, "C1-R1") ?? base_rev()
+    assert original.tier == .Standard
+    assert original.deductible == .Some(usd(10000))
+
+    let amendment = base_rev()
+    amendment.revision_id = "C1-R2"
+    amendment.revision_number = 2
+    amendment.effective_from = "2026-07-01"
+    amendment.effective_to = .None
+    amendment.tier = .Comprehensive
+    amendment.deductible = .Some(usd(25000))
+    amendment.annual_cap = .Some(usd(1000000))
+    amendment.prior_revision_id = .Some("C1-R1")
+    amendment.amendment_reason = "annual renewal terms"
+    match book.amend_agreement(approver_north(), amendment) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    assert revisions_for(book, "C1").len() == 2
+    let stored_old = revision_lookup(book, "C1-R1") ?? base_rev()
+    assert stored_old.tier == .Standard
+    assert stored_old.deductible == .Some(usd(10000))
+    assert stored_old.effective_to == .Some("2026-12-31")
+    assert stored_old.prior_revision_id.is_none()
+    let stored_new = revision_lookup(book, "C1-R2") ?? base_rev()
+    assert stored_new.tier == .Comprehensive
+    assert stored_new.prior_revision_id == .Some("C1-R1")
+    let record = agreement_lookup(book, "C1") ?? AgreementRecord {
+        id: "", tenant_id: "", customer_id: "", currency: "",
+        current_revision_id: "", current_revision_number: 0, created_at: ""
+    }
+    assert record.current_revision_id == "C1-R2"
+    assert record.current_revision_number == 2
+
+    // Service before the amendment uses the old revision terms; service on or
+    // after uses the new revision.
+    let before = base_request()
+    before.service_date = "2026-06-30"
+    before.cost = usd(20000)
+    let d_before = decide_ok(book, before, base_usage())
+    assert d_before.revision_id == .Some("C1-R1")
+    assert d_before.tier == .Some(.Standard)
+    assert d_before.billing.covered_minor == 8000
+
+    let after = base_request()
+    after.service_date = "2026-07-15"
+    after.cost = usd(40000)
+    let d_after = decide_ok(book, after, base_usage())
+    assert d_after.revision_id == .Some("C1-R2")
+    assert d_after.tier == .Some(.Comprehensive)
+    assert d_after.billing.deductible_applied_minor == 25000
+    assert d_after.billing.covered_minor == 15000
+    assert d_after.outcome == .PartiallyCovered
+
+    // Retroactive amendment is rejected and leaves both revisions unchanged.
+    let retro = base_rev()
+    retro.revision_id = "C1-R3"
+    retro.revision_number = 3
+    retro.effective_from = "2025-12-01"
+    retro.prior_revision_id = .Some("C1-R2")
+    retro.amendment_reason = "backdated change"
+    let before_retro = book.clone()
+    assert book.amend_agreement(approver_north(), retro) == .Err(.RetroactiveAmendment)
+    assert book == before_retro
+
+    let wrong_prior = base_rev()
+    wrong_prior.revision_id = "C1-R3"
+    wrong_prior.revision_number = 3
+    wrong_prior.effective_from = "2026-08-01"
+    wrong_prior.prior_revision_id = .Some("C1-R1")
+    wrong_prior.amendment_reason = "wrong predecessor"
+    assert book.amend_agreement(approver_north(), wrong_prior) == .Err(.RevisionMismatch)
+    assert book == before_retro
+
+    let wrong_customer = base_rev()
+    wrong_customer.revision_id = "C1-R3"
+    wrong_customer.revision_number = 3
+    wrong_customer.effective_from = "2026-08-01"
+    wrong_customer.customer_id = "CUST-OTHER"
+    wrong_customer.prior_revision_id = .Some("C1-R2")
+    wrong_customer.amendment_reason = "changed customer"
+    assert book.amend_agreement(approver_north(), wrong_customer) == .Err(.RevisionMismatch)
+    assert book == before_retro
+
+    let wrong_currency = base_rev()
+    wrong_currency.revision_id = "C1-R3"
+    wrong_currency.revision_number = 3
+    wrong_currency.effective_from = "2026-08-01"
+    wrong_currency.currency = "EUR"
+    wrong_currency.deductible = .Some(Money { amount_minor: 10000, currency: "EUR" })
+    wrong_currency.annual_cap = .Some(Money { amount_minor: 500000, currency: "EUR" })
+    wrong_currency.per_request_cap = .Some(Money { amount_minor: 250000, currency: "EUR" })
+    wrong_currency.prior_revision_id = .Some("C1-R2")
+    wrong_currency.amendment_reason = "changed currency"
+    assert book.amend_agreement(approver_north(), wrong_currency) == .Err(.RevisionMismatch)
+    assert book == before_retro
+    assert book.amend_agreement(viewer_north(), base_rev()) == .Err(.Unauthorized)
+    assert book.amend_agreement(approver_south(), base_rev()) == .Err(.CrossTenantDenied)
+}
+
+test "deterministic coverage applies deductible coinsurance caps and usage exactly" {
+    let book = seed_book(base_rev())
+    let request = base_request()
+    let first = decide_ok(book, request, base_usage())
+    let second = decide_ok(book, request, base_usage())
+    assert first == second
+    assert first.outcome == .PartiallyCovered
+    assert first.rule_id == "coverage.partially_covered"
+    assert first.rule_revision == 1
+    assert first.agreement_id == .Some("C1")
+    assert first.revision_id == .Some("C1-R1")
+    assert first.agreement_revision_number == .Some(1)
+    assert first.tier == .Some(.Standard)
+    assert first.sla == .Some(base_sla())
+    assert first.citations.len() >= 3
+    assert first.unknowns.is_empty()
+    assert !first.review_required && !first.override_applied
+    assert first.provenance == "deterministic_engine_v1"
+    assert first.billing.currency == "USD"
+    assert first.billing.submitted_minor == 20000
+    assert first.billing.covered_minor == 8000
+    assert first.billing.non_covered_minor == 12000
+    assert first.billing.deductible_applied_minor == 10000
+    assert first.billing.coinsurance_withheld_minor == 2000
+    assert first.billing.cap_reduction_minor == 0
+    assert first.billing.remaining_cap_minor == .Some(492000)
+    assert first.billing.covered_minor + first.billing.non_covered_minor ==
+        first.billing.submitted_minor
+    assert first.billing.covered_minor + first.billing.deductible_applied_minor +
+        first.billing.coinsurance_withheld_minor +
+        first.billing.cap_reduction_minor == first.billing.submitted_minor
+
+    let met = UsageSnapshot {
+        currency: "USD", cap_used_minor: 0, deductible_met_minor: 10000
+    }
+    let after_deductible = decide_ok(book, request, met)
+    assert after_deductible.billing.deductible_applied_minor == 0
+    assert after_deductible.billing.covered_minor == 16000
+    assert after_deductible.billing.non_covered_minor == 4000
+    assert after_deductible.billing.coinsurance_withheld_minor == 4000
+    assert after_deductible.billing.remaining_cap_minor == .Some(484000)
+
+    // A small annual cap clips payment and reports the remaining cap as zero.
+    let low_cap_rev = base_rev()
+    low_cap_rev.annual_cap = .Some(usd(5000))
+    low_cap_rev.per_request_cap = .None
+    let low_book = seed_book(low_cap_rev)
+    let low = decide_ok(low_book, request, base_usage())
+    assert low.billing.deductible_applied_minor == 10000
+    assert low.billing.coinsurance_withheld_minor == 2000
+    assert low.billing.covered_minor == 5000
+    assert low.billing.cap_reduction_minor == 3000
+    assert low.billing.non_covered_minor == 15000
+    assert low.billing.remaining_cap_minor == .Some(0)
+    assert low.outcome == .PartiallyCovered
+
+    // Usage already consumed part of the annual cap.
+    let partial_usage = UsageSnapshot {
+        currency: "USD", cap_used_minor: 3000, deductible_met_minor: 0
+    }
+    let partial = decide_ok(low_book, request, partial_usage)
+    assert partial.billing.covered_minor == 2000
+    assert partial.billing.cap_reduction_minor == 6000
+    assert partial.billing.remaining_cap_minor == .Some(0)
+    assert partial.billing.covered_minor + partial.billing.non_covered_minor == 20000
+
+    // Per-request cap clipping while the annual cap still has room.
+    let per_cap_rev = base_rev()
+    per_cap_rev.per_request_cap = .Some(usd(3000))
+    let per_book = seed_book(per_cap_rev)
+    let per = decide_ok(per_book, request, base_usage())
+    assert per.billing.covered_minor == 3000
+    assert per.billing.cap_reduction_minor == 5000
+    assert per.billing.remaining_cap_minor == .Some(497000)
+    assert per.outcome == .PartiallyCovered
+
+    // Exhausted cap denies the amount rather than charging a deductible.
+    let exhausted_usage = UsageSnapshot {
+        currency: "USD", cap_used_minor: 500000, deductible_met_minor: 0
+    }
+    let exhausted = decide_ok(book, request, exhausted_usage)
+    assert exhausted.outcome == .NotCovered
+    assert exhausted.rule_id == "coverage.not_covered.annual_cap_exhausted"
+    assert exhausted.billing.covered_minor == 0
+    assert exhausted.billing.non_covered_minor == 20000
+    assert exhausted.billing.deductible_applied_minor == 0
+    assert exhausted.billing.remaining_cap_minor == .Some(0)
+
+    // Comprehensive with no deductible or caps covers the full submitted cost.
+    let full_rev = base_rev()
+    full_rev.tier = .Comprehensive
+    full_rev.deductible = .None
+    full_rev.annual_cap = .None
+    full_rev.per_request_cap = .None
+    let full_book = seed_book(full_rev)
+    let full = decide_ok(full_book, request, base_usage())
+    assert full.outcome == .Covered
+    assert full.rule_id == "coverage.covered"
+    assert full.billing.covered_minor == 20000
+    assert full.billing.non_covered_minor == 0
+    assert full.billing.deductible_applied_minor == 0
+    assert full.billing.remaining_cap_minor.is_none()
+
+    // Deductible larger than cost absorbs the whole charge but remains covered
+    // terms with explicit partial cost sharing.
+    let big_deductible = base_rev()
+    big_deductible.deductible = .Some(usd(50000))
+    let big_book = seed_book(big_deductible)
+    let absorbed = decide_ok(big_book, request, base_usage())
+    assert absorbed.outcome == .PartiallyCovered
+    assert absorbed.billing.deductible_applied_minor == 20000
+    assert absorbed.billing.covered_minor == 0
+    assert absorbed.billing.non_covered_minor == 20000
+    assert absorbed.billing.remaining_cap_minor == .Some(500000)
+}
+
+test "coverage denies exclusions scope dates and currency mismatches explicitly" {
+    let book = seed_book(base_rev())
+
+    // Foreign asset denial: not registered in the tenant's asset registry.
+    let foreign = base_request()
+    foreign.asset_id = "S-A1"
+    assert decide_err(book, foreign, base_usage()) == .ForeignAsset
+
+    // Cross-tenant request denial.
+    let cross = base_request()
+    cross.tenant_id = "south"
+    assert decide_err(book, cross, base_usage()) == .CrossTenantDenied
+    assert decide(book, approver_south(), base_request(), base_usage()) == .Err(.CrossTenantDenied)
+    assert decide(book, viewer_north(), base_request(), base_usage()) is .Ok
+
+    // Excluded asset is in scope but explicitly excluded.
+    let excluded_asset = base_request()
+    excluded_asset.asset_id = "A2"
+    let d_asset = decide_ok(book, excluded_asset, base_usage())
+    assert d_asset.outcome == .NotCovered
+    assert d_asset.rule_id == "coverage.not_covered.asset_excluded"
+    assert d_asset.billing.covered_minor == 0
+    assert d_asset.billing.non_covered_minor == 20000
+    assert d_asset.citations.len() == 1
+
+    // Excluded category cites the exclusion clause.
+    let travel = base_request()
+    travel.category = .Travel
+    let d_travel = decide_ok(book, travel, base_usage())
+    assert d_travel.outcome == .NotCovered
+    assert d_travel.rule_id == "coverage.not_covered.excluded_category"
+    assert d_travel.citations[0].clause == "exclusion"
+    assert d_travel.citations[0].detail == "agreement clause 5.2 travel exclusion"
+
+    // Category not included by the agreement.
+    let other = base_request()
+    other.category = .Other
+    let d_other = decide_ok(book, other, base_usage())
+    assert d_other.outcome == .NotCovered
+    assert d_other.rule_id == "coverage.not_covered.category_not_included"
+
+    // Customer scope mismatch.
+    let wrong_customer = base_request()
+    wrong_customer.customer_id = "CUST-OTHER"
+    let d_customer = decide_ok(book, wrong_customer, base_usage())
+    assert d_customer.outcome == .NotCovered
+
+    // No contract at all.
+    let empty = empty_north_book()
+    let d_none = decide_ok(empty, base_request(), base_usage())
+    assert d_none.outcome == .NotCovered
+    assert d_none.rule_id == "coverage.not_covered.no_contract"
+    assert d_none.citations.is_empty()
+
+    // Asset not in scope for a customer with an agreement.
+    match empty.register_asset(approver_north(), "A3") {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let only_a3 = base_rev()
+    only_a3.asset_ids = ["A3"]
+    only_a3.excluded_asset_ids = []
+    match empty.add_agreement(approver_north(), only_a3) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let d_scope = decide_ok(empty, base_request(), base_usage())
+    assert d_scope.outcome == .NotCovered
+    assert d_scope.rule_id == "coverage.not_covered.asset_not_covered"
+
+    // Expired agreement.
+    let expired_request = base_request()
+    expired_request.service_date = "2027-01-05"
+    let d_expired = decide_ok(book, expired_request, base_usage())
+    assert d_expired.outcome == .NotCovered
+    assert d_expired.rule_id == "coverage.not_covered.expired"
+    assert d_expired.agreement_id.is_none()
+
+    // Future (not yet effective) agreement.
+    let future = empty_north_book()
+    let future_rev = base_rev()
+    future_rev.effective_from = "2027-01-01"
+    future_rev.effective_to = .None
+    match future.add_agreement(approver_north(), future_rev) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let d_future = decide_ok(future, base_request(), base_usage())
+    assert d_future.outcome == .NotCovered
+    assert d_future.rule_id == "coverage.not_covered.not_yet_effective"
+    assert d_future.agreement_id.is_none()
+
+    // Currency mismatch is not converted by assumption; it needs review.
+    let eur_request = base_request()
+    eur_request.cost = Money { amount_minor: 20000, currency: "EUR" }
+    let d_currency = decide_ok(book, eur_request, base_usage())
+    assert d_currency.outcome == .NeedsReview
+    assert d_currency.rule_id == "coverage.needs_review.currency_mismatch"
+    assert d_currency.unknowns == ["currency_conversion_required"]
+    assert d_currency.review_required
+    assert d_currency.billing.covered_minor == 0
+    assert d_currency.billing.non_covered_minor == 20000
+
+    // Invalid inputs reject before selection.
+    let bad_money = base_request()
+    bad_money.cost = Money { amount_minor: 0, currency: "USD" }
+    assert decide_err(book, bad_money, base_usage()) == .AmountNotPositive
+    let bad_date = base_request()
+    bad_date.service_date = "2026-02-30"
+    assert decide_err(book, bad_date, base_usage()) == .InvalidDate
+    let bad_usage = UsageSnapshot {
+        currency: "USD", cap_used_minor: 0, deductible_met_minor: MAX_AMOUNT_MINOR + 1
+    }
+    assert decide_err(book, base_request(), bad_usage) == .InvalidUsage
+}
+
+test "overlapping agreements and revisions resolve by precedence date or review" {
+    // Higher explicit priority wins even if the other agreement is newer.
+    let book = empty_north_book()
+    match book.register_asset(approver_north(), "A3") {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let high = base_rev()
+    high.agreement_id = "C1"
+    high.revision_id = "C1-R1"
+    high.priority = 30
+    high.tier = .Comprehensive
+    high.deductible = .None
+    high.asset_ids = ["A1"]
+    high.excluded_asset_ids = []
+    high.covered_categories = [.Labor, .Parts, .Travel, .AfterHours, .Diagnostic]
+    high.exclusions = []
+    high.effective_from = "2026-01-01"
+    let low = base_rev()
+    low.agreement_id = "C2"
+    low.revision_id = "C2-R1"
+    low.priority = 10
+    low.effective_from = "2026-03-01"
+    low.effective_to = .None
+    match book.add_agreement(approver_north(), high) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    match book.add_agreement(approver_north(), low) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let request = base_request()
+    let selected = decide_ok(book, request, base_usage())
+    assert selected.agreement_id == .Some("C1")
+    assert selected.revision_id == .Some("C1-R1")
+    assert selected.tier == .Some(.Comprehensive)
+    assert selected.billing.covered_minor == 20000
+
+    // Equal priority: later effective date wins; earlier dates use the older.
+    let equal_book = empty_north_book()
+    let first = base_rev()
+    first.agreement_id = "C1"
+    first.revision_id = "C1-R1"
+    first.effective_from = "2026-01-01"
+    first.effective_to = .None
+    first.priority = 10
+    first.tier = .Essential
+    let second = base_rev()
+    second.agreement_id = "C2"
+    second.revision_id = "C2-R1"
+    second.effective_from = "2026-02-01"
+    second.effective_to = .None
+    second.priority = 10
+    second.tier = .Comprehensive
+    second.deductible = .None
+    match equal_book.add_agreement(approver_north(), first) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    match equal_book.add_agreement(approver_north(), second) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let jan = base_request()
+    jan.service_date = "2026-01-15"
+    let d_jan = decide_ok(equal_book, jan, base_usage())
+    assert d_jan.agreement_id == .Some("C1")
+    assert d_jan.tier == .Some(.Essential)
+    let mar = base_request()
+    mar.service_date = "2026-03-15"
+    let d_mar = decide_ok(equal_book, mar, base_usage())
+    assert d_mar.agreement_id == .Some("C2")
+    assert d_mar.tier == .Some(.Comprehensive)
+
+    // Exact tie on priority and effective date across two agreements is
+    // ambiguous and requires explicit review.
+    let tie_book = empty_north_book()
+    let tie_a = base_rev()
+    tie_a.agreement_id = "C1"
+    tie_a.revision_id = "C1-R1"
+    tie_a.priority = 10
+    tie_a.effective_from = "2026-01-01"
+    tie_a.effective_to = .None
+    let tie_b = base_rev()
+    tie_b.agreement_id = "C2"
+    tie_b.revision_id = "C2-R1"
+    tie_b.priority = 10
+    tie_b.effective_from = "2026-01-01"
+    tie_b.effective_to = .None
+    match tie_book.add_agreement(approver_north(), tie_a) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    match tie_book.add_agreement(approver_north(), tie_b) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let d_tie = decide_ok(tie_book, base_request(), base_usage())
+    assert d_tie.outcome == .NeedsReview
+    assert d_tie.rule_id == "coverage.needs_review.ambiguous_overlap"
+    assert d_tie.unknowns == ["ambiguous_overlap"]
+    assert d_tie.review_required
+    assert d_tie.agreement_id.is_none()
+    assert d_tie.citations.len() == 2
+    assert d_tie.billing.covered_minor == 0
+
+    // Revision of the same agreement supersedes the prior on the effective date.
+    let revision_book = seed_book(base_rev())
+    let new_rev = base_rev()
+    new_rev.revision_id = "C1-R2"
+    new_rev.revision_number = 2
+    new_rev.effective_from = "2026-04-01"
+    new_rev.effective_to = .None
+    new_rev.tier = .Comprehensive
+    new_rev.deductible = .None
+    new_rev.prior_revision_id = .Some("C1-R1")
+    new_rev.amendment_reason = "upgrade mid-term"
+    match revision_book.amend_agreement(approver_north(), new_rev) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    let early = base_request()
+    early.service_date = "2026-03-31"
+    let d_early = decide_ok(revision_book, early, base_usage())
+    assert d_early.revision_id == .Some("C1-R1")
+    assert d_early.tier == .Some(.Standard)
+    let late = base_request()
+    late.service_date = "2026-04-01"
+    let d_late = decide_ok(revision_book, late, base_usage())
+    assert d_late.revision_id == .Some("C1-R2")
+    assert d_late.tier == .Some(.Comprehensive)
+    assert d_late.outcome == .Covered
+}
+
+test "review triggers, manual override approval and append-only decision audit" {
+    let review_rev = base_rev()
+    review_rev.requires_evidence_above = .Some(10000)
+    let book = seed_book(review_rev)
+
+    let missing = base_request()
+    let d_missing = decide_ok(book, missing, base_usage())
+    assert d_missing.outcome == .NeedsReview
+    assert d_missing.rule_id == "coverage.needs_review.missing_evidence"
+    assert d_missing.unknowns == ["missing_evidence"]
+    assert d_missing.review_required
+    assert d_missing.billing.covered_minor == 0
+    assert d_missing.billing.remaining_cap_minor == .Some(500000)
+
+    let evidence_request = base_request()
+    evidence_request.evidence_refs = [ev_ref("EV2")]
+    let d_ok = decide_ok(book, evidence_request, base_usage())
+    assert d_ok.outcome == .PartiallyCovered
+    assert d_ok.billing.covered_minor == 8000
+
+    let manual = base_request()
+    manual.manual_review_reason = .Some("customer requested exception")
+    let d_manual = decide_ok(book, manual, base_usage())
+    assert d_manual.outcome == .NeedsReview
+    assert d_manual.rule_id == "coverage.needs_review.manual_exception"
+    assert d_manual.unknowns == ["manual_review_requested"]
+
+    let usage_mismatch = UsageSnapshot {
+        currency: "AUD", cap_used_minor: 0, deductible_met_minor: 0
+    }
+    let with_evidence = base_request()
+    with_evidence.evidence_refs = [ev_ref("EV2")]
+    let d_usage_mismatch = decide_ok(book, with_evidence, usage_mismatch)
+    assert d_usage_mismatch.outcome == .NeedsReview
+    assert d_usage_mismatch.rule_id == "coverage.needs_review.usage_currency_mismatch"
+    assert d_usage_mismatch.unknowns == ["usage_currency_mismatch"]
+
+    let over_cap = UsageSnapshot {
+        currency: "USD", cap_used_minor: 600000, deductible_met_minor: 0
+    }
+    let d_over_cap = decide_ok(book, with_evidence, over_cap)
+    assert d_over_cap.outcome == .NeedsReview
+    assert d_over_cap.rule_id == "coverage.needs_review.usage_inconsistent"
+    assert d_over_cap.unknowns == ["usage_exceeds_annual_cap"]
+
+    let over_deductible = UsageSnapshot {
+        currency: "USD", cap_used_minor: 0, deductible_met_minor: 20000
+    }
+    let d_over_ded = decide_ok(book, with_evidence, over_deductible)
+    assert d_over_ded.outcome == .NeedsReview
+    assert d_over_ded.unknowns == ["usage_exceeds_deductible"]
+
+    // Recording decisions requires review permission and unique request ids.
+    assert record_decision(mut book, viewer_north(), manual, base_usage(), ts()) ==
+        .Err(.Unauthorized)
+    let record = match record_decision(mut book, reviewer_north(), manual, base_usage(), ts()) {
+        .Ok(record) => record,
+        .Err(_) => { assert false; d_manual.clone() }
+    }
+    assert record.sequence == 1
+    assert record.kind == .Decision
+    assert record.request_id == "R1"
+    assert record.decision.outcome == .NeedsReview
+    assert decision_history(book, "R1").len() == 1
+    assert record_decision(mut book, reviewer_north(), manual, base_usage(), ts()) ==
+        .Err(.DuplicateRequest)
+    assert record_decision(mut book, reviewer_north(), manual, base_usage(),
+        "2026-03-01 09:00:00") == .Err(.InvalidTimestamp)
+
+    // Override validation: role, reason, evidence, amount rules.
+    let evidence = ev_ref("EV3")
+    assert override_decision(mut book, reviewer_north(), "R1", .PartiallyCovered,
+        12000, "goodwill exception", evidence, ts()) == .Err(.Unauthorized)
+    assert override_decision(mut book, approver_south(), "R1", .PartiallyCovered,
+        12000, "goodwill exception", evidence, ts()) == .Err(.CrossTenantDenied)
+    assert override_decision(mut book, approver_north(), "R1", .PartiallyCovered,
+        12000, "  ", evidence, ts()) == .Err(.ManualOverrideReasonRequired)
+    assert override_decision(mut book, approver_north(), "R1", .NeedsReview,
+        0, "cannot remain unresolved", evidence, ts()) == .Err(.InvalidOverride)
+    assert override_decision(mut book, approver_north(), "R1", .Covered,
+        12000, "covered must match full amount", evidence, ts()) ==
+        .Err(.OverrideAmountInvalid)
+    assert override_decision(mut book, approver_north(), "R1", .PartiallyCovered,
+        0, "partial must be positive", evidence, ts()) == .Err(.OverrideAmountInvalid)
+    assert override_decision(mut book, approver_north(), "R1", .PartiallyCovered,
+        20000, "partial must be less than submitted", evidence, ts()) ==
+        .Err(.OverrideAmountInvalid)
+    assert override_decision(mut book, approver_north(), "UNKNOWN", .PartiallyCovered,
+        12000, "missing request", evidence, ts()) == .Err(.UnknownDecision)
+
+    let original_snapshot = decision_history(book, "R1")[0].clone()
+    let override = match override_decision(mut book, approver_north(), "R1", .PartiallyCovered,
+        12000, "goodwill exception", evidence, ts()) {
+        .Ok(record) => record,
+        .Err(_) => { assert false; original_snapshot.clone() }
+    }
+    assert override.sequence == 2
+    assert override.kind == .Override
+    assert override.supersedes == .Some(1)
+    assert override.approval_reason == .Some("goodwill exception")
+    assert override.override_evidence == .Some(evidence.clone())
+    assert override.decision.outcome == .PartiallyCovered
+    assert override.decision.override_applied
+    assert !override.decision.review_required
+    assert override.decision.unknowns.is_empty()
+    assert override.decision.rule_id == "manual_override"
+    assert override.decision.provenance == "manual_override"
+    assert override.decision.billing.covered_minor == 12000
+    assert override.decision.billing.non_covered_minor == 8000
+    assert override.decision.billing.deductible_applied_minor == 0
+    assert override.decision.billing.coinsurance_withheld_minor == 0
+    assert override.decision.billing.cap_reduction_minor == 8000
+    assert override.decision.billing.provenance == "manual_override"
+    assert override.decision.citations[override.decision.citations.len() - 1].clause ==
+        "manual_override"
+
+    // Both records remain in append-only history; the original is unchanged.
+    let history = decision_history(book, "R1")
+    assert history.len() == 2
+    assert history[0] == original_snapshot
+    assert history[0].decision.outcome == .NeedsReview
+    assert history[1].kind == .Override
+    assert latest_decision_record(book, "R1") is .Some
+    assert override_decision(mut book, approver_north(), "R1", .NotCovered,
+        0, "second override", evidence, ts()) == .Err(.AlreadyOverridden)
+
+    // A final deterministic decision cannot be manually overridden.
+    let final_book = seed_book(base_rev())
+    let final_request = base_request()
+    match record_decision(mut final_book, reviewer_north(), final_request, base_usage(), ts()) {
+        .Ok(_) => {}, .Err(_) => { assert false }
+    }
+    assert override_decision(mut final_book, approver_north(), "R1", .Covered,
+        20000, "should fail", evidence, ts()) == .Err(.OverrideNotAllowed)
+}
+
+test "bounded inputs and tables reject overflow without partial mutation" {
+    // Evidence count bound.
+    let too_many_evidence = base_rev()
+    let evidence_list: Vec<EvidenceRef> = []
+    for i in 0..MAX_EVIDENCE + 1 {
+        evidence_list.push(ev_ref("EV-$i"))
+    }
+    too_many_evidence.evidence_refs = evidence_list
+    assert revision_valid(too_many_evidence) == .Err(.TooManyEvidence)
+
+    // Exclusion count bound.
+    let too_many_exclusions = base_rev()
+    let exclusions: Vec<Exclusion> = []
+    for i in 0..MAX_EXCLUSIONS + 1 {
+        exclusions.push(Exclusion {
+            category: .Other, code: "EX-$i", citation: "synthetic clause"
+        })
+    }
+    too_many_exclusions.exclusions = exclusions
+    assert revision_valid(too_many_exclusions) == .Err(.TooManyExclusions)
+
+    // Request evidence list bound.
+    let many_request = base_request()
+    let req_evidence: Vec<EvidenceRef> = []
+    for i in 0..MAX_EVIDENCE + 1 {
+        req_evidence.push(ev_ref("REV-$i"))
+    }
+    many_request.evidence_refs = req_evidence
+    assert request_valid(many_request) == .Err(.TooManyEvidence)
+
+    // Duplicate evidence ids rejected.
+    let duplicate_evidence = base_rev()
+    duplicate_evidence.evidence_refs = [ev_ref("EV1"), ev_ref("EV1")]
+    assert revision_valid(duplicate_evidence) == .Err(.DuplicateEvidence)
+
+    // Asset registry bound and no partial mutation on failure.
+    let book = ContractBook.new("north")
+    let first_asset = "ASSET-0"
+    match book.register_asset(approver_north(), first_asset) {
+        .Ok(()) => {}, .Err(_) => { assert false }
+    }
+    for i in 1..MAX_ASSET_REGISTRY {
+        let asset = "ASSET-${i}"
+        match book.register_asset(approver_north(), asset) {
+            .Ok(()) => {}, .Err(_) => { assert false }
+        }
+    }
+    assert book.assets.len() == MAX_ASSET_REGISTRY
+    let before_assets = book.assets.clone()
+    assert book.register_asset(approver_north(), "ASSET-OVER") == .Err(.AssetLimit)
+    assert book.assets == before_assets
+
+    // Agreement count bound.
+    let agreements = ContractBook.new("north")
+    for i in 0..MAX_AGREEMENTS {
+        let rev = base_rev()
+        rev.agreement_id = "AG-${i}"
+        rev.revision_id = "AG-${i}-R1"
+        rev.asset_ids = ["*"]
+        rev.excluded_asset_ids = []
+        match agreements.add_agreement(approver_north(), rev) {
+            .Ok(()) => {}, .Err(_) => { assert false }
+        }
+    }
+    let overflow = base_rev()
+    overflow.agreement_id = "AG-OVER"
+    overflow.revision_id = "AG-OVER-R1"
+    overflow.asset_ids = ["*"]
+    overflow.excluded_asset_ids = []
+    assert agreements.add_agreement(approver_north(), overflow) == .Err(.TooManyAgreements)
+
+    // Decision history bound.
+    let decisions = seed_book(base_rev())
+    for i in 0..MAX_DECISIONS {
+        let req = base_request()
+        req.request_id = "R-${i}"
+        match record_decision(mut decisions, reviewer_north(), req, base_usage(), ts()) {
+            .Ok(_) => {}, .Err(_) => { assert false }
+        }
+    }
+    assert decisions.decisions.len() == MAX_DECISIONS
+    let before_decisions = decisions.decisions.len()
+    let extra = base_request()
+    extra.request_id = "R-OVER"
+    assert record_decision(mut decisions, reviewer_north(), extra, base_usage(), ts()) ==
+        .Err(.DecisionLimit)
+    assert decisions.decisions.len() == before_decisions
+}
