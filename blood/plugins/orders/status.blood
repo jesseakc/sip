@@ -18,6 +18,10 @@ pub fn wire(state: Status) -> str {
     }
 }
 
+pub fn is_terminal(state: Status) -> bool {
+    state is .Closed | .Cancelled
+}
+
 // Domain eligibility only. No write is exposed. Review and cancellation also
 // require distinct server-side grants before any mutation is introduced.
 pub fn can_transition(current: Status, next: Status) -> bool {

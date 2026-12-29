@@ -8,7 +8,7 @@ The existing Rust and Next.js application remains the reference for behavior and
 
 ## What exists today
 
-The [workspace](workspace.blood) contains eight packages: the SDK, kernel, manifest reader, replaceable collector and local audit adapter, two plugins and the demo application. The [kernel](kernel/lib.blood) and [SDK](sdk/contract.blood) have no concrete plugin, storage or collector imports. The [demo application](app/main.blood) explicitly links assets, work orders, the collector and the local audit adapter and supplies synthetic identities. Its [tests](app/host_tests.blood) exercise an empty registry. A separately built host with neither business package linked is still a milestone.
+The [workspace](workspace.blood) contains ten packages: the SDK, kernel, manifest reader, replaceable collector and local audit adapter, four service plugins and the demo application. The [kernel](kernel/lib.blood) and [SDK](sdk/contract.blood) have no concrete plugin, storage or collector imports. The [demo application](app/main.blood) explicitly links assets, locations, parts, work orders, the collector and the local audit adapter and supplies synthetic identities. Its [tests](app/host_tests.blood) exercise an empty registry. A separately built host with no business package linked is still a milestone.
 
 Only trusted, statically linked handlers run today. The prototype has no production authentication, database connection, network listener, WebAssembly runtime or remote plugin transport. See the [development log](DEVLOG.md) for the measured baseline.
 

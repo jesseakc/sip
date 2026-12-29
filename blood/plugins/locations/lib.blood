@@ -1,0 +1,87 @@
+namespace locations
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+// Rust LocationService gates reads with asset:read, so locations declares the
+// same existing grant instead of inventing a permission no role carries.
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-locations", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["asset:read"], capabilities: ["sip_locations_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+// Mirrors the get_location response fields in the Rust API, including the
+// `data` envelope and uppercase location type.
+@derive(std.Json)
+priv struct Location {
+    id: str
+    name: str
+    type: str
+    parent_id: Option<str>
+    latitude: Option<f64>
+    longitude: Option<f64>
+    metadata: Option<str>
+    created_at: str
+    updated_at: str
+}
+
+@derive(std.Json)
+priv struct Detail { data: Location }
+
+// Deliberately reuse an ID across synthetic organizations.
+priv fn find(organization: str, key: str) -> Option<str> {
+    if key != "L1" { return .None }
+    let location = match organization {
+        "north" => Location {
+            id: key.clone(), name: "North Depot", type: "SITE",
+            parent_id: .None, latitude: .Some(45.5231), longitude: .Some(-122.6765),
+            metadata: .None,
+            created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z"
+        },
+        "south" => Location {
+            id: key.clone(), name: "South Depot", type: "SITE",
+            parent_id: .None, latitude: .Some(-33.8688), longitude: .Some(151.2093),
+            metadata: .None,
+            created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z"
+        },
+        _ => { return .None }
+    }
+    .Some(std.json.encode(Detail { data: location }))
+}

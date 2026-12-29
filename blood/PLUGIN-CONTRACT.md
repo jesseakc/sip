@@ -23,6 +23,8 @@ The [manifest reader](manifest/parse.blood) projects [eight fields](../docs/plug
 | Plugin | Capability | Direct grant | Required plugin |
 | --- | --- | --- | --- |
 | [sip-assets](plugins/assets/plugin.toml) | `sip_assets_get` | `asset:read` | None |
+| [sip-locations](plugins/locations/plugin.toml) | `sip_locations_get` | `asset:read` | None |
+| [sip-parts](plugins/parts/plugin.toml) | `sip_parts_get` | `part:read` | None |
 | [sip-work-orders](plugins/orders/plugin.toml) | `sip_work_orders_get` | `work_order:read` | `sip-assets` and its grant |
 
 A manifest is a request for capabilities. The installation and tenant must select the plugin, and the actor must have the grants. A changed descriptor with fewer permissions fails matching. A missing handler cannot become available by adding metadata.
@@ -81,9 +83,9 @@ Use the following tests for every execution adapter. The [existing native tests]
 
 | Scenario | Expected result |
 | --- | --- |
-| Both grants and plugins present | List both operations. Resolve the same local ID independently in two synthetic organizations. |
-| Revoke only `work_order:read` after listing | Assets remain callable. Direct order invocation fails with zero order-handler calls. |
-| Disable assets or remove `asset:read` | Hide both operations and refuse direct calls without changing independent plugins. |
+| All grants and service plugins present | List the selected operations. Resolve the same local ID independently in two synthetic organizations. |
+| Revoke only `work_order:read` after listing | Assets, locations and parts remain callable. Direct order invocation fails with zero order-handler calls. |
+| Disable assets or remove `asset:read` | Hide assets, locations and work orders and refuse direct calls while independent parts remain available. |
 | Duplicate operation, cycle or incompatible version | No partial registration. An unrelated healthy capability remains available. |
 | Restart after tenant opt-out | Restore the selection and exclude the opted-out plugin before serving requests. |
 | A timed-out or failed read is followed by another tenant's read | No previous result, context, authorization or tenant-specific diagnostic survives. |

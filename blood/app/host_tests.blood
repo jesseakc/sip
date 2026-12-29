@@ -13,6 +13,16 @@ priv fn both() -> kernel.Host {
     }
 }
 
+priv fn service_host() -> kernel.Host {
+    kernel.Host {
+        installed: [
+            loaded(parts.binding()), loaded(orders.binding()),
+            loaded(locations.binding()), loaded(assets.binding())
+        ],
+        enabled: ["sip-assets", "sip-locations", "sip-parts", "sip-work-orders"]
+    }
+}
+
 priv fn blocked(host: kernel.Host, p: kernel.Policy, s: kernel.Session, name: str, key: str, expected: kernel.Outcome) -> bool {
     let result = kernel.invoke_detailed(host, p, s, name, key)
     let public = kernel.invoke(host, p, s, name, key)
@@ -204,6 +214,158 @@ test "same local IDs in two organizations yield distinct scoped results" {
     assert a.outcome == .Found && b.outcome == .Found
     assert (a.data ?? "").contains("IN_PROGRESS")
     assert (b.data ?? "").contains("ON_HOLD")
+}
+
+test "service plugins resolve tenant fixtures with documented shapes" {
+    let h = service_host()
+    let north = policy("north")
+    let north_session = fixture("north")
+    assert kernel.discover(h, north, north_session) == [
+        "sip_assets_get", "sip_locations_get", "sip_parts_get", "sip_work_orders_get"
+    ]
+    let asset = kernel.invoke(h, north, north_session, "sip_assets_get", "A1")
+    assert asset.outcome == .Found
+    assert (asset.data ?? "") == "{\"id\":\"A1\",\"name\":\"North pump\"}"
+    let location = kernel.invoke(h, north, north_session, "sip_locations_get", "L1")
+    assert location.outcome == .Found
+    let location_json = location.data ?? ""
+    assert location_json.starts_with("{\"data\":{\"id\":\"L1\"")
+    assert location_json.contains("\"name\":\"North Depot\"")
+    assert location_json.contains("\"type\":\"SITE\"")
+    assert location_json.contains("\"parent_id\":null")
+    assert location_json.contains("\"metadata\":null")
+    let part = kernel.invoke(h, north, north_session, "sip_parts_get", "P1")
+    assert part.outcome == .Found
+    let part_json = part.data ?? ""
+    assert part_json.starts_with("{\"data\":{\"id\":\"P1\"")
+    assert part_json.contains("\"name\":\"North pump seal\"")
+    assert part_json.contains("\"part_number\":\"NP-100\"")
+    assert part_json.contains("\"quantity_on_hand\":\"12\"")
+    let order = kernel.invoke(h, north, north_session, "sip_work_orders_get", "W1")
+    assert order.outcome == .Found
+    assert (order.data ?? "") ==
+        "{\"data\":{\"id\":\"W1\",\"asset_id\":\"A1\",\"status\":\"IN_PROGRESS\"}}"
+
+    let south = policy("south")
+    let south_session = fixture("south")
+    let south_asset = kernel.invoke(h, south, south_session, "sip_assets_get", "A1")
+    assert (south_asset.data ?? "") == "{\"id\":\"A1\",\"name\":\"South fan\"}"
+    let south_location = kernel.invoke(h, south, south_session, "sip_locations_get", "L1")
+    assert south_location.outcome == .Found
+    assert (south_location.data ?? "").contains("\"name\":\"South Depot\"")
+    let south_part = kernel.invoke(h, south, south_session, "sip_parts_get", "P1")
+    assert south_part.outcome == .Found
+    assert (south_part.data ?? "").contains("\"name\":\"South fan bearing\"")
+    let south_order = kernel.invoke(h, south, south_session, "sip_work_orders_get", "W1")
+    assert south_order.outcome == .Found
+    assert (south_order.data ?? "") ==
+        "{\"data\":{\"id\":\"W1\",\"asset_id\":\"A1\",\"status\":\"ON_HOLD\"}}"
+}
+
+test "service plugins deny after discovery and preserve independent capabilities" {
+    let h = service_host()
+    let p = policy("north")
+    let s = fixture("north")
+    assert kernel.discover(h, p, s).len() == 4
+    s.permissions = ["asset:read", "work_order:read"]
+    assert kernel.discover(h, p, s) ==
+        ["sip_assets_get", "sip_locations_get", "sip_work_orders_get"]
+    assert blocked(h, p, s, "sip_parts_get", "P1", .Denied)
+    assert kernel.invoke(h, p, s, "sip_locations_get", "L1").outcome == .Found
+
+    s.permissions = ["asset:read"]
+    assert blocked(h, p, s, "sip_work_orders_get", "W1", .Denied)
+    assert kernel.discover(h, p, s) == ["sip_assets_get", "sip_locations_get"]
+
+    s.permissions = ["work_order:read", "part:read"]
+    assert blocked(h, p, s, "sip_assets_get", "A1", .Denied)
+    assert blocked(h, p, s, "sip_locations_get", "L1", .Denied)
+    assert blocked(h, p, s, "sip_work_orders_get", "W1", .DependencyDisabled)
+    assert kernel.discover(h, p, s) == ["sip_parts_get"]
+
+    let opted = fixture("north")
+    let narrowed = policy("north")
+    assert kernel.discover(h, narrowed, opted).len() == 4
+    narrowed.enabled = ["sip-assets", "sip-work-orders"]
+    assert blocked(h, narrowed, opted, "sip_locations_get", "L1", .Denied)
+    assert blocked(h, narrowed, opted, "sip_parts_get", "P1", .Denied)
+    assert kernel.discover(h, narrowed, opted) ==
+        ["sip_assets_get", "sip_work_orders_get"]
+
+    let disabled = service_host()
+    disabled.enabled = ["sip-assets", "sip-parts", "sip-work-orders"]
+    let allowed = fixture("north")
+    assert blocked(disabled, policy("north"), allowed, "sip_locations_get", "L1", .DependencyDisabled)
+    assert kernel.discover(disabled, policy("north"), allowed) ==
+        ["sip_assets_get", "sip_parts_get", "sip_work_orders_get"]
+}
+
+test "service missing records return None without cross-tenant fallback" {
+    let h = service_host()
+    let p = policy("north")
+    let s = fixture("north")
+    let cases: Vec<str> = [
+        "sip_assets_get", "sip_locations_get", "sip_parts_get", "sip_work_orders_get"
+    ]
+    let missing_keys: Vec<str> = ["A9", "L9", "P9", "W9"]
+    for i in 0..cases.len() {
+        let detailed = kernel.invoke_detailed(h, p, s, cases[i], missing_keys[i])
+        assert detailed.outcome == .Missing && detailed.data.is_none()
+        let public = kernel.invoke(h, p, s, cases[i], missing_keys[i])
+        assert public.outcome == .Unavailable && public.data.is_none()
+    }
+    let assets_lookup = assets.binding().lookup
+    assert assets_lookup("unknown", "A1").is_none()
+    assert assets_lookup("unknown", "W9").is_none()
+    let locations_lookup = locations.binding().lookup
+    assert locations_lookup("unknown", "L1").is_none()
+    assert locations_lookup("north", "L9").is_none()
+    assert locations_lookup("north", "L1").is_some()
+    let parts_lookup = parts.binding().lookup
+    assert parts_lookup("unknown", "P1").is_none()
+    assert parts_lookup("north", "P9").is_none()
+    let north_part = parts_lookup("north", "P1") ?? ""
+    let south_part = parts_lookup("south", "P1") ?? ""
+    assert north_part != south_part && !north_part.is_empty() && !south_part.is_empty()
+    let north_location = locations_lookup("north", "L1") ?? ""
+    let south_location = locations_lookup("south", "L1") ?? ""
+    assert north_location != south_location
+    let orders_lookup = orders.binding().lookup
+    assert orders_lookup("unknown", "W1").is_none()
+}
+
+test "work order states cover ten canonical values and all 100 pairs" {
+    let states: Vec<orders.Status> = [
+        .Draft, .Open, .Assigned, .Accepted, .InProgress,
+        .OnHold, .Completed, .Reviewed, .Closed, .Cancelled
+    ]
+    assert states.len() == 10
+    let wires: Vec<str> = []
+    for state in states {
+        let wire = orders.wire(state)
+        assert !wires.contains(wire)
+        wires.push(wire)
+    }
+    assert wires == [
+        "DRAFT", "OPEN", "ASSIGNED", "ACCEPTED", "IN_PROGRESS",
+        "ON_HOLD", "COMPLETED", "REVIEWED", "CLOSED", "CANCELLED"
+    ]
+    assert orders.is_terminal(.Closed) && orders.is_terminal(.Cancelled)
+    assert !orders.is_terminal(.Draft) && !orders.is_terminal(.Reviewed)
+    let total: u64 = 0
+    let allowed: u64 = 0
+    for current in states {
+        for next in states {
+            total += 1
+            if orders.can_transition(current, next) { allowed += 1 }
+        }
+    }
+    assert total == 100 && allowed == 18
+    assert orders.can_transition(.Closed, .Open)
+    assert orders.can_transition(.Closed, .InProgress)
+    assert orders.can_transition(.Closed, .Cancelled)
+    assert !orders.can_transition(.Cancelled, .Open)
+    assert !orders.can_transition(.Draft, .Draft)
 }
 
 test "mismatched tenant policy and empty principals are denied" {
@@ -637,6 +799,12 @@ test "shipped and independent bindings pass SDK conformance" {
     assert shipped_assets.passed.contains("audit")
     let shipped_orders = sdk.check_conformance(orders.binding())
     assert shipped_orders.failed.is_empty()
+    let shipped_locations = sdk.check_conformance(locations.binding())
+    assert shipped_locations.failed.is_empty()
+    assert shipped_locations.passed.len() == 12
+    let shipped_parts = sdk.check_conformance(parts.binding())
+    assert shipped_parts.failed.is_empty()
+    assert shipped_parts.passed.len() == 12
     let independent = sdk.check_conformance(independent_binding())
     assert independent.failed.is_empty()
     assert independent.passed.len() == 12

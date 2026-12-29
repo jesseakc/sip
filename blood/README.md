@@ -4,7 +4,7 @@
 
 The [SIPcore decision](SIPCORE.md) puts the host and native SDK entirely in Blood. See the [plugin contract plan](PLUGIN-CONTRACT.md) for execution models and [contributor guidance](AGENTS.md) for the rule on adding features to the core.
 
-This native CLI demonstrates a plugin host with two read-only operations. The same record IDs exist in two synthetic organizations. Changing the organization changes the result.
+This native CLI demonstrates a plugin host with four read-only service operations: assets, locations, parts and work orders. The same record IDs exist in two synthetic organizations. Changing the organization changes the result.
 
 **Use synthetic data only.** Anyone running this CLI can select either fixture. It has no login, database, HTTP server, UI, dynamic loader or write path. The [web application](../QUICKSTART.md) runs separately.
 
@@ -20,34 +20,38 @@ cd sip-blood/blood
 ./verify.sh
 ```
 
-The [verification script](verify.sh) checks the pinned toolchain, verifies `package.lock` with `pkg fetch`/`pkg update --dry-run` and leaves it unchanged, runs `--frozen` type/ownership checks, lint, native tests and the build, then runs [Python contract tests](tests/contracts.py), manifest and permission negative gates, reproducible build identity/artifact verification and a local-state backup/restore rehearsal. Keep the full checkout: those tests read three existing web plugin manifests and the Rust work-order source, but need neither a Rust build nor running services. See [build verification](VERIFICATION.md) for the clean runner, negative gates, build identity and recovery steps. The [Blood workflow](../.github/workflows/blood-verify.yml) runs this on a clean Linux runner without service credentials; SQL migrations and secret checks remain separate.
+The [verification script](verify.sh) checks the pinned toolchain, verifies `package.lock` with `pkg fetch`/`pkg update --dry-run` and leaves it unchanged, runs `--frozen` type/ownership checks, lint, native tests and the build, then runs [Python contract tests](tests/contracts.py), manifest and permission negative gates, reproducible build identity/artifact verification and a local-state backup/restore rehearsal. Keep the full checkout: those tests read the existing web plugin manifests, the four service plugin manifests and the Rust work-order source, but need neither a Rust build nor running services. See [build verification](VERIFICATION.md) for the clean runner, negative gates, build identity and recovery steps. The [Blood workflow](../.github/workflows/blood-verify.yml) runs this on a clean Linux runner without service credentials; SQL migrations and secret checks remain separate.
 
 ## Try the demo
 
-Run from `blood/` so the CLI can find `plugins/assets/plugin.toml` and `plugins/orders/plugin.toml`.
+Run from `blood/` so the CLI can find `plugins/assets/plugin.toml`, `plugins/locations/plugin.toml`, `plugins/parts/plugin.toml` and `plugins/orders/plugin.toml`.
 
 ```sh
 ./out/sip list north
 ./out/sip get north sip_assets_get A1
+./out/sip get north sip_locations_get L1
+./out/sip get north sip_parts_get P1
 ./out/sip get north sip_work_orders_get W1
 ./out/sip get south sip_work_orders_get W1
 ```
 
-Each command prints one JSON result to standard output. The four expected lines are shown in order.
+Each command prints one JSON result to standard output. The six expected lines are shown in order.
 
 ```jsonl
-["sip_assets_get","sip_work_orders_get"]
+["sip_assets_get","sip_locations_get","sip_parts_get","sip_work_orders_get"]
 {"id":"A1","name":"North pump"}
+{"data":{"id":"L1","name":"North Depot","type":"SITE","parent_id":null,"latitude":45.5231,"longitude":-122.6765,"metadata":null,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}
+{"data":{"id":"P1","name":"North pump seal","part_number":"NP-100","description":"Synthetic seal kit","quantity_on_hand":"12","quantity_minimum":"2","unit":"ea","unit_cost":"48.50","storage_location":"Aisle N1","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}
 {"data":{"id":"W1","asset_id":"A1","status":"IN_PROGRESS"}}
 {"data":{"id":"W1","asset_id":"A1","status":"ON_HOLD"}}
 ```
 
-Each lookup also emits a [diagnostic event](kernel/telemetry.blood) on standard error. Trace IDs, timestamps and durations vary. The local CLI is an untrusted caller boundary and always emits only the coarse public code (`ok` or `unavailable`); detailed policy reasons require a host-owned trusted diagnostic sink and authorization, not an environment variable, header or request parameter. Asset details are flat. Work orders retain the `data` wrapper from the existing API. Both responses include only a subset of the web application's fields. The synthetic test-only `SIP_DEMO_SESSION` and `SIP_DEMO_TRACE` controls can only narrow access or suppress trace creation; see [the event contract](EVENTS.md).
+Each lookup also emits a [diagnostic event](kernel/telemetry.blood) on standard error. Trace IDs, timestamps and durations vary. The local CLI is an untrusted caller boundary and always emits only the coarse public code (`ok` or `unavailable`); detailed policy reasons require a host-owned trusted diagnostic sink and authorization, not an environment variable, header or request parameter. Asset details are flat. Locations, parts and work orders retain the `data` wrapper from the existing API. Locations reuse the Rust `asset:read` grant; parts use `part:read`. These responses include synthetic subsets of the web application's fields. The synthetic test-only `SIP_DEMO_SESSION` and `SIP_DEMO_TRACE` controls can only narrow access or suppress trace creation; see [the event contract](EVENTS.md).
 
 | Symptom | What to check |
 | --- | --- |
-| `list` returns `[]` | Check the working directory and asset manifest first. Both lookups depend on the asset binding. |
-| Only `sip_assets_get` appears | Check the work-order manifest against [its compiled descriptor](plugins/orders/lib.blood). |
+| `list` returns `[]` | Check the working directory, plugin manifests and selected session. Every demo plugin reads its matching manifest, and work orders also require the asset binding. |
+| Only `sip_assets_get` appears | Check the work-order, location and part manifests against their compiled descriptors. |
 | `get` exits 1 with `unavailable` | The host withheld the operation or found no record. The public event deliberately does not distinguish denial, stale session, missing data or disabled dependency. Check the capability name, policies, permissions, dependencies and manifest; trusted host diagnostics require an authorized host-owned sink. |
 | Exit 2 | Check command arguments, the `north` or `south` fixture name, or the file passed to `inspect`. |
 
@@ -77,10 +81,12 @@ Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/p
 | [audit_store](audit_store/lib.blood) | Replaceable durable local security audit chain adapter | sdk, kernel, filesystem (.Fs) |
 | [manifest](manifest/parse.blood) | Reading the shared fields in TOML | sdk, pinned toml |
 | [plugins/assets](plugins/assets/lib.blood) | Synthetic asset lookup | sdk |
+| [plugins/locations](plugins/locations/lib.blood) | Synthetic location lookup with the API `data` envelope | sdk |
+| [plugins/parts](plugins/parts/lib.blood) | Synthetic part lookup with the API `data` envelope | sdk |
 | [plugins/orders](plugins/orders/lib.blood) | Synthetic order lookup, status encoding and transitions | sdk |
-| [app](app/main.blood) | Registration, files, clocks, trace IDs and fixture selection | All five workspace packages |
+| [app](app/main.blood) | Registration, files, clocks, trace IDs and fixture selection | All linked workspace packages |
 
-The two plugins declare `enabled_by_default = false`. The demo explicitly selects both in the installation and tenant policies. The host checks that each parsed descriptor matches its compiled binding. Simply changing `false` to `true` breaks that match. A work-order read also requires the asset plugin and its permission. The kernel recomputes availability on each call.
+All four plugins declare `enabled_by_default = false`. The demo explicitly selects all four in the installation and tenant policies, and grants `asset:read`, `part:read` and `work_order:read`. The host checks that each parsed descriptor matches its compiled binding. Simply changing `false` to `true` breaks that match. A work-order read also requires the asset plugin and its permission. The kernel recomputes availability on each call.
 
 Handlers are trusted code linked into one binary. Changing code requires a rebuild. The SDK, kernel and plugins declare empty host capability lists, but in-process code has no sandbox. Keep third-party executables outside this process.
 
