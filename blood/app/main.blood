@@ -32,6 +32,27 @@ priv struct AuditDemoResult {
 }
 
 @derive(std.Json)
+priv struct BundleDemoResult {
+    schema_version: u64
+    status: str
+    tenant_ref: u64
+    created_at: str
+    expires_at: str
+    event_count: u64
+    artifact_count: u64
+    content_bytes: u64
+    bundle_bytes: u64
+    manifest_hash: str
+    audited: bool
+    verified: bool
+    expiry_detected: bool
+    tampered_detected: bool
+    denied: bool
+    foreign_isolated: bool
+    bounded: bool
+}
+
+@derive(std.Json)
 priv struct CollectorStressResult {
     schema_version: u64
     volume: u64
@@ -216,6 +237,193 @@ priv fn audit_demo(dir: str) -> AuditDemoResult needs { std.sys.Clock, std.sys.F
     }
 }
 
+priv fn bundle_demo_time() -> Option<std.time.Timestamp> {
+    let parsed = try std.time.parse_rfc3339("2026-12-27T00:00:00Z")
+    let .Ok(time) = parsed else { return .None }
+    .Some(time)
+}
+
+priv fn bundle_demo_crash_records(
+    ctx: bundle.ArtifactContext
+) -> Option<Vec<bundle.ArtifactRecord>> {
+    let parsed = try std.time.parse_rfc3339("2026-12-27T00:00:00Z")
+    let .Ok(time) = parsed else { return .None }
+    let observed = std.time.format_rfc3339(time)
+    let records: Vec<bundle.ArtifactRecord> = [
+        bundle.ArtifactRecord {
+            code: "crash.segfault", severity: "error", observed_at: observed.clone(),
+            traceparent: .None, count: 1
+        },
+        // Synthetic raw marker is filtered before bundling.
+        bundle.ArtifactRecord {
+            code: "secret-marker", severity: "error", observed_at: observed.clone(),
+            traceparent: .None, count: 1
+        }
+    ]
+    let _ = ctx.tenant_ref
+    .Some(records)
+}
+
+priv fn bundle_demo_health_records(
+    ctx: bundle.ArtifactContext
+) -> Option<Vec<bundle.ArtifactRecord>> {
+    let parsed = try std.time.parse_rfc3339("2026-12-27T00:00:00Z")
+    let .Ok(time) = parsed else { return .None }
+    let observed = std.time.format_rfc3339(time)
+    let records: Vec<bundle.ArtifactRecord> = [
+        bundle.ArtifactRecord {
+            code: "health.degraded", severity: "warn", observed_at: observed,
+            traceparent: .None, count: 1
+        }
+    ]
+    let _ = ctx.actor_ref
+    .Some(records)
+}
+
+priv fn bundle_demo_role() -> bundle.Role needs { std.sys.Env } {
+    match std.sys.Env.var("SIP_DEMO_ROLE") ?? "support" {
+        "support" => .Support,
+        "admin" => .Admin,
+        "viewer" => .Viewer,
+        _ => .Viewer
+    }
+}
+
+// Supports only narrowing: a normal session gains support:export for the
+// synthetic demo; every denied/stale/foreign mode without it stays denied.
+priv fn bundle_demo_session(org: str) -> kernel.Session needs { std.sys.Env } {
+    let base = session_for(org)
+    let mode = std.sys.Env.var("SIP_DEMO_SESSION") ?? ""
+    if mode == "" {
+        base.permissions.push("support:export")
+    }
+    base
+}
+
+priv fn empty_bundle_report(status: str) -> BundleDemoResult {
+    BundleDemoResult {
+        schema_version: 1, status: status.clone(), tenant_ref: 1,
+        created_at: "", expires_at: "", event_count: 0, artifact_count: 0,
+        content_bytes: 0, bundle_bytes: 0, manifest_hash: "",
+        audited: false, verified: false, expiry_detected: false,
+        tampered_detected: false, denied: false,
+        foreign_isolated: false, bounded: false
+    }
+}
+
+// End-to-end synthetic OBS-006 demonstration. Fixed synthetic time makes the
+// output deterministic. The bundle is written only after its durable audit
+// record commits through the kernel fail-closed gate.
+priv fn bundle_demo(dir: str) -> BundleDemoResult needs { std.sys.Env, std.sys.Fs } {
+    let .Some(created) = bundle_demo_time() else {
+        return empty_bundle_report("invalid_time")
+    }
+    let config = bundle.Config {
+        enabled: true,
+        max_bundle_bytes: 16384,
+        max_content_bytes: 12288,
+        max_artifacts: 4,
+        max_artifact_bytes: 4096,
+        max_events: 4,
+        max_event_bytes: 1024,
+        max_records_per_artifact: 8,
+        default_ttl_seconds: 3600,
+        max_ttl_seconds: 86400
+    }
+    let tenant_policy = policy("north")
+    let session = bundle_demo_session("north")
+    let role = bundle_demo_role()
+    let request = bundle.Request {
+        tenant_ref: 1, actor_ref: 1, role, ttl_seconds: 3600
+    }
+    let observed = std.time.format_rfc3339(created)
+    let events: Vec<str> = [
+        std.json.encode(kernel.event(.None, created, 10, 1, 1, .Found)),
+        "{\"secret-marker\":\"credential-marker-do-not-log\",\"tenant_ref\":1}",
+        std.json.encode(kernel.event(.None, created, 20, 2, 2, .Found))
+    ]
+    let providers: Vec<bundle.Provider> = [
+        bundle.Provider {
+            name: "crash_reports", kind: .CrashReport,
+            collect: bundle_demo_crash_records
+        },
+        bundle.Provider {
+            name: "service_health", kind: .ServiceHealth,
+            collect: bundle_demo_health_records
+        }
+    ]
+    let created_result = bundle.create(
+        config, tenant_policy, session, request, created, events, providers)
+    if created_result.status != .Built {
+        let status = match created_result.status {
+            .Disabled => "disabled",
+            .Unauthorized => "unauthorized",
+            .InvalidRequest => "invalid_request",
+            .TooLarge => "too_large",
+            .Built => "ok"
+        }
+        return empty_bundle_report(status)
+    }
+    let .Some(built) = created_result.bundle else {
+        return empty_bundle_report("missing_bundle")
+    }
+
+    // Demonstrate direct denial for an insufficient role.
+    let denied_request = bundle.Request {
+        tenant_ref: 1, actor_ref: 1, role: .Viewer, ttl_seconds: 3600
+    }
+    let denied_result = bundle.create(
+        config, tenant_policy, session, denied_request, created, events, providers)
+    let denied = denied_result.status == .Unauthorized
+
+    let made = try std.sys.Fs.make_dir_all(dir)
+    let .Ok(()) = made else { return empty_bundle_report("write_failed") }
+    let path = "$dir/support-bundle-1.json"
+    let audit_dir = "$dir/audit"
+    let draft = kernel.AuditDraft {
+        schema_version: 1, tenant_ref: 1, actor_ref: 1,
+        action: "support_bundle.create", resource_ref: "support_bundle_1",
+        outcome: "committed", observed_at: observed,
+        traceparent: .None
+    }
+    let commit = kernel.commit_with_audit(
+        draft,
+        { d => audit_store.append_record(audit_dir, d) },
+        { => bundle.write(path, built.clone(), config) }
+    )
+    if commit != .Committed {
+        return empty_bundle_report("write_failed")
+    }
+    let encoded = bundle.encode(built)
+    let audited = audit_store.verify_tenant(audit_dir, 1)
+    let verified = bundle.verify_encoded(encoded, created.ns) == .Valid
+    let parsed_expires = try std.time.parse_rfc3339(built.manifest.expires_at)
+    let .Ok(expires) = parsed_expires else {
+        return empty_bundle_report("invalid_bundle")
+    }
+    let expiry_detected = bundle.verify_encoded(encoded, expires.ns) == .Expired
+    let tampered = built.clone()
+    tampered.manifest.actor_ref = 2
+    let tampered_detected = bundle.verify(tampered, created.ns) == .Tampered
+    let foreign_isolated = !encoded.contains("\"tenant_ref\":2") &&
+        !encoded.contains("secret-marker") &&
+        !encoded.contains("credential-marker")
+    let bounded = encoded.len() <= config.max_bundle_bytes &&
+        built.manifest.content_bytes <= config.max_content_bytes
+    BundleDemoResult {
+        schema_version: 1, status: "ok", tenant_ref: 1,
+        created_at: built.manifest.created_at.clone(),
+        expires_at: built.manifest.expires_at.clone(),
+        event_count: built.manifest.event_count,
+        artifact_count: built.manifest.artifact_count,
+        content_bytes: built.manifest.content_bytes,
+        bundle_bytes: encoded.len(),
+        manifest_hash: built.manifest.manifest_hash.clone(),
+        audited, verified, expiry_detected, tampered_detected, denied,
+        foreign_isolated, bounded
+    }
+}
+
 // Deterministic synthetic stress for OBS-004 buffer bounds and occupancy.
 // Uses a local synthetic connected exporter only; no external transmission.
 priv fn collector_stress() -> Vec<CollectorStressResult> needs { std.sys.Clock } {
@@ -311,6 +519,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(std.json.encode(audit_demo(args[1])))?
         return 0
     }
+    if args.len() == 2 && args[0] == "bundle-demo" {
+        let report = bundle_demo(args[1])
+        print_line(std.json.encode(report))?
+        if report.status == "ok" { return 0 }
+        return 1
+    }
     if args.len() == 1 && args[0] == "conform" {
         let results: Vec<ConformanceResult> = []
         let assets_binding = assets.binding()
@@ -353,6 +567,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(data)?
         return 0
     }
-    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | audit-demo DIR | list north|south | get north|south CAPABILITY KEY")
+    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | audit-demo DIR | bundle-demo DIR | list north|south | get north|south CAPABILITY KEY")
     2
 }

@@ -220,11 +220,25 @@ pub fn commit_with_audit(
     if mutate() { .Committed } else { .MutationFailed }
 }
 
-// Tenant-scoped audit read/export authorization. A stale session, missing
-// audit:read permission, zero reference or cross-tenant target is denied.
-pub fn audit_read_allowed(policy: Policy, session: Session, target_tenant_ref: u64, current_tenant_ref: u64) -> bool {
+// Shared tenant-scoped authorization for host-owned read/export contracts.
+// One implementation prevents audit, support bundles and future exporters from
+// drifting on stale-session, organization, permission or cross-tenant checks.
+pub fn tenant_access_allowed(
+    policy: Policy,
+    session: Session,
+    permission: str,
+    target_tenant_ref: u64,
+    current_tenant_ref: u64
+) -> bool {
     if stale(policy, session) { return false }
     if target_tenant_ref == 0 || current_tenant_ref == 0 { return false }
     if target_tenant_ref != current_tenant_ref { return false }
-    session.permissions.contains("audit:read")
+    if !sdk.stable_code_valid(permission) { return false }
+    session.permissions.contains(permission)
+}
+
+// Tenant-scoped audit read/export authorization. A stale session, missing
+// audit:read permission, zero reference or cross-tenant target is denied.
+pub fn audit_read_allowed(policy: Policy, session: Session, target_tenant_ref: u64, current_tenant_ref: u64) -> bool {
+    tenant_access_allowed(policy, session, "audit:read", target_tenant_ref, current_tenant_ref)
 }

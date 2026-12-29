@@ -1,0 +1,356 @@
+namespace bundle
+
+priv const TEST_TIME: str = "2026-12-27T00:00:00Z"
+
+priv fn test_time() -> std.time.Timestamp fails { std.Malformed } {
+    std.time.parse_rfc3339(TEST_TIME)?
+}
+
+priv fn event_text(tenant: u64, duration: u64, outcome: kernel.Outcome) -> str fails { std.Malformed } {
+    std.json.encode(kernel.event(.None, test_time()?, duration, tenant, 1, outcome))
+}
+
+priv fn policy(org: str) -> kernel.Policy {
+    kernel.Policy { organization: org.clone(), enabled: [] }
+}
+
+priv fn session(org: str) -> kernel.Session {
+    kernel.Session {
+        organization: org.clone(), actor: "demo", active: true,
+        epoch: 1, current_epoch: 1, permissions: ["support:export"]
+    }
+}
+
+priv fn request(role: Role, ttl_seconds: u64) -> Request {
+    Request { tenant_ref: 1, actor_ref: 1, role, ttl_seconds }
+}
+
+priv fn base_config() -> Config {
+    Config {
+        enabled: true,
+        max_bundle_bytes: 32768,
+        max_content_bytes: 16384,
+        max_artifacts: 4,
+        max_artifact_bytes: 2048,
+        max_events: 8,
+        max_event_bytes: 512,
+        max_records_per_artifact: 4,
+        default_ttl_seconds: 3600,
+        max_ttl_seconds: 86400
+    }
+}
+
+priv fn valid_crash_provider(_ctx: ArtifactContext) -> Option<Vec<ArtifactRecord>> {
+    let parsed = try std.time.parse_rfc3339(TEST_TIME)
+    let .Ok(time) = parsed else { return .None }
+    let observed = std.time.format_rfc3339(time)
+    let records: Vec<ArtifactRecord> = [
+        ArtifactRecord {
+            code: "crash.segfault", severity: "error", observed_at: observed.clone(),
+            traceparent: .None, count: 1
+        },
+        // Invalid code/severity carry synthetic raw markers and must be filtered.
+        ArtifactRecord {
+            code: "secret-marker-do-not-log", severity: "error",
+            observed_at: observed.clone(), traceparent: .None, count: 1
+        },
+        ArtifactRecord {
+            code: "crash.other", severity: "secret-marker-do-not-log",
+            observed_at: observed, traceparent: .None, count: 1
+        }
+    ]
+    return .Some(records)
+}
+
+priv fn two_record_provider(_ctx: ArtifactContext) -> Option<Vec<ArtifactRecord>> {
+    let parsed = try std.time.parse_rfc3339(TEST_TIME)
+    let .Ok(time) = parsed else { return .None }
+    let observed = std.time.format_rfc3339(time)
+    let records: Vec<ArtifactRecord> = [
+        ArtifactRecord {
+            code: "health.ok", severity: "info", observed_at: observed.clone(),
+            traceparent: .None, count: 1
+        },
+        ArtifactRecord {
+            code: "health.degraded", severity: "warn", observed_at: observed,
+            traceparent: .None, count: 1
+        }
+    ]
+    return .Some(records)
+}
+
+priv fn secondary_provider(_ctx: ArtifactContext) -> Option<Vec<ArtifactRecord>> {
+    let parsed = try std.time.parse_rfc3339(TEST_TIME)
+    let .Ok(time) = parsed else { return .None }
+    let observed = std.time.format_rfc3339(time)
+    let records: Vec<ArtifactRecord> = [
+        ArtifactRecord {
+            code: "log.summary", severity: "info", observed_at: observed,
+            traceparent: .None, count: 1
+        }
+    ]
+    return .Some(records)
+}
+
+priv fn marker_only_provider(_ctx: ArtifactContext) -> Option<Vec<ArtifactRecord>> {
+    let records: Vec<ArtifactRecord> = [
+        ArtifactRecord {
+            code: "secret-marker-do-not-log", severity: "error",
+            observed_at: "not-a-time", traceparent: .Some("not-a-trace"), count: 1
+        }
+    ]
+    return .Some(records)
+}
+
+priv fn valid_providers() -> Vec<Provider> {
+    [
+        Provider { name: "crash_reports", kind: .CrashReport, collect: valid_crash_provider }
+    ]
+}
+
+test "bundle config is disabled by default and invalid bounds fail closed" {
+    let cfg = default_config()
+    assert !cfg.enabled
+    assert config_valid(cfg)
+    let created = test_time()?
+    let events: Vec<str> = [event_text(1, 1, .Found)?]
+    let providers = valid_providers()
+    let disabled = create(cfg, policy("north"), session("north"),
+        request(.Support, 3600), created, events, providers)
+    assert disabled.status == .Disabled && disabled.bundle.is_none()
+
+    let bad = base_config()
+    bad.max_content_bytes = bad.max_bundle_bytes + 1
+    assert !config_valid(bad)
+    assert create(bad, policy("north"), session("north"),
+        request(.Support, 3600), created, events, providers).status == .InvalidRequest
+
+    let bad_ttl = base_config()
+    bad_ttl.default_ttl_seconds = bad_ttl.max_ttl_seconds + 1
+    assert !config_valid(bad_ttl)
+
+    let zero = base_config()
+    zero.max_events = 0
+    assert !config_valid(zero)
+}
+
+test "bundle creation filters tenant events and artifact markers before bundling" {
+    let cfg = base_config()
+    let created = test_time()?
+    let events: Vec<str> = [
+        event_text(1, 10, .Found)?,
+        event_text(2, 20, .Denied)?,
+        "{\"secret-marker\":\"credential-marker-do-not-log\",\"tenant_ref\":1}",
+        event_text(1, 30, .Missing)?
+    ]
+    let providers: Vec<Provider> = [
+        Provider { name: "crash_reports", kind: .CrashReport, collect: valid_crash_provider },
+        Provider { name: "markers", kind: .LogSummary, collect: marker_only_provider }
+    ]
+    let first = create(cfg, policy("north"), session("north"),
+        request(.Support, 3600), created, events, providers)
+    assert first.status == .Built
+    let .Some(built) = first.bundle else { assert false; return }
+    let encoded = encode(built)
+    let second = create(cfg, policy("north"), session("north"),
+        request(.Support, 3600), created, events, providers)
+    let .Some(built2) = second.bundle else { assert false; return }
+    assert encode(built2) == encoded
+    assert built.manifest.schema_version == 1
+    assert built.manifest.tenant_ref == 1 && built.manifest.actor_ref == 1
+    assert built.manifest.role == "support"
+    assert built.manifest.event_count == 2
+    assert built.manifest.artifact_count == 1
+    assert built.manifest.content_bytes > 0
+    assert built.manifest.content_hash.len() == 64
+    assert built.manifest.manifest_hash.len() == 64
+    assert built.manifest.bundle_id.contains("bundle:1:")
+    assert built.events.len() == 2
+    for event in built.events {
+        assert kernel.validate(event)
+        assert event.contains("\"tenant_ref\":1")
+        assert !event.contains("\"tenant_ref\":2")
+    }
+    assert !encoded.contains("secret-marker")
+    assert !encoded.contains("credential-marker")
+    assert !encoded.contains("\"tenant_ref\":2")
+    assert built.artifacts.len() == 1
+    assert built.artifacts[0].name == "crash_reports"
+    assert built.artifacts[0].kind == "crash_report"
+    assert built.artifacts[0].records == 1
+    assert built.artifacts[0].content.contains("crash.segfault")
+    assert built.artifacts[0].content.contains("crash.other") == false
+    assert verify(built, created.ns) == .Valid
+    let before_expiry = std.time.add(created, std.time.seconds(3599))?
+    assert verify(built, before_expiry.ns) == .Valid
+}
+
+test "bundle role permission stale and tenant gates deny without output" {
+    let cfg = base_config()
+    let created = test_time()?
+    let events: Vec<str> = [event_text(1, 1, .Found)?]
+    let providers = valid_providers()
+    let viewer = create(cfg, policy("north"), session("north"),
+        request(.Viewer, 3600), created, events, providers)
+    assert viewer.status == .Unauthorized && viewer.bundle.is_none()
+
+    let no_perm = session("north")
+    no_perm.permissions = ["asset:read"]
+    let denied_perm = create(cfg, policy("north"), no_perm,
+        request(.Support, 3600), created, events, providers)
+    assert denied_perm.status == .Unauthorized && denied_perm.bundle.is_none()
+
+    let stale = session("north")
+    stale.current_epoch = 2
+    assert create(cfg, policy("north"), stale,
+        request(.Support, 3600), created, events, providers).status == .Unauthorized
+
+    let inactive = session("north")
+    inactive.active = false
+    assert create(cfg, policy("north"), inactive,
+        request(.Support, 3600), created, events, providers).status == .Unauthorized
+
+    let foreign = session("south")
+    assert create(cfg, policy("north"), foreign,
+        request(.Support, 3600), created, events, providers).status == .Unauthorized
+
+    let good = session("north")
+    assert authorized(policy("north"), good, .Support, 1, 1)
+    assert authorized(policy("north"), good, .Admin, 1, 1)
+    assert !authorized(policy("north"), good, .Viewer, 1, 1)
+    assert !authorized(policy("north"), good, .Support, 2, 1)
+    assert !authorized(policy("north"), good, .Support, 0, 1)
+
+    let bad_ttl = create(cfg, policy("north"), good,
+        request(.Support, 86401), created, events, providers)
+    assert bad_ttl.status == .InvalidRequest
+    let zero_actor = Request { tenant_ref: 1, actor_ref: 0, role: .Support, ttl_seconds: 3600 }
+    assert create(cfg, policy("north"), good, zero_actor,
+        created, events, providers).status == .InvalidRequest
+}
+
+test "bundle expiry and manifest artifact and event tampering are detected" {
+    let cfg = base_config()
+    let created = test_time()?
+    let events: Vec<str> = [event_text(1, 1, .Found)?]
+    let providers = valid_providers()
+    let result = create(cfg, policy("north"), session("north"),
+        request(.Support, 60), created, events, providers)
+    let .Some(built) = result.bundle else { assert false; return }
+    let encoded = encode(built)
+    assert verify(built, created.ns) == .Valid
+    let before = std.time.add(created, std.time.seconds(59))?
+    assert verify(built, before.ns) == .Valid
+    let at_expiry = std.time.add(created, std.time.seconds(60))?
+    assert verify(built, at_expiry.ns) == .Expired
+    let after = std.time.add(created, std.time.seconds(61))?
+    assert verify(built, after.ns) == .Expired
+
+    let bad_manifest = built.clone()
+    bad_manifest.manifest.actor_ref = 2
+    assert verify(bad_manifest, created.ns) == .Tampered
+
+    let bad_events = built.clone()
+    bad_events.events[0] = bad_events.events[0].replace("\"code\":\"ok\"", "\"code\":\"denied\"")
+    assert verify(bad_events, created.ns) == .Tampered
+
+    let bad_artifact = built.clone()
+    bad_artifact.artifacts[0].content =
+        bad_artifact.artifacts[0].content.replace("crash.segfault", "crash.other")
+    assert verify(bad_artifact, created.ns) == .Tampered
+
+    let bad_expiry = built.clone()
+    bad_expiry.manifest.expires_at = "2027-12-27T00:00:00Z"
+    assert verify(bad_expiry, created.ns) == .Tampered
+    assert verify(bad_expiry, after.ns) == .Tampered
+
+    let bad_hash = built.clone()
+    bad_hash.manifest.manifest_hash = "0"
+    assert verify(bad_hash, created.ns) == .Tampered
+
+    assert verify_encoded(encoded.replace("\"actor_ref\":1", "\"actor_ref\":2"), created.ns) == .Tampered
+    assert verify_encoded("not json", created.ns) == .Malformed
+    assert verify_encoded("[1,2,3]", created.ns) == .Malformed
+}
+
+test "bundle export bounds reject excess events artifacts records and bytes" {
+    let created = test_time()?
+
+    let events: Vec<str> = [
+        event_text(1, 1, .Found)?, event_text(1, 2, .Found)?, event_text(1, 3, .Found)?
+    ]
+    let providers = valid_providers()
+
+    let too_many = base_config()
+    too_many.max_events = 2
+    let count_result = create(too_many, policy("north"), session("north"),
+        request(.Support, 3600), created, events, providers)
+    assert count_result.status == .TooLarge && count_result.bundle.is_none()
+
+    let tiny_event = base_config()
+    tiny_event.max_event_bytes = 64
+    let event_result = create(tiny_event, policy("north"), session("north"),
+        request(.Support, 3600), created, [event_text(1, 1, .Found)?], providers)
+    assert event_result.status == .TooLarge && event_result.bundle.is_none()
+
+    let tiny_records = base_config()
+    tiny_records.max_records_per_artifact = 1
+    let record_providers: Vec<Provider> = [
+        Provider { name: "health", kind: .ServiceHealth, collect: two_record_provider }
+    ]
+    let record_result = create(tiny_records, policy("north"), session("north"),
+        request(.Support, 3600), created, [], record_providers)
+    assert record_result.status == .TooLarge && record_result.bundle.is_none()
+
+    let tiny_artifact = base_config()
+    tiny_artifact.max_artifact_bytes = 64
+    let artifact_result = create(tiny_artifact, policy("north"), session("north"),
+        request(.Support, 3600), created, [], providers)
+    assert artifact_result.status == .TooLarge && artifact_result.bundle.is_none()
+
+    let few_artifacts = base_config()
+    few_artifacts.max_artifacts = 1
+    let many_providers: Vec<Provider> = [
+        Provider { name: "crash_reports", kind: .CrashReport, collect: valid_crash_provider },
+        Provider { name: "health", kind: .ServiceHealth, collect: secondary_provider }
+    ]
+    let artifact_count_result = create(few_artifacts, policy("north"), session("north"),
+        request(.Support, 3600), created, [event_text(1, 1, .Found)?], many_providers)
+    assert artifact_count_result.status == .TooLarge
+    assert artifact_count_result.bundle.is_none()
+
+    let tight = base_config()
+    tight.max_bundle_bytes = 300
+    tight.max_content_bytes = 300
+    tight.max_artifact_bytes = 200
+    tight.max_event_bytes = 250
+    let tight_result = create(tight, policy("north"), session("north"),
+        request(.Support, 3600), created, [event_text(1, 1, .Found)?], providers)
+    assert tight_result.status == .TooLarge && tight_result.bundle.is_none()
+}
+
+test "local bundle file verify is bounded and detects tampering and expiry" {
+    provide { std.sys.MemFs } {
+        let cfg = base_config()
+        let created = test_time()?
+        let events: Vec<str> = [event_text(1, 1, .Found)?]
+        let result = create(cfg, policy("north"), session("north"),
+            request(.Support, 60), created, events, valid_providers())
+        let .Some(built) = result.bundle else { assert false; return }
+        let path = "/bundle-out/support.json"
+        assert !write(path, built, default_config())
+        assert !write(path, built, cfg)
+        let made = try std.sys.Fs.make_dir_all("/bundle-out")
+        let .Ok(()) = made else { assert false; return }
+        assert write(path, built, cfg)
+        assert read_verify(path, cfg, created.ns) == .Valid
+        let at_expiry = std.time.add(created, std.time.seconds(60))?
+        assert read_verify(path, cfg, at_expiry.ns) == .Expired
+        assert read_verify("/bundle-out/missing.json", cfg, created.ns) == .Malformed
+        let original = std.sys.Fs.read_text(path) ?? ""
+        let tampered = original.replace("\"actor_ref\":1", "\"actor_ref\":2")
+        std.sys.write_text(path, tampered)?
+        assert read_verify(path, cfg, created.ns) == .Tampered
+        assert read_verify("/bundle-out/missing.json", cfg, created.ns) != .Valid
+    }
+}

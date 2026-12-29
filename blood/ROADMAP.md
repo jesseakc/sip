@@ -2,7 +2,7 @@
 
 [Decision](SIPCORE.md) · [Plugin contract](PLUGIN-CONTRACT.md) · [Current results](DEVLOG.md) · [106-PR register](MIGRATION.md#pr-register) · [Contributor checklist](AGENTS.md)
 
-**The local event contract, cross-process trace propagation/synthetic clock offset, plugin telemetry conformance, bounded collection and durable security audit are implemented in [Blood](EVENTS.md)** ([tracing](TRACING.md), [SDK](SDK.md), [collector](COLLECTOR.md), [audit](AUDIT.md)). The P0 OBS-001 through OBS-005 slice is complete; later OBS support bundles, diagnostics, alerts and viewer work remain planned. The local proof includes allowed and rejected lookups with traceable outcomes, strictly validated event fields, parent/child trace links, runtime telemetry enforcement, bounded tenant-aware collection with consent, fail-closed protected mutation audit and no sensitive inputs in diagnostic events, buffers or audit records.
+**The local event contract, cross-process trace propagation/synthetic clock offset, plugin telemetry conformance, bounded collection, durable security audit and diagnostic support bundles are implemented in [Blood](EVENTS.md)** ([tracing](TRACING.md), [SDK](SDK.md), [collector](COLLECTOR.md), [audit](AUDIT.md), [bundles](BUNDLES.md)). The P0 OBS-001 through OBS-006 slice is complete; later OBS scoped diagnostics, alerts and offline viewer work remain planned. The local proof includes allowed and rejected lookups with traceable outcomes, strictly validated event fields, parent/child trace links, runtime telemetry enforcement, bounded tenant-aware collection with consent, fail-closed protected mutation audit, bounded tenant-scoped support bundles with TTL/tamper detection and no sensitive inputs in diagnostic events, buffers, bundles or audit records.
 
 ## Starting point
 
@@ -30,7 +30,8 @@ Start with [the event type](kernel/telemetry.blood), [dispatch](kernel/lib.blood
 | [#73](https://github.com/jesseakc/sip/pull/73) | SDK conformance | The same harness validates both shipped plugins and an independent test binding. An incompatible binding is rejected. |
 | [#75](https://github.com/jesseakc/sip/pull/75) | Bounded collection | Disconnect the exporter, fill the buffer, observe the retention policy and recover without blocking ordinary reads. |
 | [#76](https://github.com/jesseakc/sip/pull/76) | Security audit | Test access restrictions and an unavailable audit sink. A simulated protected mutation must not commit without its required audit. |
-| [#77](https://github.com/jesseakc/sip/pull/77) and [#78](https://github.com/jesseakc/sip/pull/78) | Support bundles, then scoped diagnostics | Prove expiry, bounded exports, pagination and absence of other tenants' events and counts. |
+| [#77](https://github.com/jesseakc/sip/pull/77) | Support bundles ([implemented](BUNDLES.md)) | Optional artifact providers, filtered events/artifacts, deterministic manifest hashes, bounded exports, TTL expiry, tamper detection, role/permission/tenant gating, audit and absence of other tenants' events/counts. |
+| [#78](https://github.com/jesseakc/sip/pull/78) | Scoped diagnostics | Prove pagination and scope limits after support bundles. |
 | [#79](https://github.com/jesseakc/sip/pull/79), [#80](https://github.com/jesseakc/sip/pull/80) and [#81](https://github.com/jesseakc/sip/pull/81) | Optional diagnostics assistant, alerts and offline viewer | Disable each independently. Require cited evidence, deduplicated alerts and access checks on offline bundles. |
 
 After the event contract stabilizes, #72 and #73 can proceed independently. Keep collectors, models, external alert services and viewers optional. Use synthetic adapters in early tests and rerun against the integrated host before release.

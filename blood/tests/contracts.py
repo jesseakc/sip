@@ -1,5 +1,6 @@
 """Black-box smoke and parity checks. Only Python 3.11+ stdlib is needed."""
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -20,7 +21,7 @@ OBSERVED_AT = re.compile(
 CONTROLLED_ENV = (
     "SIP_DIAGNOSTICS", "SIP_DEMO_SESSION", "SIP_DEMO_TRACE",
     "TRACEPARENT", "SIP_REFERENCE_TIME", "SIP_SYNTHETIC_REFERENCE_TIME",
-    "SIP_CLOCK_DEGRADED_MS", "SIP_CLOCK_SKEWED_MS",
+    "SIP_CLOCK_DEGRADED_MS", "SIP_CLOCK_SKEWED_MS", "SIP_DEMO_ROLE",
 )
 
 
@@ -524,6 +525,73 @@ class Contracts(unittest.TestCase):
             self.assertFalse(failed["committed"])
             self.assertFalse(failed["mutated"])
 
+    def test_bundle_demo_integrity_isolation_expiry_and_denial(self):
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            first = run("bundle-demo", str(Path(tmp1) / "out"))
+            second = run("bundle-demo", str(Path(tmp2) / "out"))
+            self.assertEqual(first.stdout, second.stdout)
+            report = json.loads(first.stdout)
+            self.assertEqual(report["schema_version"], 1)
+            self.assertEqual(report["status"], "ok")
+            self.assertEqual(report["tenant_ref"], 1)
+            self.assertEqual(report["event_count"], 1)
+            self.assertEqual(report["artifact_count"], 2)
+            self.assertRegex(report["manifest_hash"], r"^[0-9a-f]{64}$")
+            for key in ("audited", "verified", "expiry_detected",
+                        "tampered_detected", "denied", "foreign_isolated",
+                        "bounded"):
+                self.assertTrue(report[key], key)
+            first_bytes = (Path(tmp1) / "out/support-bundle-1.json").read_bytes()
+            second_bytes = (Path(tmp2) / "out/support-bundle-1.json").read_bytes()
+            self.assertEqual(first_bytes, second_bytes)
+            text = first_bytes.decode()
+            for marker in ("secret-marker", "credential-marker",
+                           '"tenant_ref":2'):
+                self.assertNotIn(marker, text)
+            bundle = json.loads(text)
+            self.assertEqual(set(bundle),
+                             {"schema_version", "manifest", "events", "artifacts"})
+            manifest = bundle["manifest"]
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["tenant_ref"], 1)
+            self.assertEqual(manifest["role"], "support")
+            self.assertEqual(manifest["event_count"], len(bundle["events"]))
+            self.assertEqual(manifest["artifact_count"], len(bundle["artifacts"]))
+            self.assertLess(manifest["created_at"], manifest["expires_at"])
+            self.assertRegex(manifest["content_hash"], r"^[0-9a-f]{64}$")
+            self.assertRegex(manifest["manifest_hash"], r"^[0-9a-f]{64}$")
+            for artifact in bundle["artifacts"]:
+                self.assertRegex(artifact["sha256"], r"^[0-9a-f]{64}$")
+                self.assertEqual(
+                    hashlib.sha256(artifact["content"].encode()).hexdigest(),
+                    artifact["sha256"])
+                self.assertEqual(artifact["bytes"], len(artifact["content"]))
+                self.assertNotIn("secret", artifact["content"])
+            for raw in bundle["events"]:
+                event = json.loads(raw)
+                check_event(event)
+                self.assertEqual(event["tenant_ref"], 1)
+            audit = (Path(tmp1) / "out/audit/audit-tenant-1.jsonl").read_text()
+            self.assertIn("support_bundle.create", audit)
+            self.assertNotIn("secret-marker", audit)
+
+            denied_dir = Path(tmp1) / "denied"
+            denied = json.loads(run(
+                "bundle-demo", str(denied_dir), rc=1,
+                env={"SIP_DEMO_ROLE": "viewer"}).stdout)
+            self.assertEqual(denied["status"], "unauthorized")
+            self.assertFalse(denied_dir.exists())
+            stale = json.loads(run(
+                "bundle-demo", str(Path(tmp1) / "stale"), rc=1,
+                env={"SIP_DEMO_SESSION": "stale"}).stdout)
+            self.assertEqual(stale["status"], "unauthorized")
+            unknown = run(
+                "bundle-demo", str(Path(tmp1) / "unknown"), rc=1,
+                env={"SIP_DEMO_ROLE": "unknown-role-marker"})
+            self.assertEqual(json.loads(unknown.stdout)["status"], "unauthorized")
+            self.assertNotIn("unknown-role-marker", unknown.stdout + unknown.stderr)
+            self.assertFalse((Path(tmp1) / "unknown").exists())
+
     def test_plugin_packages_depend_only_on_sdk(self):
         for folder in [ROOT / "kernel", *sorted((ROOT / "plugins").glob("*"))]:
             if not folder.is_dir():
@@ -544,6 +612,11 @@ class Contracts(unittest.TestCase):
             re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', audit_package),
             ["sdk", "kernel"])
         self.assertRegex(audit_package, r'caps:\s*\[\.Fs\]')
+        bundle_package = (ROOT / "bundle/package.blood").read_text()
+        self.assertEqual(
+            re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', bundle_package),
+            ["sdk", "kernel"])
+        self.assertRegex(bundle_package, r'caps:\s*\[\.Fs\]')
 
 
 if __name__ == "__main__":

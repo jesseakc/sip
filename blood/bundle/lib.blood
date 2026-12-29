@@ -1,0 +1,594 @@
+namespace bundle
+
+// OBS-006 bounded, offline-first diagnostic artifacts and support bundles.
+// This replaceable export package is outside the kernel and disabled by
+// default. The host supplies trusted policy/session context, validated
+// operational events and host-owned artifact providers. Security audit stays a
+// separate obligation wired through the kernel and audit adapter by the app.
+
+priv const ABS_MAX_BUNDLE_BYTES: u64 = 1048576
+priv const ABS_MAX_ARTIFACT_BYTES: u64 = 262144
+priv const ABS_MAX_EVENT_BYTES: u64 = 16384
+priv const ABS_MAX_TTL_SECONDS: u64 = 604800
+
+@derive(Copy, Eq)
+pub enum Role { Admin, Support, Viewer }
+
+pub fn role_text(role: Role) -> str {
+    match role {
+        .Admin => "admin",
+        .Support => "support",
+        .Viewer => "viewer"
+    }
+}
+
+pub fn role_from_text(text: str) -> Option<Role> {
+    match text {
+        "admin" => .Some(.Admin),
+        "support" => .Some(.Support),
+        "viewer" => .Some(.Viewer),
+        _ => .None
+    }
+}
+
+pub fn role_permitted(role: Role) -> bool {
+    match role {
+        .Admin => true,
+        .Support => true,
+        .Viewer => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kind { CrashReport, StackTrace, ServiceHealth, PluginDiagnostics, LogSummary }
+
+pub fn kind_text(kind: Kind) -> str {
+    match kind {
+        .CrashReport => "crash_report",
+        .StackTrace => "stack_trace",
+        .ServiceHealth => "service_health",
+        .PluginDiagnostics => "plugin_diagnostics",
+        .LogSummary => "log_summary"
+    }
+}
+
+priv fn kind_allowed(text: str) -> bool {
+    match text {
+        "crash_report" => true,
+        "stack_trace" => true,
+        "service_health" => true,
+        "plugin_diagnostics" => true,
+        "log_summary" => true,
+        _ => false
+    }
+}
+
+@derive(Eq)
+pub struct Config {
+    pub enabled: bool
+    pub max_bundle_bytes: u64
+    pub max_content_bytes: u64
+    pub max_artifacts: u64
+    pub max_artifact_bytes: u64
+    pub max_events: u64
+    pub max_event_bytes: u64
+    pub max_records_per_artifact: u64
+    pub default_ttl_seconds: u64
+    pub max_ttl_seconds: u64
+}
+
+pub fn default_config() -> Config {
+    Config {
+        enabled: false,
+        max_bundle_bytes: 65536,
+        max_content_bytes: 49152,
+        max_artifacts: 8,
+        max_artifact_bytes: 8192,
+        max_events: 64,
+        max_event_bytes: 1024,
+        max_records_per_artifact: 32,
+        default_ttl_seconds: 3600,
+        max_ttl_seconds: 86400
+    }
+}
+
+pub fn config_valid(config: Config) -> bool {
+    if config.max_bundle_bytes == 0 || config.max_content_bytes == 0 ||
+        config.max_artifacts == 0 || config.max_artifact_bytes == 0 ||
+        config.max_events == 0 || config.max_event_bytes == 0 ||
+        config.max_records_per_artifact == 0 { return false }
+    if config.max_content_bytes > config.max_bundle_bytes { return false }
+    if config.max_event_bytes > config.max_content_bytes { return false }
+    if config.max_artifact_bytes > config.max_content_bytes { return false }
+    if config.max_bundle_bytes > ABS_MAX_BUNDLE_BYTES { return false }
+    if config.max_artifact_bytes > ABS_MAX_ARTIFACT_BYTES { return false }
+    if config.max_event_bytes > ABS_MAX_EVENT_BYTES { return false }
+    if config.max_ttl_seconds == 0 ||
+        config.max_ttl_seconds > ABS_MAX_TTL_SECONDS { return false }
+    if config.default_ttl_seconds == 0 ||
+        config.default_ttl_seconds > config.max_ttl_seconds { return false }
+    true
+}
+
+// Host-owned request context. The host derives tenant_ref/actor_ref/role from
+// the trusted request context; callers never supply these to plugin handlers.
+@derive(Copy)
+pub struct Request {
+    pub tenant_ref: u64
+    pub actor_ref: u64
+    pub role: Role
+    pub ttl_seconds: u64
+}
+
+// Structured diagnostic records are strictly allowlisted codes only: no raw
+// log lines, stack text, paths, payloads or credentials can be represented.
+@derive(Eq, std.Json)
+pub struct ArtifactRecord {
+    pub code: str
+    pub severity: str
+    pub observed_at: str
+    pub traceparent: Option<str>
+    pub count: u64
+}
+
+@derive(Copy)
+pub struct ArtifactContext {
+    pub tenant_ref: u64
+    pub actor_ref: u64
+    pub role: Role
+}
+
+// Replaceable provider callback. It returns structured records; every record
+// is filtered/validated by the bundle package before any bytes are retained.
+pub struct Provider {
+    pub name: str
+    pub kind: Kind
+    pub collect: fn(ArtifactContext) -> Option<Vec<ArtifactRecord>>
+}
+
+@derive(Eq, std.Json)
+pub struct Artifact {
+    pub name: str
+    pub kind: str
+    pub media_type: str
+    pub records: u64
+    pub bytes: u64
+    pub sha256: str
+    pub content: str
+}
+
+@derive(Eq, std.Json)
+pub struct Manifest {
+    pub schema_version: u64
+    pub bundle_id: str
+    pub tenant_ref: u64
+    pub actor_ref: u64
+    pub role: str
+    pub created_at: str
+    pub expires_at: str
+    pub ttl_seconds: u64
+    pub event_count: u64
+    pub artifact_count: u64
+    pub content_bytes: u64
+    pub content_hash: str
+    pub manifest_hash: str
+}
+
+@derive(Eq, std.Json)
+pub struct SupportBundle {
+    pub schema_version: u64
+    pub manifest: Manifest
+    pub events: Vec<str>
+    pub artifacts: Vec<Artifact>
+}
+
+@derive(Copy, Eq)
+pub enum CreateStatus { Built, Disabled, Unauthorized, InvalidRequest, TooLarge }
+
+pub struct CreateResult {
+    pub status: CreateStatus
+    pub bundle: Option<SupportBundle>
+}
+
+@derive(Copy, Eq)
+pub enum VerifyOutcome { Valid, Expired, Tampered, Malformed, TooLarge }
+
+// Shared host policy: role plus kernel tenant/permission/stale-session checks.
+pub fn authorized(
+    policy: kernel.Policy,
+    session: kernel.Session,
+    role: Role,
+    target_tenant_ref: u64,
+    current_tenant_ref: u64
+) -> bool {
+    role_permitted(role) &&
+        kernel.tenant_access_allowed(policy, session, "support:export",
+            target_tenant_ref, current_tenant_ref)
+}
+
+priv fn sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn canonical_time(value: str) -> Option<std.time.Timestamp> {
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(time) = parsed else { return .None }
+    if std.time.format_rfc3339(time) != value { return .None }
+    .Some(time)
+}
+
+priv fn severity_valid(value: str) -> bool {
+    match value {
+        "debug" => true,
+        "info" => true,
+        "warn" => true,
+        "error" => true,
+        "critical" => true,
+        _ => false
+    }
+}
+
+pub fn artifact_record_valid(record: ArtifactRecord) -> bool {
+    if !sdk.stable_code_valid(record.code) ||
+        !severity_valid(record.severity) { return false }
+    if canonical_time(record.observed_at).is_none() { return false }
+    match record.traceparent {
+        .Some(value) => sdk.validate_traceparent(value),
+        .None => true
+    }
+}
+
+@derive(std.Json)
+priv struct ContentArtifact {
+    name: str
+    kind: str
+    media_type: str
+    records: u64
+    bytes: u64
+    sha256: str
+}
+
+@derive(std.Json)
+priv struct ContentInput {
+    events: Vec<str>
+    artifacts: Vec<ContentArtifact>
+}
+
+@derive(std.Json)
+priv struct ManifestCore {
+    schema_version: u64
+    bundle_id: str
+    tenant_ref: u64
+    actor_ref: u64
+    role: str
+    created_at: str
+    expires_at: str
+    ttl_seconds: u64
+    event_count: u64
+    artifact_count: u64
+    content_bytes: u64
+    content_hash: str
+}
+
+priv fn content_input(events: Vec<str>, artifacts: Vec<Artifact>) -> ContentInput {
+    let metas: Vec<ContentArtifact> = []
+    for artifact in artifacts {
+        metas.push(ContentArtifact {
+            name: artifact.name.clone(),
+            kind: artifact.kind.clone(),
+            media_type: artifact.media_type.clone(),
+            records: artifact.records,
+            bytes: artifact.bytes,
+            sha256: artifact.sha256.clone()
+        })
+    }
+    ContentInput { events: events.clone(), artifacts: metas }
+}
+
+priv fn content_hash_value(events: Vec<str>, artifacts: Vec<Artifact>) -> str {
+    let input = content_input(events, artifacts)
+    sha256_hex(std.json.encode(input))
+}
+
+priv fn manifest_core(manifest: Manifest) -> ManifestCore {
+    ManifestCore {
+        schema_version: manifest.schema_version,
+        bundle_id: manifest.bundle_id.clone(),
+        tenant_ref: manifest.tenant_ref,
+        actor_ref: manifest.actor_ref,
+        role: manifest.role.clone(),
+        created_at: manifest.created_at.clone(),
+        expires_at: manifest.expires_at.clone(),
+        ttl_seconds: manifest.ttl_seconds,
+        event_count: manifest.event_count,
+        artifact_count: manifest.artifact_count,
+        content_bytes: manifest.content_bytes,
+        content_hash: manifest.content_hash.clone()
+    }
+}
+
+priv fn manifest_hash_value(manifest: Manifest) -> str {
+    let core = manifest_core(manifest)
+    sha256_hex(std.json.encode(core))
+}
+
+priv fn failed(status: CreateStatus) -> CreateResult {
+    CreateResult { status, bundle: .None }
+}
+
+// Build a deterministic, bounded support bundle. Optional export is disabled
+// by default; authorization comes from the shared host tenant policy plus a
+// least-privilege support role. Events and artifact records are validated and
+// tenant-filtered before hashing or bundling, so foreign events/counts and raw
+// provider markers never enter the manifest or body.
+pub fn create(
+    config: Config,
+    policy: kernel.Policy,
+    session: kernel.Session,
+    request: Request,
+    created_at: std.time.Timestamp,
+    events: Vec<str>,
+    providers: Vec<Provider>
+) -> CreateResult {
+    if !config.enabled { return failed(.Disabled) }
+    if !config_valid(config) { return failed(.InvalidRequest) }
+    if request.tenant_ref == 0 || request.actor_ref == 0 { return failed(.InvalidRequest) }
+    if !authorized(policy, session, request.role, request.tenant_ref, request.tenant_ref) {
+        return failed(.Unauthorized)
+    }
+    let ttl = if request.ttl_seconds == 0 {
+        config.default_ttl_seconds
+    } else {
+        request.ttl_seconds
+    }
+    if ttl == 0 || ttl > config.max_ttl_seconds { return failed(.InvalidRequest) }
+    let added = try std.time.add(created_at, std.time.seconds(ttl.to_i64()))
+    let .Ok(expires_at) = added else { return failed(.InvalidRequest) }
+    let created_text = std.time.format_rfc3339(created_at)
+    let expires_text = std.time.format_rfc3339(expires_at)
+
+    let filtered_events: Vec<str> = []
+    let content_bytes: u64 = 0
+    for raw in events {
+        if !kernel.validate(raw) { continue }
+        let decoded = try std.json.decode<kernel.Event>(raw)
+        let .Ok(event) = decoded else { continue }
+        if event.tenant_ref != request.tenant_ref { continue }
+        let canonical = std.json.encode(event)
+        let canonical_len = canonical.len()
+        if canonical_len > config.max_event_bytes { return failed(.TooLarge) }
+        if filtered_events.len() >= config.max_events { return failed(.TooLarge) }
+        if content_bytes + canonical_len > config.max_content_bytes {
+            return failed(.TooLarge)
+        }
+        filtered_events.push(canonical)
+        content_bytes += canonical_len
+    }
+    filtered_events.sort()
+
+    let order: Vec<u64> = []
+    for i in 0..providers.len() { order.push(i) }
+    for i in 1..order.len() {
+        let j = i
+        while j > 0 {
+            let left = order[j - 1]
+            let right = order[j]
+            if std.text.cmp(providers[left].name, providers[right].name) != .Greater {
+                break
+            }
+            order[j - 1] = right
+            order[j] = left
+            j -= 1
+        }
+    }
+
+    let artifacts: Vec<Artifact> = []
+    let artifact_names: Vec<str> = []
+    for index in order {
+        let provider = providers[index]
+        if !sdk.stable_code_valid(provider.name) { continue }
+        if artifact_names.contains(provider.name) { return failed(.InvalidRequest) }
+        let context = ArtifactContext {
+            tenant_ref: request.tenant_ref,
+            actor_ref: request.actor_ref,
+            role: request.role
+        }
+        let collect = provider.collect
+        let collected = collect(context)
+        let .Some(records) = collected else { continue }
+        let encoded_records: Vec<str> = []
+        for record in records {
+            if !artifact_record_valid(record) { continue }
+            if encoded_records.len() >= config.max_records_per_artifact {
+                return failed(.TooLarge)
+            }
+            encoded_records.push(std.json.encode(record))
+        }
+        if encoded_records.is_empty() { continue }
+        encoded_records.sort()
+        let content = "[${std.text.join(encoded_records, ",")}]"
+        let content_len = content.len()
+        if content_len > config.max_artifact_bytes { return failed(.TooLarge) }
+        if artifacts.len() >= config.max_artifacts { return failed(.TooLarge) }
+        if content_bytes + content_len > config.max_content_bytes {
+            return failed(.TooLarge)
+        }
+        let digest = sha256_hex(content)
+        artifacts.push(Artifact {
+            name: provider.name.clone(),
+            kind: kind_text(provider.kind).clone(),
+            media_type: "application/json",
+            records: encoded_records.len(),
+            bytes: content_len,
+            sha256: digest,
+            content
+        })
+        artifact_names.push(provider.name.clone())
+        content_bytes += content_len
+    }
+
+    let content_hash = content_hash_value(filtered_events, artifacts)
+    let bundle_id = "bundle:${request.tenant_ref}:${content_hash}"
+    let core = ManifestCore {
+        schema_version: 1,
+        bundle_id,
+        tenant_ref: request.tenant_ref,
+        actor_ref: request.actor_ref,
+        role: role_text(request.role).clone(),
+        created_at: created_text.clone(),
+        expires_at: expires_text.clone(),
+        ttl_seconds: ttl,
+        event_count: filtered_events.len(),
+        artifact_count: artifacts.len(),
+        content_bytes,
+        content_hash: content_hash.clone()
+    }
+    let manifest_hash = sha256_hex(std.json.encode(core))
+    let manifest = Manifest {
+        schema_version: 1,
+        bundle_id: "bundle:${request.tenant_ref}:${content_hash}",
+        tenant_ref: request.tenant_ref,
+        actor_ref: request.actor_ref,
+        role: role_text(request.role).clone(),
+        created_at: created_text,
+        expires_at: expires_text,
+        ttl_seconds: ttl,
+        event_count: filtered_events.len(),
+        artifact_count: artifacts.len(),
+        content_bytes,
+        content_hash,
+        manifest_hash
+    }
+    let built = SupportBundle {
+        schema_version: 1,
+        manifest,
+        events: filtered_events,
+        artifacts
+    }
+    let encoded = std.json.encode(built)
+    if encoded.len() > config.max_bundle_bytes { return failed(.TooLarge) }
+    CreateResult { status: .Built, bundle: .Some(built) }
+}
+
+pub fn encode(b: SupportBundle) -> str {
+    std.json.encode(b)
+}
+
+priv fn artifact_valid(artifact: Artifact) -> bool {
+    if !sdk.stable_code_valid(artifact.name) || !kind_allowed(artifact.kind) ||
+        artifact.media_type != "application/json" || artifact.records == 0 {
+        return false
+    }
+    if artifact.bytes != artifact.content.len() ||
+        artifact.sha256 != sha256_hex(artifact.content) {
+        return false
+    }
+    let decoded = try std.json.decode<Vec<ArtifactRecord>>(artifact.content)
+    let .Ok(records) = decoded else { return false }
+    if records.len() != artifact.records { return false }
+    let encoded: Vec<str> = []
+    for record in records {
+        if !artifact_record_valid(record) { return false }
+        encoded.push(std.json.encode(record))
+    }
+    encoded.sort()
+    let canonical = "[${std.text.join(encoded, ",")}]"
+    canonical == artifact.content
+}
+
+// Integrity is checked before expiry so a modified expired bundle is reported
+// as tampered rather than merely expired. Hashes are checksums, not signatures.
+pub fn verify(b: SupportBundle, now_ns: i64) -> VerifyOutcome {
+    if b.schema_version != 1 || b.manifest.schema_version != 1 {
+        return .Malformed
+    }
+    if b.manifest.manifest_hash != manifest_hash_value(b.manifest) { return .Tampered }
+    if b.events.len() != b.manifest.event_count ||
+        b.artifacts.len() != b.manifest.artifact_count {
+        return .Tampered
+    }
+    let event_bytes: u64 = 0
+    for i in 0..b.events.len() {
+        let raw = b.events[i]
+        if !kernel.validate(raw) { return .Malformed }
+        let decoded = try std.json.decode<kernel.Event>(raw)
+        let .Ok(event) = decoded else { return .Malformed }
+        if event.tenant_ref != b.manifest.tenant_ref { return .Malformed }
+        if std.json.encode(event) != raw { return .Tampered }
+        if i > 0 && std.text.cmp(b.events[i - 1], raw) == .Greater {
+            return .Malformed
+        }
+        event_bytes += raw.len()
+    }
+    let artifact_bytes: u64 = 0
+    for i in 0..b.artifacts.len() {
+        let artifact = b.artifacts[i]
+        if !artifact_valid(artifact) { return .Tampered }
+        if i > 0 &&
+            std.text.cmp(b.artifacts[i - 1].name, artifact.name) != .Less {
+            return .Malformed
+        }
+        artifact_bytes += artifact.bytes
+    }
+    if event_bytes + artifact_bytes != b.manifest.content_bytes {
+        return .Tampered
+    }
+    if content_hash_value(b.events, b.artifacts) != b.manifest.content_hash {
+        return .Tampered
+    }
+    let expected_id = "bundle:${b.manifest.tenant_ref}:${b.manifest.content_hash}"
+    if b.manifest.bundle_id != expected_id { return .Tampered }
+    if b.manifest.tenant_ref == 0 || b.manifest.actor_ref == 0 {
+        return .Malformed
+    }
+    let .Some(role) = role_from_text(b.manifest.role) else { return .Malformed }
+    if !role_permitted(role) { return .Malformed }
+    if b.manifest.ttl_seconds == 0 ||
+        b.manifest.ttl_seconds > ABS_MAX_TTL_SECONDS { return .Malformed }
+    let .Some(created) = canonical_time(b.manifest.created_at) else {
+        return .Malformed
+    }
+    let .Some(expires) = canonical_time(b.manifest.expires_at) else {
+        return .Malformed
+    }
+    if expires.ns <= created.ns { return .Malformed }
+    let expected_expires = try std.time.add(
+        created, std.time.seconds(b.manifest.ttl_seconds.to_i64()))
+    let .Ok(expected) = expected_expires else { return .Malformed }
+    if expected.ns != expires.ns || expires.ns - created.ns !=
+        b.manifest.ttl_seconds.to_i64() * 1000000000 { return .Tampered }
+    if now_ns >= expires.ns { return .Expired }
+    .Valid
+}
+
+pub fn verify_encoded(text: str, now_ns: i64) -> VerifyOutcome {
+    if text.len() > ABS_MAX_BUNDLE_BYTES { return .TooLarge }
+    let decoded = try std.json.decode<SupportBundle>(text)
+    let .Ok(b) = decoded else { return .Malformed }
+    if std.json.encode(b) != text { return .Tampered }
+    verify(b, now_ns)
+}
+
+pub fn write(path: str, b: SupportBundle, config: Config) -> bool needs { std.sys.Fs } {
+    if !config.enabled || !config_valid(config) { return false }
+    let encoded = std.json.encode(b)
+    if encoded.len() > config.max_bundle_bytes { return false }
+    let written = try std.sys.Fs.write_durable(
+        path, std.bytes.of_str(encoded), .Stable)
+    let .Ok(()) = written else { return false }
+    true
+}
+
+pub fn read_verify(
+    path: str,
+    config: Config,
+    now_ns: i64
+) -> VerifyOutcome needs { std.sys.Fs } {
+    if !config_valid(config) { return .Malformed }
+    let read = try std.sys.Fs.read_regular_bounded(path, config.max_bundle_bytes)
+    let .Ok(bytes) = read else { return .Malformed }
+    if bytes.len() > config.max_bundle_bytes { return .TooLarge }
+    let converted = try bytes.to_str()
+    let .Ok(text) = converted else { return .Malformed }
+    verify_encoded(text, now_ns)
+}
