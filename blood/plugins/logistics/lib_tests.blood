@@ -1,0 +1,1818 @@
+namespace logistics
+
+// Native tests for the removable SIP Logistics foundation. Every fixture is
+// synthetic; no source identifiers or payloads are taken from production.
+
+priv fn tts(text: str) -> i64 {
+    match timestamp_ns(text) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn t_node(
+    tenant: str,
+    id: str,
+    kind: NodeKind,
+    parent: Option<str>,
+    owner: str,
+    custodian: str
+) -> ManifestNode {
+    ManifestNode {
+        id: id.clone(), tenant: tenant.clone(), kind, parent_id: parent.clone(),
+        owner: owner.clone(), custodian: custodian.clone(),
+        commodity: "synthetic cargo", declared_qty: 10
+    }
+}
+
+priv fn build_manifest(org: str) -> ManifestState {
+    let state = ManifestState.new(org)
+    let .Ok(()) = state.add_node(t_node(org, "SH1", .Shipment, .None, "shipper-a", "custodian-a")) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.add_node(t_node(org, "CONT1", .Container, .Some("SH1"), "shipper-a", "custodian-a")) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.add_node(t_node(org, "PAL1", .Pallet, .Some("CONT1"), "shipper-a", "custodian-a")) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.add_node(t_node(org, "LOT1", .Lot, .Some("PAL1"), "shipper-a", "custodian-a")) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.add_node(t_node(org, "SER1", .Serial, .Some("LOT1"), "shipper-a", "custodian-a")) else {
+        assert false
+        return state
+    }
+    state
+}
+
+priv fn transfer_req(kind: TransferKind, to_party: str, key: str) -> TransferRequest {
+    TransferRequest {
+        node_id: "SH1", kind, to_party: to_party.clone(), actor: "dispatcher-1",
+        timestamp: "2026-12-28T08:00:00Z", source: "manual-scan",
+        idempotency_key: key.clone()
+    }
+}
+
+priv fn evidence_upload(
+    tenant: str,
+    id: str,
+    reference: str,
+    content_type: str,
+    text: str
+) -> EvidenceUpload {
+    EvidenceUpload {
+        id: id.clone(), tenant: tenant.clone(), document_ref: reference.clone(),
+        content_type: content_type.clone(), content: std.bytes.of_str(text)
+    }
+}
+
+priv fn build_transferred(org: str) -> ManifestState {
+    let state = build_manifest(org)
+    let .Ok(_) = state.transfer(transfer_req(.Custody, "carrier-b", "xfer-1")) else {
+        assert false
+        return state
+    }
+    let .Ok(_) = state.transfer(transfer_req(.Ownership, "buyer-b", "xfer-2")) else {
+        assert false
+        return state
+    }
+    state
+}
+
+priv fn build_journey(org: str) -> JourneyState {
+    let state = JourneyState.new(org)
+    let .Ok(()) = state.add_journey(Journey {
+        id: "J1", tenant: org.clone(), shipment_id: "SH1",
+        origin: "Portland DC", destination: "Seattle Store",
+        planned_eta: .Some("2026-12-29T18:00:00Z")
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.add_leg(Leg {
+        id: "L1", tenant: org.clone(), journey_id: "J1", sequence: 1,
+        mode: .Truck, carrier: "carrier-a", origin: "Portland DC",
+        destination: "Rail Yard", planned_departure: "2026-12-28T08:00:00Z",
+        planned_arrival: "2026-12-28T12:00:00Z"
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.add_leg(Leg {
+        id: "L2", tenant: org.clone(), journey_id: "J1", sequence: 2,
+        mode: .Rail, carrier: "rail-b", origin: "Rail Yard",
+        destination: "Seattle Store", planned_departure: "2026-12-28T13:00:00Z",
+        planned_arrival: "2026-12-29T18:00:00Z"
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.add_stop(Stop {
+        id: "STOP1", tenant: org.clone(), journey_id: "J1", leg_id: "L1",
+        sequence: 1, location: "PORT-A",
+        planned_arrival: "2026-12-28T09:00:00Z",
+        planned_departure: "2026-12-28T09:30:00Z"
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.add_stop(Stop {
+        id: "STOP2", tenant: org.clone(), journey_id: "J1", leg_id: "L2",
+        sequence: 1, location: "YARD-B",
+        planned_arrival: "2026-12-28T12:30:00Z",
+        planned_departure: "2026-12-28T13:00:00Z"
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.add_route_point(RoutePoint {
+        tenant: org.clone(), journey_id: "J1", sequence: 2, mode: .Rail,
+        location: "YARD-B"
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.add_route_point(RoutePoint {
+        tenant: org.clone(), journey_id: "J1", sequence: 1, mode: .Truck,
+        location: "PORT-A"
+    }) else {
+        assert false
+        return state
+    }
+    state
+}
+
+priv fn ev(id: str, key: str, event_type: EventType, occurred_at: str) -> IngestRequest {
+    IngestRequest {
+        event_id: id.clone(), idempotency_key: key.clone(), journey_id: "J1",
+        leg_id: .Some("L1"), stop_id: .None, event_type,
+        occurred_at: occurred_at.clone(), eta: .None, exception_code: .None,
+        location: .None
+    }
+}
+
+priv fn loc_req(entity: str, key: str, observed_at: str) -> ObservationRequest {
+    ObservationRequest {
+        entity_id: entity.clone(), kind: .Location, source: "gps-gateway",
+        observed_at: observed_at.clone(), received_at: observed_at.clone(),
+        latitude_micro: .Some(45_523_100), longitude_micro: .Some(-122_676_500),
+        accuracy_mm: .Some(5_000), temperature_milli_c: .None,
+        humidity_milli_pct: .None, condition_code: "",
+        confidence_bp: 9_500, idempotency_key: key.clone()
+    }
+}
+
+priv fn cond_req(entity: str, key: str, observed_at: str) -> ObservationRequest {
+    ObservationRequest {
+        entity_id: entity.clone(), kind: .Condition, source: "reefer-sensor",
+        observed_at: observed_at.clone(), received_at: observed_at.clone(),
+        latitude_micro: .None, longitude_micro: .None, accuracy_mm: .None,
+        temperature_milli_c: .Some(-18_000), humidity_milli_pct: .Some(65_000),
+        condition_code: "chilled", confidence_bp: 8_800, idempotency_key: key.clone()
+    }
+}
+
+priv fn build_observations(org: str) -> ObservationState {
+    let state = ObservationState.new(org)
+    let .Ok(()) = state.register_entity(TrackedEntity {
+        id: "A1", tenant: org.clone(), kind: .MovableAsset,
+        label: "Reefer trailer 1", shipment_id: .None
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.register_entity(TrackedEntity {
+        id: "C1", tenant: org.clone(), kind: .Cargo,
+        label: "Chilled cargo lot", shipment_id: .Some("SH1")
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.register_entity(TrackedEntity {
+        id: "V1", tenant: org.clone(), kind: .Vehicle,
+        label: "Tractor unit 9", shipment_id: .None
+    }) else {
+        assert false
+        return state
+    }
+    state
+}
+
+priv fn dispatch_req(id: str, incident: str, key: str) -> DispatchRequest {
+    DispatchRequest {
+        id: id.clone(), incident_id: incident.clone(), technician_id: "T1",
+        serialized_part: "SER-P1", autonomous: false, human_approved: false,
+        approved_by: .None, actor: "dispatcher-1",
+        timestamp: "2026-12-28T10:10:00Z", source: "dispatch-console",
+        idempotency_key: key.clone()
+    }
+}
+
+priv fn build_maintenance(org: str) -> MaintenanceState {
+    let state = MaintenanceState.new(org)
+    let .Ok(()) = state.register_technician(Technician {
+        id: "T1", tenant: org.clone(), qualification: "reefer", active: true
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.register_technician(Technician {
+        id: "T2", tenant: org.clone(), qualification: "reefer", active: false
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.register_technician(Technician {
+        id: "T3", tenant: org.clone(), qualification: "auto", active: true
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.register_part(SerializedPart {
+        serial: "SER-P1", tenant: org.clone(), product_id: "PUMP-1", status: .Available
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.register_part(SerializedPart {
+        serial: "SER-P2", tenant: org.clone(), product_id: "PUMP-1", status: .Quarantined
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.register_part(SerializedPart {
+        serial: "SER-P3", tenant: org.clone(), product_id: "BELT-1", status: .Available
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.report_incident(Incident {
+        id: "I1", tenant: org.clone(), kind: .Breakdown, asset_id: "A1",
+        work_order_id: "W1", description: "Reefer unit stopped cooling",
+        location: "YARD-1", required_qualification: "reefer",
+        reported_at: "2026-12-28T10:00:00Z", safety_critical: true, status: .Open
+    }) else {
+        assert false
+        return state
+    }
+    let .Ok(()) = state.report_incident(Incident {
+        id: "I2", tenant: org.clone(), kind: .Service, asset_id: "A2",
+        work_order_id: "W2", description: "Scheduled belt service",
+        location: "DEPOT-1", required_qualification: "auto",
+        reported_at: "2026-12-28T10:05:00Z", safety_critical: false, status: .Open
+    }) else {
+        assert false
+        return state
+    }
+    state
+}
+
+priv fn service_evidence(
+    upload: EvidenceUpload,
+    evidence_type: str,
+    captured_at: str,
+    incident_id: str,
+    actor: str
+) -> ServiceEvidenceRequest {
+    ServiceEvidenceRequest {
+        upload: upload.clone(), evidence_type: evidence_type.clone(), captured_at: captured_at.clone(),
+        incident_id: incident_id.clone(), actor: actor.clone()
+    }
+}
+
+priv fn rts_req(key: str) -> RtsRequest {
+    RtsRequest {
+        id: "R1", incident_id: "I1", technician_id: "T1", work_order_id: "W1",
+        checks: RtsChecks {
+            functional_test_passed: true, safety_check_passed: true,
+            parts_installed: true
+        },
+        evidence_ids: ["EV1"], actor: "T1",
+        timestamp: "2026-12-28T10:30:00Z", source: "field-mobile",
+        idempotency_key: key.clone()
+    }
+}
+
+priv fn closed_incident_state(org: str) -> MaintenanceState {
+    let state = build_maintenance(org)
+    let dispatch = dispatch_req("D1", "I1", "dispatch-1")
+    dispatch.human_approved = true
+    dispatch.approved_by = .Some("supervisor-1")
+    let .Ok(_) = state.dispatch(dispatch) else {
+        assert false
+        return state
+    }
+    let upload = evidence_upload(org, "EV1", "doc://service/photo1.jpg", "image/jpeg", "synthetic photo")
+    let .Ok(_) = state.add_service_evidence(service_evidence(upload, "photo", "2026-12-28T10:20:00Z", "I1", "T1")) else {
+        assert false
+        return state
+    }
+    let .Ok(_) = state.return_to_service(rts_req("rts-1")) else {
+        assert false
+        return state
+    }
+    state
+}
+
+test "manifest hierarchy containment transfer history and append-only events" {
+    let state = build_manifest("north")
+    assert state.nodes.len() == 5
+    assert node_lookup(state, "SH1") is .Some
+    assert node_lookup(state, "MISSING").is_none()
+    assert contains(state, "SH1", "SER1")
+    assert contains(state, "LOT1", "SER1")
+    assert contains(state, "SER1", "SER1")
+    assert !contains(state, "SER1", "LOT1")
+    assert !contains(state, "MISSING", "SER1")
+    let chain = ancestors(state, "SER1")
+    assert chain.len() == 4
+    assert chain[0] == "LOT1" && chain[1] == "PAL1" && chain[2] == "CONT1" && chain[3] == "SH1"
+    assert descendants(state, "SH1").len() == 5
+    assert descendants(state, "CONT1").len() == 4
+    assert can_contain(.Container, .Pallet) && !can_contain(.Serial, .Lot)
+    assert parse_node_kind("lot") is .Some(.Lot)
+    assert parse_node_kind("unknown").is_none()
+
+    let duplicate = state.clone()
+    let .Err(dup_error) = duplicate.add_node(t_node("north", "SER1", .Serial, .Some("LOT1"), "shipper-a", "custodian-a")) else {
+        assert false
+        return
+    }
+    assert dup_error == .DuplicateNode
+
+    let root_serial = state.clone()
+    let .Err(root_error) = root_serial.add_node(t_node("north", "SER-X", .Serial, .None, "shipper-a", "custodian-a")) else {
+        assert false
+        return
+    }
+    assert root_error == .InvalidParent
+
+    let nested_serial = state.clone()
+    let .Err(containment_error) = nested_serial.add_node(t_node("north", "LOT-X", .Lot, .Some("SER1"), "shipper-a", "custodian-a")) else {
+        assert false
+        return
+    }
+    assert containment_error == .InvalidContainment
+
+    let missing_parent = state.clone()
+    let .Err(parent_error) = missing_parent.add_node(t_node("north", "LOT-X", .Lot, .Some("GHOST"), "shipper-a", "custodian-a")) else {
+        assert false
+        return
+    }
+    assert parent_error == .UnknownNode
+
+    let wrong_tenant = state.clone()
+    let .Err(tenant_error) = wrong_tenant.add_node(t_node("south", "LOT-X", .Lot, .Some("PAL1"), "shipper-a", "custodian-a")) else {
+        assert false
+        return
+    }
+    assert tenant_error == .TenantMismatch
+
+    let bad_qty = state.clone()
+    let bad_node = t_node("north", "LOT-X", .Lot, .Some("PAL1"), "shipper-a", "custodian-a")
+    bad_node.declared_qty = 0
+    let .Err(qty_error) = bad_qty.add_node(bad_node) else {
+        assert false
+        return
+    }
+    assert qty_error == .InvalidQuantity
+
+    let before = state.clone()
+    let first_request = transfer_req(.Custody, "carrier-b", "xfer-1")
+    let .Ok(first) = state.transfer(first_request) else {
+        assert false
+        return
+    }
+    assert !first.duplicate && first.transfer.seq == 1
+    assert first.transfer.from_party == "custodian-a"
+    assert first.transfer.to_party == "carrier-b"
+    assert first.transfer.kind == .Custody
+    assert first.transfer.actor == "dispatcher-1"
+    assert first.transfer.timestamp == "2026-12-28T08:00:00Z"
+    assert first.transfer.source == "manual-scan"
+    assert first.transfer.idempotency_key == "xfer-1"
+    let sh1 = match node_lookup(state, "SH1") {
+        .Some(value) => value,
+        .None => t_node("north", "X", .Shipment, .None, "x", "y")
+    }
+    assert sh1.custodian == "carrier-b" && sh1.owner == "shipper-a"
+
+    // Redelivery is idempotent and changed payload under the same key conflicts.
+    let .Ok(replay) = state.transfer(first_request) else {
+        assert false
+        return
+    }
+    assert replay.duplicate && replay.transfer == first.transfer
+    assert state.transfers.len() == 1
+    let changed = transfer_req(.Custody, "carrier-c", "xfer-1")
+    let before_conflict = state.clone()
+    let .Err(conflict) = state.transfer(changed) else {
+        assert false
+        return
+    }
+    assert conflict == .IdempotencyConflict
+    assert state == before_conflict
+    let noop = transfer_req(.Custody, "carrier-b", "xfer-noop")
+    let .Err(noop_error) = state.transfer(noop) else {
+        assert false
+        return
+    }
+    assert noop_error == .InvalidTransfer
+
+    let .Ok(second) = state.transfer(transfer_req(.Ownership, "buyer-b", "xfer-2")) else {
+        assert false
+        return
+    }
+    assert second.transfer.seq == 2 && second.transfer.kind == .Ownership
+    assert second.transfer.from_party == "shipper-a" && second.transfer.to_party == "buyer-b"
+    assert state.transfers[0] == first.transfer
+    let history = transfer_history(state, "SH1", 10)
+    assert history.len() == 2
+    assert history[0] == first.transfer && history[1] == second.transfer
+    let bounded = transfer_history(state, "SH1", 1)
+    assert bounded.len() == 1 && bounded[0] == second.transfer
+    assert transfer_history(state, "SH1", 0).is_empty()
+    assert state.events.len() >= 3
+    let event = state.events[0].clone()
+    assert event.kind == "node_added"
+    assert before.transfers.is_empty() && state.transfers.len() == 2
+
+    // Tenant isolation and deterministic replay of a complete sequence.
+    let north = build_transferred("north")
+    let south = build_transferred("south")
+    assert north != south
+    assert north.organization == "north" && south.organization == "south"
+    assert node_lookup(south, "SH1") is .Some
+    assert transfer_history(south, "SH1", 10).len() == 2
+    assert transfer_history(south, "SH1", 10)[0].idempotency_key == "xfer-1"
+    assert build_transferred("north") == north
+    let south_wrong = ManifestState.new("south")
+    let .Err(cross) = south_wrong.add_node(t_node("north", "SH1", .Shipment, .None, "shipper-a", "custodian-a")) else {
+        assert false
+        return
+    }
+    assert cross == .TenantMismatch
+    let empty_south = ManifestState.new("south")
+    assert transfer_history(empty_south, "SH1", 10).is_empty()
+    assert !contains(empty_south, "SH1", "SER1")
+}
+
+test "manifest discrepancies and proof of delivery evidence metadata" {
+    let state = build_manifest("north")
+    let over = DiscrepancyRequest {
+        id: "DISC1", shipment_id: "SH1", node_id: .Some("PAL1"), kind: .Overage,
+        expected_qty: 10, actual_qty: 12, damaged_qty: 0,
+        note: "Two extra cartons at receiving", actor: "receiver-1",
+        timestamp: "2026-12-28T11:00:00Z", source: "scan-gate",
+        idempotency_key: "disc-over"
+    }
+    let .Ok(over_post) = state.record_discrepancy(over) else {
+        assert false
+        return
+    }
+    assert !over_post.duplicate && over_post.record.seq == 1
+    assert over_post.record.kind == .Overage && over_post.record.actor == "receiver-1"
+    assert over_post.record.source == "scan-gate" && over_post.record.idempotency_key == "disc-over"
+    let .Ok(over_replay) = state.record_discrepancy(over) else {
+        assert false
+        return
+    }
+    assert over_replay.duplicate && over_replay.record == over_post.record
+    assert state.discrepancies.len() == 1
+    let changed = DiscrepancyRequest {
+        id: "DISC1", shipment_id: "SH1", node_id: .Some("PAL1"), kind: .Overage,
+        expected_qty: 10, actual_qty: 13, damaged_qty: 0,
+        note: "Two extra cartons at receiving", actor: "receiver-1",
+        timestamp: "2026-12-28T11:00:00Z", source: "scan-gate",
+        idempotency_key: "disc-over"
+    }
+    let before_conflict = state.clone()
+    let .Err(conflict) = state.record_discrepancy(changed) else {
+        assert false
+        return
+    }
+    assert conflict == .IdempotencyConflict
+    assert state == before_conflict
+
+    let short = DiscrepancyRequest {
+        id: "DISC2", shipment_id: "SH1", node_id: .None, kind: .Shortage,
+        expected_qty: 10, actual_qty: 8, damaged_qty: 0,
+        note: "Two cartons missing", actor: "receiver-1",
+        timestamp: "2026-12-28T11:05:00Z", source: "scan-gate",
+        idempotency_key: "disc-short"
+    }
+    let .Ok(_) = state.record_discrepancy(short) else {
+        assert false
+        return
+    }
+    let damage = DiscrepancyRequest {
+        id: "DISC3", shipment_id: "SH1", node_id: .Some("SER1"), kind: .Damage,
+        expected_qty: 10, actual_qty: 10, damaged_qty: 2,
+        note: "Crushed corner on two units", actor: "receiver-1",
+        timestamp: "2026-12-28T11:10:00Z", source: "photo-capture",
+        idempotency_key: "disc-damage"
+    }
+    let .Ok(_) = state.record_discrepancy(damage) else {
+        assert false
+        return
+    }
+    let discrepancy = DiscrepancyRequest {
+        id: "DISC4", shipment_id: "SH1", node_id: .None, kind: .Discrepancy,
+        expected_qty: 10, actual_qty: 9, damaged_qty: 0,
+        note: "Count differs without classification", actor: "receiver-1",
+        timestamp: "2026-12-28T11:15:00Z", source: "manual-count",
+        idempotency_key: "disc-misc"
+    }
+    let .Ok(_) = state.record_discrepancy(discrepancy) else {
+        assert false
+        return
+    }
+    let summary = match discrepancy_summary(state, "SH1") {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert summary.overage_count == 1 && summary.total_overage_qty == 2
+    assert summary.shortage_count == 1 && summary.total_shortage_qty == 2
+    assert summary.damage_count == 1 && summary.total_damaged_qty == 2
+    assert summary.discrepancy_count == 1
+    assert discrepancy_summary(state, "MISSING").is_none()
+
+    let bad_over = DiscrepancyRequest {
+        id: "DISC-BAD", shipment_id: "SH1", node_id: .None, kind: .Overage,
+        expected_qty: 10, actual_qty: 10, damaged_qty: 0,
+        note: "invalid overage", actor: "receiver-1",
+        timestamp: "2026-12-28T11:20:00Z", source: "scan-gate",
+        idempotency_key: "disc-bad"
+    }
+    let before_bad = state.clone()
+    let .Err(bad_error) = state.record_discrepancy(bad_over) else {
+        assert false
+        return
+    }
+    assert bad_error == .InvalidDiscrepancy
+    assert state == before_bad
+    let dup_id = DiscrepancyRequest {
+        id: "DISC1", shipment_id: "SH1", node_id: .None, kind: .Shortage,
+        expected_qty: 10, actual_qty: 9, damaged_qty: 0,
+        note: "duplicate id", actor: "receiver-1",
+        timestamp: "2026-12-28T11:25:00Z", source: "scan-gate",
+        idempotency_key: "disc-dup-id"
+    }
+    let .Err(dup_error) = state.record_discrepancy(dup_id) else {
+        assert false
+        return
+    }
+    assert dup_error == .DuplicateDiscrepancy
+    let unknown_ship = DiscrepancyRequest {
+        id: "DISC-X", shipment_id: "SH-NONE", node_id: .None, kind: .Shortage,
+        expected_qty: 10, actual_qty: 9, damaged_qty: 0,
+        note: "unknown shipment", actor: "receiver-1",
+        timestamp: "2026-12-28T11:30:00Z", source: "scan-gate",
+        idempotency_key: "disc-unknown"
+    }
+    let .Err(ship_error) = state.record_discrepancy(unknown_ship) else {
+        assert false
+        return
+    }
+    assert ship_error == .UnknownShipment
+    let outside_node = DiscrepancyRequest {
+        id: "DISC-Y", shipment_id: "SH1", node_id: .Some("GHOST"), kind: .Damage,
+        expected_qty: 10, actual_qty: 10, damaged_qty: 1,
+        note: "unknown node", actor: "receiver-1",
+        timestamp: "2026-12-28T11:35:00Z", source: "scan-gate",
+        idempotency_key: "disc-ghost"
+    }
+    let .Err(node_error) = state.record_discrepancy(outside_node) else {
+        assert false
+        return
+    }
+    assert node_error == .UnknownNode
+
+    let upload = evidence_upload("north", "EV1", "doc://pod/signature.png", "image/png", "synthetic signature")
+    let .Ok(evidence) = state.add_evidence(upload, "signature", "2026-12-28T12:00:00Z", "receiver-1") else {
+        assert false
+        return
+    }
+    assert evidence.id == "EV1" && evidence.evidence_type == "signature"
+    assert evidence.content_type == "image/png" && evidence.byte_size == 19
+    assert evidence.sha256.len() == 64 && hash_hex_valid(evidence.sha256)
+    assert evidence.actor == "receiver-1" && evidence.captured_at == "2026-12-28T12:00:00Z"
+    let encoded_evidence = std.json.encode(evidence)
+    assert !encoded_evidence.contains("synthetic signature")
+    assert evidence_lookup(state, "EV1") is .Some
+    let .Err(dup_evidence) = state.add_evidence(
+        evidence_upload("north", "EV1", "doc://pod/signature2.png", "image/png", "other"),
+        "signature", "2026-12-28T12:01:00Z", "receiver-1"
+    ) else {
+        assert false
+        return
+    }
+    assert dup_evidence == .DuplicateEvidence
+    let .Err(cross_evidence) = state.add_evidence(
+        evidence_upload("south", "EV2", "doc://pod/signature.png", "image/png", "other"),
+        "signature", "2026-12-28T12:02:00Z", "receiver-1"
+    ) else {
+        assert false
+        return
+    }
+    assert cross_evidence == .TenantMismatch
+    let .Err(unsupported) = state.add_evidence(
+        evidence_upload("north", "EV3", "doc://pod/file.csv", "text/csv", "a,b"),
+        "document", "2026-12-28T12:03:00Z", "receiver-1"
+    ) else {
+        assert false
+        return
+    }
+    assert unsupported == .UnsupportedEvidenceType
+    let .Err(empty_error) = state.add_evidence(
+        evidence_upload("north", "EV4", "doc://pod/empty.pdf", "application/pdf", ""),
+        "document", "2026-12-28T12:04:00Z", "receiver-1"
+    ) else {
+        assert false
+        return
+    }
+    assert empty_error == .InvalidEvidence
+
+    let pod_request = PodRequest {
+        id: "POD1", shipment_id: "SH1", recipient: "store-receiver",
+        delivered_at: "2026-12-28T11:55:00Z", recorded_at: "2026-12-28T12:05:00Z",
+        actor: "receiver-1", source: "mobile-pod", idempotency_key: "pod-1",
+        evidence_ids: ["EV1"]
+    }
+    let .Ok(pod_post) = state.record_pod(pod_request) else {
+        assert false
+        return
+    }
+    assert !pod_post.duplicate && pod_post.pod.id == "POD1"
+    assert pod_post.pod.shipment_id == "SH1" && pod_post.pod.recipient == "store-receiver"
+    assert pod_post.pod.evidence_ids == ["EV1"]
+    assert pod_lookup(state, "POD1") is .Some
+    let .Ok(pod_replay) = state.record_pod(pod_request) else {
+        assert false
+        return
+    }
+    assert pod_replay.duplicate && pod_replay.pod == pod_post.pod
+    assert state.pods.len() == 1
+    let pod_changed = PodRequest {
+        id: "POD1", shipment_id: "SH1", recipient: "different-recipient",
+        delivered_at: "2026-12-28T11:55:00Z", recorded_at: "2026-12-28T12:05:00Z",
+        actor: "receiver-1", source: "mobile-pod", idempotency_key: "pod-1",
+        evidence_ids: ["EV1"]
+    }
+    let before_pod = state.clone()
+    let .Err(pod_conflict) = state.record_pod(pod_changed) else {
+        assert false
+        return
+    }
+    assert pod_conflict == .IdempotencyConflict
+    assert state == before_pod
+    let no_evidence = PodRequest {
+        id: "POD2", shipment_id: "SH1", recipient: "store-receiver",
+        delivered_at: "2026-12-28T11:55:00Z", recorded_at: "2026-12-28T12:05:00Z",
+        actor: "receiver-1", source: "mobile-pod", idempotency_key: "pod-2",
+        evidence_ids: []
+    }
+    let .Err(evidence_required) = state.record_pod(no_evidence) else {
+        assert false
+        return
+    }
+    assert evidence_required == .EvidenceRequired
+    let unknown_evidence = PodRequest {
+        id: "POD2", shipment_id: "SH1", recipient: "store-receiver",
+        delivered_at: "2026-12-28T11:55:00Z", recorded_at: "2026-12-28T12:05:00Z",
+        actor: "receiver-1", source: "mobile-pod", idempotency_key: "pod-2",
+        evidence_ids: ["EV-MISSING"]
+    }
+    let .Err(unknown_ev) = state.record_pod(unknown_evidence) else {
+        assert false
+        return
+    }
+    assert unknown_ev == .UnknownEvidence
+    let backwards_time = PodRequest {
+        id: "POD2", shipment_id: "SH1", recipient: "store-receiver",
+        delivered_at: "2026-12-28T12:10:00Z", recorded_at: "2026-12-28T12:05:00Z",
+        actor: "receiver-1", source: "mobile-pod", idempotency_key: "pod-2",
+        evidence_ids: ["EV1"]
+    }
+    let .Err(time_error) = state.record_pod(backwards_time) else {
+        assert false
+        return
+    }
+    assert time_error == .InvalidTimestamp
+    let dup_pod = PodRequest {
+        id: "POD1", shipment_id: "SH1", recipient: "store-receiver",
+        delivered_at: "2026-12-28T11:55:00Z", recorded_at: "2026-12-28T12:05:00Z",
+        actor: "receiver-1", source: "mobile-pod", idempotency_key: "pod-other",
+        evidence_ids: ["EV1"]
+    }
+    let .Err(dup_pod_error) = state.record_pod(dup_pod) else {
+        assert false
+        return
+    }
+    assert dup_pod_error == .DuplicatePod
+    let too_many_evidence = PodRequest {
+        id: "POD2", shipment_id: "SH1", recipient: "store-receiver",
+        delivered_at: "2026-12-28T11:55:00Z", recorded_at: "2026-12-28T12:05:00Z",
+        actor: "receiver-1", source: "mobile-pod", idempotency_key: "pod-2",
+        evidence_ids: ["EV1", "EV1", "EV1", "EV1", "EV1", "EV1", "EV1", "EV1", "EV1"]
+    }
+    let .Err(too_many) = state.record_pod(too_many_evidence) else {
+        assert false
+        return
+    }
+    assert too_many == .InvalidEvidence
+}
+
+test "multimodal journey route leg stop validation and projections" {
+    let state = build_journey("north")
+    assert state.journeys.len() == 1 && state.legs.len() == 2 && state.stops.len() == 2
+    let route = journey_route(state, "J1")
+    assert route.len() == 2 && route[0].sequence == 1 && route[0].location == "PORT-A"
+    assert route[1].mode == .Rail && route[1].location == "YARD-B"
+    assert parse_mode("vessel") is .Some(.Vessel)
+    assert parse_mode("teleport").is_none()
+    assert mode_wire(.Intermodal) == "intermodal"
+    assert journey_status_wire(.Exception) == "exception"
+    assert freshness_wire(.Fresh) == "fresh"
+    assert eta_status_wire(.Late) == "late"
+
+    let duplicate_leg = state.clone()
+    let .Err(leg_error) = duplicate_leg.add_leg(Leg {
+        id: "L1", tenant: "north", journey_id: "J1", sequence: 3,
+        mode: .Truck, carrier: "carrier-a", origin: "A", destination: "B",
+        planned_departure: "2026-12-28T08:00:00Z",
+        planned_arrival: "2026-12-28T09:00:00Z"
+    }) else {
+        assert false
+        return
+    }
+    assert leg_error == .DuplicateLeg
+    let bad_leg = state.clone()
+    let .Err(bad_leg_error) = bad_leg.add_leg(Leg {
+        id: "L3", tenant: "north", journey_id: "J1", sequence: 3,
+        mode: .Truck, carrier: "carrier-a", origin: "A", destination: "B",
+        planned_departure: "2026-12-28T10:00:00Z",
+        planned_arrival: "2026-12-28T09:00:00Z"
+    }) else {
+        assert false
+        return
+    }
+    assert bad_leg_error == .InvalidLeg
+    let missing_journey = state.clone()
+    let .Err(missing_journey_error) = missing_journey.add_leg(Leg {
+        id: "L3", tenant: "north", journey_id: "J-MISSING", sequence: 3,
+        mode: .Truck, carrier: "carrier-a", origin: "A", destination: "B",
+        planned_departure: "2026-12-28T08:00:00Z",
+        planned_arrival: "2026-12-28T09:00:00Z"
+    }) else {
+        assert false
+        return
+    }
+    assert missing_journey_error == .UnknownJourney
+    let wrong_stop = state.clone()
+    let .Err(stop_error) = wrong_stop.add_stop(Stop {
+        id: "STOP3", tenant: "north", journey_id: "J1", leg_id: "L1",
+        sequence: 2, location: "PORT-A",
+        planned_arrival: "2026-12-28T10:00:00Z",
+        planned_departure: "2026-12-28T09:00:00Z"
+    }) else {
+        assert false
+        return
+    }
+    assert stop_error == .InvalidStop
+    let no_leg = state.clone()
+    let .Err(leg_missing) = no_leg.add_stop(Stop {
+        id: "STOP3", tenant: "north", journey_id: "J1", leg_id: "L-MISSING",
+        sequence: 2, location: "PORT-A",
+        planned_arrival: "2026-12-28T09:00:00Z",
+        planned_departure: "2026-12-28T10:00:00Z"
+    }) else {
+        assert false
+        return
+    }
+    assert leg_missing == .UnknownLeg
+    let dup_route = state.clone()
+    let .Err(route_error) = dup_route.add_route_point(RoutePoint {
+        tenant: "north", journey_id: "J1", sequence: 1, mode: .Truck,
+        location: "PORT-A"
+    }) else {
+        assert false
+        return
+    }
+    assert route_error == .DuplicateRoutePoint
+    let wrong_tenant = state.clone()
+    let .Err(tenant_error) = wrong_tenant.add_journey(Journey {
+        id: "J2", tenant: "south", shipment_id: "SH1", origin: "A",
+        destination: "B", planned_eta: .None
+    }) else {
+        assert false
+        return
+    }
+    assert tenant_error == .TenantMismatch
+
+    let empty = project_journey(state, "J1", tts("2026-12-28T09:00:00Z"), 3600)
+    match empty {
+        .Some(value) => {
+            assert value.status == .Planned && value.freshness == .Unknown
+            assert value.eta_status == .Unknown && value.accepted_events == 0
+            assert value.last_event_id.is_none() && value.current_eta.is_none()
+        },
+        .None => assert false
+    }
+    assert project_journey(state, "J-MISSING", tts("2026-12-28T09:00:00Z"), 3600).is_none()
+
+    let updated = ev("E2", "key-e2", .EtaUpdate, "2026-12-28T09:00:00Z")
+    updated.eta = .Some("2026-12-29T19:00:00Z")
+    let .Ok(second) = state.ingest(updated, "2026-12-28T09:01:00Z") else {
+        assert false
+        return
+    }
+    assert !second.duplicate && !second.out_of_order && second.seq == 1
+    let departed = ev("E1", "key-e1", .Departed, "2026-12-28T08:00:00Z")
+    let .Ok(first_late) = state.ingest(departed, "2026-12-28T09:02:00Z") else {
+        assert false
+        return
+    }
+    assert first_late.seq == 2 && first_late.out_of_order && !first_late.duplicate
+    // History preserves append order while projection replays occurred_at order.
+    assert state.events[0].event_id == "E2" && state.events[1].event_id == "E1"
+    let projected = match project_journey(state, "J1", tts("2026-12-28T09:30:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert projected.status == .InTransit
+    assert projected.current_eta == .Some("2026-12-29T19:00:00Z")
+    assert projected.eta_status == .Late
+    assert projected.freshness == .Fresh
+    assert projected.last_event_id == .Some("E2")
+    assert projected.accepted_events == 2
+    assert state.events.len() == 2 && state.dedup.len() == 2
+
+    // Redelivery with a later received_at is a duplicate, not a new history entry.
+    let .Ok(redelivered) = state.ingest(updated, "2026-12-28T09:40:00Z") else {
+        assert false
+        return
+    }
+    assert redelivered.duplicate && redelivered.seq == second.seq
+    assert state.events.len() == 2 && state.dedup.len() == 2
+    let conflict = ev("E2", "key-e2", .EtaUpdate, "2026-12-28T09:00:00Z")
+    conflict.eta = .Some("2026-12-29T20:00:00Z")
+    let before_conflict = state.clone()
+    let .Err(conflict_error) = state.ingest(conflict, "2026-12-28T09:41:00Z") else {
+        assert false
+        return
+    }
+    assert conflict_error == .IdempotencyConflict
+    assert state == before_conflict
+    // Reusing an existing event id under a different key also conflicts.
+    let same_id = ev("E2", "key-other", .EtaUpdate, "2026-12-28T09:00:00Z")
+    same_id.eta = .Some("2026-12-29T19:00:00Z")
+    let .Err(event_id_conflict) = state.ingest(same_id, "2026-12-28T09:42:00Z") else {
+        assert false
+        return
+    }
+    assert event_id_conflict == .IdempotencyConflict
+
+    let exception = ev("E3", "key-e3", .Exception, "2026-12-28T10:00:00Z")
+    exception.exception_code = .Some("road_closure")
+    let .Ok(_) = state.ingest(exception, "2026-12-28T10:01:00Z") else {
+        assert false
+        return
+    }
+    let with_exception = match project_journey(state, "J1", tts("2026-12-28T10:30:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert with_exception.status == .Exception
+    assert with_exception.exception_code == .Some("road_closure")
+    assert with_exception.eta_status == .Late
+    let cleared = ev("E4", "key-e4", .ExceptionCleared, "2026-12-28T11:00:00Z")
+    let .Ok(_) = state.ingest(cleared, "2026-12-28T11:01:00Z") else {
+        assert false
+        return
+    }
+    let after_clear = match project_journey(state, "J1", tts("2026-12-28T11:30:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert after_clear.status == .InTransit && after_clear.exception_code.is_none()
+    let earlier_eta = ev("E5", "key-e5", .EtaUpdate, "2026-12-28T12:00:00Z")
+    earlier_eta.eta = .Some("2026-12-29T17:30:00Z")
+    let .Ok(_) = state.ingest(earlier_eta, "2026-12-28T12:01:00Z") else {
+        assert false
+        return
+    }
+    let early = match project_journey(state, "J1", tts("2026-12-28T12:30:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert early.eta_status == .Early && early.status == .InTransit
+    let delivered = ev("E6", "key-e6", .Delivered, "2026-12-28T14:00:00Z")
+    delivered.leg_id = .None
+    let .Ok(_) = state.ingest(delivered, "2026-12-28T14:01:00Z") else {
+        assert false
+        return
+    }
+    let done = match project_journey(state, "J1", tts("2026-12-28T14:30:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert done.status == .Delivered && done.eta_status == .Early
+    // Staleness and future-clock readings become explicitly stale/unknown.
+    let stale = match project_journey(state, "J1", tts("2026-12-29T00:00:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert stale.freshness == .Stale && stale.status == .Delivered
+    let future = match project_journey(state, "J1", tts("2026-12-27T00:00:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert future.freshness == .Unknown
+    assert state.events.len() == 6
+
+    // Stop arrival/departure projection is also derived in occurred_at order.
+    let stop_departed = ev("S2", "key-s2", .StopDeparted, "2026-12-28T07:30:00Z")
+    stop_departed.stop_id = .Some("STOP1")
+    stop_departed.leg_id = .Some("L1")
+    let .Ok(stop_first) = state.ingest(stop_departed, "2026-12-28T07:31:00Z") else {
+        assert false
+        return
+    }
+    assert stop_first.seq == 7 && stop_first.out_of_order
+    let stop_arrived = ev("S1", "key-s1", .StopArrived, "2026-12-28T07:00:00Z")
+    stop_arrived.stop_id = .Some("STOP1")
+    stop_arrived.leg_id = .Some("L1")
+    let .Ok(_) = state.ingest(stop_arrived, "2026-12-28T07:32:00Z") else {
+        assert false
+        return
+    }
+    let stop_view = match project_stop(state, "STOP1", tts("2026-12-28T07:45:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert stop_view.arrived_at == .Some("2026-12-28T07:00:00Z")
+    assert stop_view.departed_at == .Some("2026-12-28T07:30:00Z")
+    assert stop_view.freshness == .Fresh && stop_view.accepted_events == 2
+    assert project_stop(state, "STOP-MISSING", tts("2026-12-28T07:45:00Z"), 3600).is_none()
+
+    // Validation failure cases remain atomic.
+    let invalid = build_journey("north")
+    let before_invalid = invalid.clone()
+    let bad_eta = ev("X1", "key-x1", .EtaUpdate, "2026-12-28T09:00:00Z")
+    let .Err(eta_error) = invalid.ingest(bad_eta, "2026-12-28T09:01:00Z") else {
+        assert false
+        return
+    }
+    assert eta_error == .InvalidEvent
+    let bad_exception = ev("X2", "key-x2", .Exception, "2026-12-28T09:00:00Z")
+    let .Err(exception_error) = invalid.ingest(bad_exception, "2026-12-28T09:01:00Z") else {
+        assert false
+        return
+    }
+    assert exception_error == .InvalidEvent
+    let bad_stop = ev("X3", "key-x3", .StopArrived, "2026-12-28T09:00:00Z")
+    let .Err(stop_event_error) = invalid.ingest(bad_stop, "2026-12-28T09:01:00Z") else {
+        assert false
+        return
+    }
+    assert stop_event_error == .InvalidEvent
+    let bad_leg_ref = ev("X4", "key-x4", .Arrived, "2026-12-28T09:00:00Z")
+    bad_leg_ref.leg_id = .Some("L-MISSING")
+    let .Err(leg_ref_error) = invalid.ingest(bad_leg_ref, "2026-12-28T09:01:00Z") else {
+        assert false
+        return
+    }
+    assert leg_ref_error == .UnknownLeg
+    let bad_stop_ref = ev("X5", "key-x5", .StopArrived, "2026-12-28T09:00:00Z")
+    bad_stop_ref.stop_id = .Some("STOP-MISSING")
+    let .Err(stop_ref_error) = invalid.ingest(bad_stop_ref, "2026-12-28T09:01:00Z") else {
+        assert false
+        return
+    }
+    assert stop_ref_error == .UnknownStop
+    let bad_time = ev("X6", "key-x6", .Departed, "not-a-time")
+    let .Err(time_error) = invalid.ingest(bad_time, "2026-12-28T09:01:00Z") else {
+        assert false
+        return
+    }
+    assert time_error == .InvalidTimestamp
+    assert invalid == before_invalid
+
+    // Determinism: different ingestion order produces the same projection.
+    let a = build_journey("north")
+    let b = build_journey("north")
+    let ev_a = ev("EA", "key-ea", .Departed, "2026-12-28T08:00:00Z")
+    let ev_b = ev("EB", "key-eb", .Arrived, "2026-12-28T14:00:00Z")
+    let .Ok(_) = a.ingest(ev_a, "2026-12-28T08:01:00Z") else {
+        assert false
+        return
+    }
+    let .Ok(_) = a.ingest(ev_b, "2026-12-28T14:01:00Z") else {
+        assert false
+        return
+    }
+    let .Ok(_) = b.ingest(ev_b, "2026-12-28T14:01:00Z") else {
+        assert false
+        return
+    }
+    let .Ok(_) = b.ingest(ev_a, "2026-12-28T08:01:00Z") else {
+        assert false
+        return
+    }
+    let now = tts("2026-12-28T14:30:00Z")
+    assert project_journey(a, "J1", now, 3600) == project_journey(b, "J1", now, 3600)
+    assert a != b
+
+    // Tenant isolation: independent state and identical local IDs.
+    let south = build_journey("south")
+    let south_now = project_journey(south, "J1", tts("2026-12-28T09:00:00Z"), 3600)
+    match south_now {
+        .Some(value) => assert value.accepted_events == 0 && value.freshness == .Unknown,
+        .None => assert false
+    }
+    let .Ok(_) = south.ingest(ev("E1", "key-e1", .Departed, "2026-12-28T08:00:00Z"), "2026-12-28T08:01:00Z") else {
+        assert false
+        return
+    }
+    let north_proj = match project_journey(state, "J1", tts("2026-12-28T14:30:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert north_proj.accepted_events == 8
+}
+
+test "location and condition observations with freshness and bounded history" {
+    let state = build_observations("north")
+    let asset = match entity_lookup(state, "A1") {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert asset.kind == .MovableAsset && tracked_kind_wire(asset.kind) == "movable_asset"
+    assert entity_lookup(state, "C1") is .Some
+    assert entity_lookup(state, "V1") is .Some
+    assert tracked_kind_wire(.Cargo) == "cargo" && tracked_kind_wire(.Vehicle) == "vehicle"
+    assert entity_lookup(state, "MISSING").is_none()
+    let duplicate = state.clone()
+    let .Err(dup_error) = duplicate.register_entity(TrackedEntity {
+        id: "A1", tenant: "north", kind: .Vehicle, label: "Duplicate", shipment_id: .None
+    }) else {
+        assert false
+        return
+    }
+    assert dup_error == .DuplicateEntity
+    let wrong_tenant = state.clone()
+    let .Err(tenant_error) = wrong_tenant.register_entity(TrackedEntity {
+        id: "X1", tenant: "south", kind: .Vehicle, label: "Synthetic", shipment_id: .None
+    }) else {
+        assert false
+        return
+    }
+    assert tenant_error == .TenantMismatch
+    let empty_label = state.clone()
+    let .Err(label_error) = empty_label.register_entity(TrackedEntity {
+        id: "X2", tenant: "north", kind: .Vehicle, label: " ", shipment_id: .None
+    }) else {
+        assert false
+        return
+    }
+    assert label_error == .InvalidText
+
+    let first = loc_req("A1", "loc-1", "2026-12-28T10:00:00Z")
+    let .Ok(first_post) = state.ingest(first) else {
+        assert false
+        return
+    }
+    assert !first_post.duplicate && first_post.seq == 1
+    assert first_post.observation.source == "gps-gateway"
+    assert first_post.observation.accuracy_mm == .Some(5_000)
+    assert first_post.observation.confidence_bp == 9_500
+    assert first_post.observation.observed_at == "2026-12-28T10:00:00Z"
+    assert first_post.observation.received_at == "2026-12-28T10:00:00Z"
+    let .Ok(first_replay) = state.ingest(first) else {
+        assert false
+        return
+    }
+    assert first_replay.duplicate && first_replay.observation == first_post.observation
+    assert state.observations.len() == 1
+    let changed = loc_req("A1", "loc-1", "2026-12-28T10:00:00Z")
+    changed.confidence_bp = 8_000
+    let before_conflict = state.clone()
+    let .Err(conflict) = state.ingest(changed) else {
+        assert false
+        return
+    }
+    assert conflict == .IdempotencyConflict
+    assert state == before_conflict
+
+    // Older observation received later does not displace the latest by observed_at.
+    let older = loc_req("A1", "loc-older", "2026-12-28T09:50:00Z")
+    older.received_at = "2026-12-28T10:05:00Z"
+    older.latitude_micro = .Some(44_000_000)
+    older.source = "manual-scan"
+    let .Ok(_) = state.ingest(older) else {
+        assert false
+        return
+    }
+    let view = match last_location(state, "A1", tts("2026-12-28T10:10:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert view.known && view.freshness == .Fresh
+    assert view.latitude_micro == .Some(45_523_100)
+    assert view.longitude_micro == .Some(-122_676_500)
+    assert view.source == "gps-gateway" && view.accuracy_mm == .Some(5_000)
+    assert view.confidence_bp == 9_500
+    assert view.observed_at == "2026-12-28T10:00:00Z"
+    assert view.received_at == "2026-12-28T10:00:00Z"
+    assert view.entity_kind == .MovableAsset
+
+    // Stale and future readings are explicitly unknown but keep provenance metadata.
+    let stale = match last_location(state, "A1", tts("2026-12-28T12:00:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert !stale.known && stale.freshness == .Stale
+    assert stale.latitude_micro.is_none() && stale.longitude_micro.is_none()
+    assert stale.source == "gps-gateway" && stale.observed_at == "2026-12-28T10:00:00Z"
+    assert stale.confidence_bp == 9_500
+    let future = match last_location(state, "A1", tts("2026-12-28T09:00:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert !future.known && future.freshness == .Unknown
+    assert future.latitude_micro.is_none()
+    assert last_location(state, "MISSING", tts("2026-12-28T10:10:00Z"), 3600).is_none()
+    assert last_location(state, "C1", tts("2026-12-28T10:10:00Z"), 3600).is_none()
+
+    let history = observation_history(state, "A1", .Location, 10)
+    assert history.len() == 2
+    assert history[0].idempotency_key == "loc-1"
+    assert history[1].idempotency_key == "loc-older"
+    assert history[1].source == "manual-scan"
+    let newest = observation_history(state, "A1", .Location, 1)
+    assert newest.len() == 1 && newest[0].idempotency_key == "loc-1"
+    assert observation_history(state, "A1", .Location, 0).is_empty()
+    assert observation_history(state, "A1", .Condition, 10).is_empty()
+    assert observation_history(state, "MISSING", .Location, 10).is_empty()
+
+    // Condition readings with confidence and stale invalidation.
+    let cold = cond_req("C1", "cond-1", "2026-12-28T10:00:00Z")
+    let .Ok(cond_post) = state.ingest(cold) else {
+        assert false
+        return
+    }
+    assert !cond_post.duplicate && cond_post.observation.kind == .Condition
+    assert cond_post.observation.temperature_milli_c == .Some(-18_000)
+    assert cond_post.observation.humidity_milli_pct == .Some(65_000)
+    let condition = match last_condition(state, "C1", tts("2026-12-28T10:10:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert condition.known && condition.freshness == .Fresh
+    assert condition.temperature_milli_c == .Some(-18_000)
+    assert condition.humidity_milli_pct == .Some(65_000)
+    assert condition.condition_code == .Some("chilled")
+    assert condition.entity_kind == .Cargo && condition.confidence_bp == 8_800
+    let stale_condition = match last_condition(state, "C1", tts("2026-12-28T12:00:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert !stale_condition.known && stale_condition.freshness == .Stale
+    assert stale_condition.temperature_milli_c.is_none()
+    assert stale_condition.humidity_milli_pct.is_none()
+    assert stale_condition.condition_code.is_none()
+    assert stale_condition.source == "reefer-sensor"
+
+    // Validation and bounds.
+    let invalid = state.clone()
+    let no_coords = loc_req("A1", "loc-bad", "2026-12-28T11:00:00Z")
+    no_coords.latitude_micro = .None
+    let .Err(coord_error) = invalid.ingest(no_coords) else {
+        assert false
+        return
+    }
+    assert coord_error == .InvalidObservation
+    let out_of_range = loc_req("A1", "loc-bad2", "2026-12-28T11:00:00Z")
+    out_of_range.latitude_micro = .Some(91_000_000)
+    let .Err(range_error) = invalid.ingest(out_of_range) else {
+        assert false
+        return
+    }
+    assert range_error == .InvalidObservation
+    let low_confidence = loc_req("A1", "loc-bad3", "2026-12-28T11:00:00Z")
+    low_confidence.confidence_bp = 10_001
+    let .Err(confidence_error) = invalid.ingest(low_confidence) else {
+        assert false
+        return
+    }
+    assert confidence_error == .InvalidObservation
+    let mixed = cond_req("C1", "cond-bad", "2026-12-28T11:00:00Z")
+    mixed.latitude_micro = .Some(1_000)
+    let .Err(mixed_error) = invalid.ingest(mixed) else {
+        assert false
+        return
+    }
+    assert mixed_error == .InvalidObservation
+    let bad_humidity = cond_req("C1", "cond-bad2", "2026-12-28T11:00:00Z")
+    bad_humidity.humidity_milli_pct = .Some(100_001)
+    let .Err(humidity_error) = invalid.ingest(bad_humidity) else {
+        assert false
+        return
+    }
+    assert humidity_error == .InvalidObservation
+    let unknown_entity = loc_req("GHOST", "loc-ghost", "2026-12-28T11:00:00Z")
+    let .Err(entity_error) = invalid.ingest(unknown_entity) else {
+        assert false
+        return
+    }
+    assert entity_error == .UnknownEntity
+    let empty_key = loc_req("A1", "", "2026-12-28T11:00:00Z")
+    let .Err(key_error) = invalid.ingest(empty_key) else {
+        assert false
+        return
+    }
+    assert key_error == .IdempotencyKeyRequired
+    assert invalid == state
+
+    // Tenant isolation with reused local IDs and same idempotency keys.
+    let south = build_observations("south")
+    let south_first = loc_req("A1", "loc-1", "2026-12-28T10:00:00Z")
+    south_first.latitude_micro = .Some(-33_868_800)
+    south_first.longitude_micro = .Some(151_209_300)
+    south_first.source = "south-gateway"
+    let .Ok(_) = south.ingest(south_first) else {
+        assert false
+        return
+    }
+    let south_view = match last_location(south, "A1", tts("2026-12-28T10:10:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert south_view.latitude_micro == .Some(-33_868_800)
+    assert south_view.source == "south-gateway"
+    let north_view = match last_location(state, "A1", tts("2026-12-28T10:10:00Z"), 3600) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert north_view.latitude_micro == .Some(45_523_100)
+    let north_only = build_observations("north")
+    let empty_south = ObservationState.new("south")
+    assert last_location(empty_south, "A1", tts("2026-12-28T10:10:00Z"), 3600).is_none()
+    assert observation_history(empty_south, "A1", .Location, 10).is_empty()
+    assert build_observations("north") == north_only
+
+    // Bounded history query returns at most MAX_HISTORY_QUERY newest rows.
+    let bounded = build_observations("north")
+    for i in 0..70 {
+        let key = "bulk-$i"
+        let req = loc_req("V1", key, "2026-12-28T10:00:00Z")
+        let .Ok(_) = bounded.ingest(req) else {
+            assert false
+            return
+        }
+    }
+    let capped = observation_history(bounded, "V1", .Location, 999)
+    assert capped.len() == MAX_HISTORY_QUERY
+    assert capped[0].idempotency_key == "bulk-9"
+    assert observation_history(bounded, "V1", .Location, 5).len() == 5
+}
+
+test "maintenance dispatch return-to-service and no autonomous safety-critical dispatch" {
+    let state = build_maintenance("north")
+    assert state.technicians.len() == 3 && state.parts.len() == 3 && state.incidents.len() == 2
+    assert incident_lookup(state, "I1") is .Some
+    assert technician_lookup(state, "T1") is .Some
+    assert part_lookup(state, "SER-P1") is .Some
+    assert incident_lookup(state, "MISSING").is_none()
+
+    let duplicate_tech = state.clone()
+    let .Err(tech_error) = duplicate_tech.register_technician(Technician {
+        id: "T1", tenant: "north", qualification: "reefer", active: true
+    }) else {
+        assert false
+        return
+    }
+    assert tech_error == .DuplicateTechnician
+    let duplicate_part = state.clone()
+    let .Err(part_error) = duplicate_part.register_part(SerializedPart {
+        serial: "SER-P1", tenant: "north", product_id: "PUMP-1", status: .Available
+    }) else {
+        assert false
+        return
+    }
+    assert part_error == .DuplicatePart
+    let duplicate_incident = state.clone()
+    let .Err(incident_error) = duplicate_incident.report_incident(Incident {
+        id: "I1", tenant: "north", kind: .Breakdown, asset_id: "A1",
+        work_order_id: "W1", description: "Duplicate", location: "YARD-1",
+        required_qualification: "reefer", reported_at: "2026-12-28T10:00:00Z",
+        safety_critical: true, status: .Open
+    }) else {
+        assert false
+        return
+    }
+    assert incident_error == .DuplicateIncident
+    let tenant_tech = state.clone()
+    let .Err(tenant_error) = tenant_tech.register_technician(Technician {
+        id: "T9", tenant: "south", qualification: "reefer", active: true
+    }) else {
+        assert false
+        return
+    }
+    assert tenant_error == .TenantMismatch
+    let not_open = state.clone()
+    let .Err(not_open_error) = not_open.report_incident(Incident {
+        id: "I9", tenant: "north", kind: .Service, asset_id: "A9",
+        work_order_id: "W9", description: "Already closed", location: "YARD-1",
+        required_qualification: "reefer", reported_at: "2026-12-28T10:00:00Z",
+        safety_critical: false, status: .Dispatched
+    }) else {
+        assert false
+        return
+    }
+    assert not_open_error == .InvalidIncidentState
+
+    // No autonomous safety-critical dispatch, even with an approval attached.
+    let before_safety = state.clone()
+    let autonomous = dispatch_req("D1", "I1", "dispatch-auto")
+    autonomous.autonomous = true
+    autonomous.human_approved = true
+    autonomous.approved_by = .Some("supervisor-1")
+    let .Err(auto_error) = state.dispatch(autonomous) else {
+        assert false
+        return
+    }
+    assert auto_error == .AutonomousSafetyCriticalDenied
+    assert state == before_safety
+    let no_approval = dispatch_req("D1", "I1", "dispatch-noapproval")
+    let .Err(approval_error) = state.dispatch(no_approval) else {
+        assert false
+        return
+    }
+    assert approval_error == .HumanApprovalRequired
+    assert state == before_safety
+    let no_approver = dispatch_req("D1", "I1", "dispatch-noapprover")
+    no_approver.human_approved = true
+    let .Err(approver_error) = state.dispatch(no_approver) else {
+        assert false
+        return
+    }
+    assert approver_error == .HumanApprovalRequired
+    assert state == before_safety
+    let .Some(open_incident) = incident_lookup(state, "I1") else {
+        assert false
+        return
+    }
+    assert open_incident.status == .Open
+    let .Some(available_part) = part_lookup(state, "SER-P1") else {
+        assert false
+        return
+    }
+    assert available_part.status == .Available
+
+    // Dispatch validation failures are atomic.
+    let wrong_qualification = dispatch_req("D1", "I1", "dispatch-wrongq")
+    wrong_qualification.technician_id = "T3"
+    let .Err(qual_error) = state.dispatch(wrong_qualification) else {
+        assert false
+        return
+    }
+    assert qual_error == .QualificationMismatch
+    let inactive = dispatch_req("D1", "I1", "dispatch-inactive")
+    inactive.technician_id = "T2"
+    let .Err(inactive_error) = state.dispatch(inactive) else {
+        assert false
+        return
+    }
+    assert inactive_error == .TechnicianUnavailable
+    let unknown_tech = dispatch_req("D1", "I1", "dispatch-untech")
+    unknown_tech.technician_id = "T-MISSING"
+    let .Err(tech_missing) = state.dispatch(unknown_tech) else {
+        assert false
+        return
+    }
+    assert tech_missing == .UnknownTechnician
+    let quarantined = dispatch_req("D1", "I1", "dispatch-quarantine")
+    quarantined.serialized_part = "SER-P2"
+    let .Err(part_quarantine) = state.dispatch(quarantined) else {
+        assert false
+        return
+    }
+    assert part_quarantine == .PartUnavailable
+    let unknown_part = dispatch_req("D1", "I1", "dispatch-upart")
+    unknown_part.serialized_part = "SER-MISSING"
+    let .Err(part_missing) = state.dispatch(unknown_part) else {
+        assert false
+        return
+    }
+    assert part_missing == .UnknownPart
+    let unknown_incident = dispatch_req("D1", "I-MISSING", "dispatch-uincident")
+    let .Err(incident_missing) = state.dispatch(unknown_incident) else {
+        assert false
+        return
+    }
+    assert incident_missing == .UnknownIncident
+
+    // Qualified human-authorized dispatch links asset, work order, technician and part.
+    let dispatch = dispatch_req("D1", "I1", "dispatch-1")
+    dispatch.human_approved = true
+    dispatch.approved_by = .Some("supervisor-1")
+    let .Ok(posted) = state.dispatch(dispatch) else {
+        assert false
+        return
+    }
+    assert !posted.duplicate && posted.dispatch.seq == 1
+    assert posted.dispatch.incident_id == "I1" && posted.dispatch.asset_id == "A1"
+    assert posted.dispatch.work_order_id == "W1" && posted.dispatch.technician_id == "T1"
+    assert posted.dispatch.serialized_part == "SER-P1"
+    assert posted.dispatch.approved_by == .Some("supervisor-1")
+    assert posted.dispatch.actor == "dispatcher-1"
+    assert posted.dispatch.source == "dispatch-console"
+    assert posted.dispatch.idempotency_key == "dispatch-1"
+    assert dispatch_lookup(state, "D1") is .Some
+    let .Some(dispatched_incident) = incident_lookup(state, "I1") else {
+        assert false
+        return
+    }
+    assert dispatched_incident.status == .Dispatched
+    let .Some(reserved_part) = part_lookup(state, "SER-P1") else {
+        assert false
+        return
+    }
+    assert reserved_part.status == .Reserved
+    let .Ok(replay) = state.dispatch(dispatch) else {
+        assert false
+        return
+    }
+    assert replay.duplicate && replay.dispatch == posted.dispatch
+    assert state.dispatches.len() == 1
+    let changed = dispatch_req("D1", "I1", "dispatch-1")
+    changed.human_approved = true
+    changed.approved_by = .Some("supervisor-2")
+    let before_conflict = state.clone()
+    let .Err(dispatch_conflict) = state.dispatch(changed) else {
+        assert false
+        return
+    }
+    assert dispatch_conflict == .IdempotencyConflict
+    assert state == before_conflict
+    let second_dispatch = dispatch_req("D-OTHER", "I1", "dispatch-other")
+    second_dispatch.human_approved = true
+    second_dispatch.approved_by = .Some("supervisor-1")
+    let .Err(state_error) = state.dispatch(second_dispatch) else {
+        assert false
+        return
+    }
+    assert state_error == .InvalidIncidentState
+
+    // Routine incidents may be dispatched autonomously without approval.
+    let routine = dispatch_req("D2", "I2", "dispatch-2")
+    routine.technician_id = "T3"
+    routine.serialized_part = "SER-P3"
+    routine.autonomous = true
+    let .Ok(routine_post) = state.dispatch(routine) else {
+        assert false
+        return
+    }
+    assert !routine_post.duplicate && routine_post.dispatch.asset_id == "A2"
+    assert routine_post.dispatch.work_order_id == "W2"
+    assert routine_post.dispatch.technician_id == "T3"
+    assert routine_post.dispatch.serialized_part == "SER-P3"
+    assert routine_post.dispatch.approved_by.is_none()
+
+    // Service evidence and return-to-service checks fail closed.
+    let upload = evidence_upload("north", "EV1", "doc://service/photo1.jpg", "image/jpeg", "synthetic photo")
+    let .Ok(evidence) = state.add_service_evidence(service_evidence(upload, "photo", "2026-12-28T10:20:00Z", "I1", "T1")) else {
+        assert false
+        return
+    }
+    assert evidence.id == "EV1" && evidence.byte_size == 15
+    assert hash_hex_valid(evidence.sha256) && service_evidence_lookup(state, "EV1") is .Some
+    let dup_evidence = state.clone()
+    let .Err(dup_evidence_error) = dup_evidence.add_service_evidence(service_evidence(
+        evidence_upload("north", "EV1", "doc://service/photo2.jpg", "image/jpeg", "other"),
+        "photo", "2026-12-28T10:21:00Z", "I1", "T1"
+    )) else {
+        assert false
+        return
+    }
+    assert dup_evidence_error == .DuplicateEvidence
+    let cross_evidence = state.clone()
+    let .Err(cross_error) = cross_evidence.add_service_evidence(service_evidence(
+        evidence_upload("south", "EV9", "doc://service/photo3.jpg", "image/jpeg", "other"),
+        "photo", "2026-12-28T10:22:00Z", "I1", "T1"
+    )) else {
+        assert false
+        return
+    }
+    assert cross_error == .TenantMismatch
+    let missing_incident = state.clone()
+    let .Err(missing_incident_error) = missing_incident.add_service_evidence(service_evidence(
+        evidence_upload("north", "EV8", "doc://service/photo4.jpg", "image/jpeg", "other"),
+        "photo", "2026-12-28T10:23:00Z", "I-MISSING", "T1"
+    )) else {
+        assert false
+        return
+    }
+    assert missing_incident_error == .UnknownIncident
+
+    let before_rts = state.clone()
+    let failed_checks = rts_req("rts-fail")
+    failed_checks.checks.safety_check_passed = false
+    let .Err(checks_error) = state.return_to_service(failed_checks) else {
+        assert false
+        return
+    }
+    assert checks_error == .ReturnToServiceChecksFailed
+    assert state == before_rts
+    let no_evidence = rts_req("rts-noev")
+    no_evidence.evidence_ids = []
+    let .Err(required_error) = state.return_to_service(no_evidence) else {
+        assert false
+        return
+    }
+    assert required_error == .EvidenceRequired
+    let unknown_evidence = rts_req("rts-unknown")
+    unknown_evidence.evidence_ids = ["EV-MISSING"]
+    let .Err(unknown_evidence_error) = state.return_to_service(unknown_evidence) else {
+        assert false
+        return
+    }
+    assert unknown_evidence_error == .UnknownEvidence
+    let wrong_tech = rts_req("rts-tech")
+    wrong_tech.technician_id = "T3"
+    let .Err(wrong_tech_error) = state.return_to_service(wrong_tech) else {
+        assert false
+        return
+    }
+    assert wrong_tech_error == .InvalidRts
+    let wrong_work_order = rts_req("rts-wo")
+    wrong_work_order.work_order_id = "W-OTHER"
+    let .Err(wrong_wo_error) = state.return_to_service(wrong_work_order) else {
+        assert false
+        return
+    }
+    assert wrong_wo_error == .InvalidRts
+    let too_many = rts_req("rts-many")
+    too_many.evidence_ids = ["EV1", "EV1", "EV1", "EV1", "EV1", "EV1", "EV1", "EV1", "EV1"]
+    let .Err(too_many_error) = state.return_to_service(too_many) else {
+        assert false
+        return
+    }
+    assert too_many_error == .InvalidRts
+    let missing_ev_incident = rts_req("rts-missing")
+    missing_ev_incident.incident_id = "I-MISSING"
+    let .Err(missing_rts_incident) = state.return_to_service(missing_ev_incident) else {
+        assert false
+        return
+    }
+    assert missing_rts_incident == .UnknownIncident
+    assert state == before_rts
+
+    let valid = rts_req("rts-1")
+    let .Ok(rts_post) = state.return_to_service(valid) else {
+        assert false
+        return
+    }
+    assert !rts_post.duplicate && rts_post.record.seq == 1
+    assert rts_post.record.asset_id == "A1" && rts_post.record.work_order_id == "W1"
+    assert rts_post.record.technician_id == "T1"
+    assert rts_post.record.checks.functional_test_passed &&
+        rts_post.record.checks.safety_check_passed && rts_post.record.checks.parts_installed
+    assert rts_post.record.evidence_ids == ["EV1"]
+    assert rts_post.record.actor == "T1" && rts_post.record.source == "field-mobile"
+    assert rts_lookup(state, "R1") is .Some
+    let .Some(closed_incident) = incident_lookup(state, "I1") else {
+        assert false
+        return
+    }
+    assert closed_incident.status == .ReturnedToService
+    let .Some(installed_part) = part_lookup(state, "SER-P1") else {
+        assert false
+        return
+    }
+    assert installed_part.status == .Installed
+    let .Ok(rts_replay) = state.return_to_service(valid) else {
+        assert false
+        return
+    }
+    assert rts_replay.duplicate && rts_replay.record == rts_post.record
+    assert state.rts_records.len() == 1
+    let changed_rts = rts_req("rts-1")
+    changed_rts.actor = "other-actor"
+    let before_rts_conflict = state.clone()
+    let .Err(rts_conflict) = state.return_to_service(changed_rts) else {
+        assert false
+        return
+    }
+    assert rts_conflict == .IdempotencyConflict
+    assert state == before_rts_conflict
+    let new_rts = rts_req("rts-2")
+    new_rts.id = "R2"
+    let .Err(closed_state) = state.return_to_service(new_rts) else {
+        assert false
+        return
+    }
+    assert closed_state == .InvalidIncidentState
+    let routine_rts = rts_req("rts-routine")
+    routine_rts.id = "R3"
+    routine_rts.incident_id = "I2"
+    routine_rts.technician_id = "T3"
+    routine_rts.work_order_id = "W2"
+    let .Ok(_) = state.return_to_service(routine_rts) else {
+        assert false
+        return
+    }
+    assert state.rts_records.len() == 2
+
+    // Determinism and tenant isolation.
+    assert closed_incident_state("north") == closed_incident_state("north")
+    let south = build_maintenance("south")
+    assert closed_incident_state("south") != closed_incident_state("north")
+    let south_dispatch = dispatch_req("D1", "I1", "dispatch-1")
+    south_dispatch.human_approved = true
+    south_dispatch.approved_by = .Some("south-supervisor")
+    let .Ok(south_post) = south.dispatch(south_dispatch) else {
+        assert false
+        return
+    }
+    assert south_post.dispatch.tenant == "south" && !south_post.duplicate
+    assert dispatch_lookup(state, "D1") is .Some
+    assert state.dispatches.len() == 2 && south.dispatches.len() == 1
+    let wrong_tenant_incident = south.clone()
+    let .Err(south_tenant_error) = wrong_tenant_incident.report_incident(Incident {
+        id: "I-SOUTH", tenant: "north", kind: .Service, asset_id: "A9",
+        work_order_id: "W9", description: "Wrong tenant", location: "YARD-1",
+        required_qualification: "reefer", reported_at: "2026-12-28T10:00:00Z",
+        safety_critical: false, status: .Open
+    }) else {
+        assert false
+        return
+    }
+    assert south_tenant_error == .TenantMismatch
+    let empty_south = MaintenanceState.new("south")
+    assert incident_lookup(empty_south, "I1").is_none()
+    assert dispatch_lookup(empty_south, "D1").is_none()
+    assert rts_lookup(empty_south, "R1").is_none()
+}
+
+test "compiled binding matches manifest fixture and SDK telemetry conformance" {
+    let b = binding()
+    assert b.expected.id == "sip-logistics"
+    assert b.expected.version == "0.1.0" && b.expected.sip_version == "0.1.0"
+    assert b.expected.plugin_type == "functional" && !b.expected.enabled_by_default
+    assert b.expected.permissions == ["logistics:read"]
+    assert b.expected.capabilities == ["sip_logistics_get"]
+    assert b.expected.dependencies.is_empty()
+    let report = sdk.check_conformance(b)
+    assert sdk.report_ok(report)
+    assert report.failed.is_empty()
+    assert report.passed.contains("descriptor") && report.passed.contains("capability")
+    assert report.passed.contains("permissions") && report.passed.contains("dependencies")
+    assert report.passed.contains("lookup") && report.passed.contains("telemetry_interface")
+    assert report.passed.contains("health") && report.passed.contains("errors")
+    assert report.passed.contains("logs") && report.passed.contains("metrics")
+    assert report.passed.contains("traces") && report.passed.contains("audit")
+
+    let lookup = b.lookup
+    let north = match lookup("north", "SH1") {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let south = match lookup("south", "SH1") {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert lookup("north", "SH2").is_none()
+    assert lookup("west", "SH1").is_none()
+    assert lookup("north", "LOG1").is_none()
+    assert north != south
+    assert north.contains("\"schema_version\":1")
+    assert north.contains("\"shipment\"") && north.contains("\"container\"")
+    assert north.contains("\"cargo\"") && north.contains("\"custody\"")
+    assert north.contains("\"id\":\"SH1\"")
+    assert north.contains("\"mode\":\"truck\"")
+    assert north.contains("\"id\":\"CONT-N1\"")
+    assert north.contains("\"commodity\":\"rolled oats\"")
+    assert north.contains("\"declared_qty\":480")
+    assert north.contains("\"lot\":\"LOT-N1\"")
+    assert north.contains("\"owner\":\"north-foods\"")
+    assert north.contains("\"custodian\":\"cascade-carrier\"")
+    assert north.contains("\"transfer_count\":2")
+    assert south.contains("\"mode\":\"rail\"")
+    assert south.contains("\"id\":\"CONT-S1\"")
+    assert south.contains("\"commodity\":\"reefer produce\"")
+    assert south.contains("\"owner\":\"south-farms\"")
+    assert south.contains("\"transfer_count\":1")
+    assert !north.contains("latitude") && !north.contains("driver")
+    // The fixture identifiers and timestamps satisfy the domain validators.
+    assert valid_id("SH1") && valid_id("CONT-N1")
+    assert timestamp_ns("2026-12-28T08:00:00Z") is .Some
+    assert north.len() < 4096 && south.len() < 4096
+    assert lookup("north", "SH1") == .Some(north.clone())
+}
+
+test "error codes are stable bounded unique and leak no data" {
+    let all: Vec<LogisticError> = [
+        .InvalidIdentifier, .InvalidText, .InvalidTimestamp, .InvalidQuantity,
+        .InvalidKind, .TenantMismatch, .LimitReached, .DuplicateNode,
+        .UnknownNode, .InvalidParent, .InvalidContainment,
+        .IdempotencyKeyRequired, .IdempotencyConflict, .InvalidTransfer,
+        .UnknownShipment, .DuplicateDiscrepancy, .InvalidDiscrepancy,
+        .DuplicateJourney, .UnknownJourney, .DuplicateLeg, .UnknownLeg,
+        .InvalidLeg, .DuplicateStop, .UnknownStop, .InvalidStop,
+        .DuplicateRoutePoint, .InvalidRoutePoint, .InvalidMode, .InvalidEvent,
+        .UnknownEntity, .DuplicateEntity, .InvalidObservation, .InvalidDispatch,
+        .UnknownIncident, .DuplicateIncident, .UnknownTechnician,
+        .DuplicateTechnician, .TechnicianUnavailable, .QualificationMismatch,
+        .UnknownPart, .DuplicatePart, .PartUnavailable, .InvalidIncidentState,
+        .AutonomousSafetyCriticalDenied, .HumanApprovalRequired,
+        .DuplicateDispatch, .InvalidEvidence, .EvidenceRequired,
+        .EvidenceTooLarge, .UnsupportedEvidenceType, .UnknownEvidence,
+        .DuplicateEvidence, .UnknownPod, .DuplicatePod, .InvalidPod,
+        .InvalidRts, .DuplicateRts, .ReturnToServiceChecksFailed
+    ]
+    let seen: Vec<str> = []
+    for item in all {
+        let code = error_code(item)
+        assert code.len() > 0 && code.len() <= 48
+        assert !seen.contains(code)
+        assert !code.contains(" ") && !code.contains("synthetic") && !code.contains("SH1")
+        seen.push(code.clone())
+    }
+    assert seen.len() == 58
+    assert error_code(.AutonomousSafetyCriticalDenied) == "autonomous_safety_critical_denied"
+    assert error_code(.TenantMismatch) == "tenant_mismatch"
+    assert freshness_of(tts("2026-12-28T10:00:00Z"), tts("2026-12-28T10:30:00Z"), 3600) == .Fresh
+    assert freshness_of(tts("2026-12-28T10:00:00Z"), tts("2026-12-28T11:30:00Z"), 3600) == .Stale
+    assert freshness_of(tts("2026-12-28T10:00:00Z"), tts("2026-12-28T09:00:00Z"), 3600) == .Unknown
+}

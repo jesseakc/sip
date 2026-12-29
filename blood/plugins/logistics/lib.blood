@@ -1,0 +1,2634 @@
+namespace logistics
+
+// SIP Logistics domain foundation. Pure Blood with no filesystem, database,
+// clock or network access: every operation is an explicit, bounded and
+// deterministic state transition over tenant-scoped synthetic data. The package
+// depends only on the SDK and exposes one disabled-by-default read binding.
+
+pub const SCHEMA_VERSION: u64 = 1
+pub const MAX_ID_LEN: u64 = 64
+pub const MAX_KEY_LEN: u64 = 128
+pub const MAX_TEXT_LEN: u64 = 128
+pub const MAX_REFERENCE_LEN: u64 = 256
+pub const MAX_EVIDENCE_BYTES: u64 = 1_048_576
+pub const MAX_STALE_SECS: u64 = 315_360_000
+
+pub const MAX_NODES: u64 = 512
+pub const MAX_MANIFEST_EVENTS: u64 = 1024
+pub const MAX_TRANSFERS: u64 = 512
+pub const MAX_DISCREPANCIES: u64 = 512
+pub const MAX_EVIDENCE: u64 = 128
+pub const MAX_PODS: u64 = 128
+pub const MAX_POD_EVIDENCE: u64 = 8
+
+pub const MAX_JOURNEYS: u64 = 128
+pub const MAX_LEGS: u64 = 512
+pub const MAX_STOPS: u64 = 1024
+pub const MAX_ROUTE_POINTS: u64 = 1024
+pub const MAX_JOURNEY_EVENTS: u64 = 2048
+pub const MAX_EVENT_KEYS: u64 = 2048
+
+pub const MAX_ENTITIES: u64 = 256
+pub const MAX_OBSERVATIONS: u64 = 4096
+pub const MAX_HISTORY_QUERY: u64 = 64
+
+pub const MAX_TECHNICIANS: u64 = 128
+pub const MAX_PARTS: u64 = 256
+pub const MAX_INCIDENTS: u64 = 256
+pub const MAX_DISPATCHES: u64 = 256
+pub const MAX_RTS_RECORDS: u64 = 256
+pub const MAX_RTS_EVIDENCE: u64 = 8
+
+// ---------------------------------------------------------------------------
+// SDK binding and synthetic north/south fixture
+// ---------------------------------------------------------------------------
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-logistics", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["logistics:read"], capabilities: ["sip_logistics_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+@derive(std.Json)
+priv struct FixtureShipment {
+    id: str
+    status: str
+    mode: str
+    origin: str
+    destination: str
+    planned_eta: str
+    current_eta: str
+}
+
+@derive(std.Json)
+priv struct FixtureContainer {
+    id: str
+    kind: str
+    parent_shipment: str
+    seal: str
+}
+
+@derive(std.Json)
+priv struct FixtureCargo {
+    commodity: str
+    declared_qty: u64
+    lot: str
+    serial_count: u64
+}
+
+@derive(std.Json)
+priv struct FixtureCustody {
+    owner: str
+    custodian: str
+    transfer_count: u64
+    last_transfer_at: str
+    last_transfer_actor: str
+    last_transfer_source: str
+    last_idempotency_key: str
+}
+
+@derive(std.Json)
+priv struct LogisticsSnapshot {
+    schema_version: u64
+    shipment: FixtureShipment
+    container: FixtureContainer
+    cargo: FixtureCargo
+    custody: FixtureCustody
+}
+
+// Deliberately reuse keys across synthetic organizations. The fixture is a
+// bounded read projection; it carries no driver location, personal data or
+// commercial telematics payloads.
+priv fn find(organization: str, key: str) -> Option<str> {
+    if key != "SH1" { return .None }
+    let snapshot = match organization {
+        "north" => LogisticsSnapshot {
+            schema_version: SCHEMA_VERSION,
+            shipment: FixtureShipment {
+                id: "SH1", status: "in_transit", mode: "truck",
+                origin: "Portland DC", destination: "Seattle Store",
+                planned_eta: "2026-12-29T18:00:00Z",
+                current_eta: "2026-12-29T18:30:00Z"
+            },
+            container: FixtureContainer {
+                id: "CONT-N1", kind: "container",
+                parent_shipment: "SH1", seal: "SEAL-N1"
+            },
+            cargo: FixtureCargo {
+                commodity: "rolled oats", declared_qty: 480,
+                lot: "LOT-N1", serial_count: 24
+            },
+            custody: FixtureCustody {
+                owner: "north-foods", custodian: "cascade-carrier",
+                transfer_count: 2,
+                last_transfer_at: "2026-12-28T08:00:00Z",
+                last_transfer_actor: "dispatcher-1",
+                last_transfer_source: "edi-214",
+                last_idempotency_key: "xfer-north-2"
+            }
+        },
+        "south" => LogisticsSnapshot {
+            schema_version: SCHEMA_VERSION,
+            shipment: FixtureShipment {
+                id: "SH1", status: "delayed", mode: "rail",
+                origin: "Sydney Yard", destination: "Melbourne Store",
+                planned_eta: "2026-12-30T09:00:00Z",
+                current_eta: "2026-12-30T13:00:00Z"
+            },
+            container: FixtureContainer {
+                id: "CONT-S1", kind: "container",
+                parent_shipment: "SH1", seal: "SEAL-S1"
+            },
+            cargo: FixtureCargo {
+                commodity: "reefer produce", declared_qty: 320,
+                lot: "LOT-S1", serial_count: 16
+            },
+            custody: FixtureCustody {
+                owner: "south-farms", custodian: "southern-rail",
+                transfer_count: 1,
+                last_transfer_at: "2026-12-28T09:15:00Z",
+                last_transfer_actor: "dispatcher-2",
+                last_transfer_source: "manual-scan",
+                last_idempotency_key: "xfer-south-1"
+            }
+        },
+        _ => { return .None }
+    }
+    .Some(std.json.encode(snapshot))
+}
+
+// ---------------------------------------------------------------------------
+// Stable error codes and shared validation
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum LogisticError {
+    InvalidIdentifier,
+    InvalidText,
+    InvalidTimestamp,
+    InvalidQuantity,
+    InvalidKind,
+    TenantMismatch,
+    LimitReached,
+    DuplicateNode,
+    UnknownNode,
+    InvalidParent,
+    InvalidContainment,
+    IdempotencyKeyRequired,
+    IdempotencyConflict,
+    InvalidTransfer,
+    UnknownShipment,
+    DuplicateDiscrepancy,
+    InvalidDiscrepancy,
+    DuplicateJourney,
+    UnknownJourney,
+    DuplicateLeg,
+    UnknownLeg,
+    InvalidLeg,
+    DuplicateStop,
+    UnknownStop,
+    InvalidStop,
+    DuplicateRoutePoint,
+    InvalidRoutePoint,
+    InvalidMode,
+    InvalidEvent,
+    UnknownEntity,
+    DuplicateEntity,
+    InvalidObservation,
+    InvalidDispatch,
+    UnknownIncident,
+    DuplicateIncident,
+    UnknownTechnician,
+    DuplicateTechnician,
+    TechnicianUnavailable,
+    QualificationMismatch,
+    UnknownPart,
+    DuplicatePart,
+    PartUnavailable,
+    InvalidIncidentState,
+    AutonomousSafetyCriticalDenied,
+    HumanApprovalRequired,
+    DuplicateDispatch,
+    InvalidEvidence,
+    EvidenceRequired,
+    EvidenceTooLarge,
+    UnsupportedEvidenceType,
+    UnknownEvidence,
+    DuplicateEvidence,
+    UnknownPod,
+    DuplicatePod,
+    InvalidPod,
+    InvalidRts,
+    DuplicateRts,
+    ReturnToServiceChecksFailed
+}
+
+pub fn error_code(error: LogisticError) -> str {
+    match error {
+        .InvalidIdentifier => "invalid_identifier",
+        .InvalidText => "invalid_text",
+        .InvalidTimestamp => "invalid_timestamp",
+        .InvalidQuantity => "invalid_quantity",
+        .InvalidKind => "invalid_kind",
+        .TenantMismatch => "tenant_mismatch",
+        .LimitReached => "limit_reached",
+        .DuplicateNode => "duplicate_node",
+        .UnknownNode => "unknown_node",
+        .InvalidParent => "invalid_parent",
+        .InvalidContainment => "invalid_containment",
+        .IdempotencyKeyRequired => "idempotency_key_required",
+        .IdempotencyConflict => "idempotency_conflict",
+        .InvalidTransfer => "invalid_transfer",
+        .UnknownShipment => "unknown_shipment",
+        .DuplicateDiscrepancy => "duplicate_discrepancy",
+        .InvalidDiscrepancy => "invalid_discrepancy",
+        .DuplicateJourney => "duplicate_journey",
+        .UnknownJourney => "unknown_journey",
+        .DuplicateLeg => "duplicate_leg",
+        .UnknownLeg => "unknown_leg",
+        .InvalidLeg => "invalid_leg",
+        .DuplicateStop => "duplicate_stop",
+        .UnknownStop => "unknown_stop",
+        .InvalidStop => "invalid_stop",
+        .DuplicateRoutePoint => "duplicate_route_point",
+        .InvalidRoutePoint => "invalid_route_point",
+        .InvalidMode => "invalid_mode",
+        .InvalidEvent => "invalid_event",
+        .UnknownEntity => "unknown_entity",
+        .DuplicateEntity => "duplicate_entity",
+        .InvalidObservation => "invalid_observation",
+        .InvalidDispatch => "invalid_dispatch",
+        .UnknownIncident => "unknown_incident",
+        .DuplicateIncident => "duplicate_incident",
+        .UnknownTechnician => "unknown_technician",
+        .DuplicateTechnician => "duplicate_technician",
+        .TechnicianUnavailable => "technician_unavailable",
+        .QualificationMismatch => "qualification_mismatch",
+        .UnknownPart => "unknown_part",
+        .DuplicatePart => "duplicate_part",
+        .PartUnavailable => "part_unavailable",
+        .InvalidIncidentState => "invalid_incident_state",
+        .AutonomousSafetyCriticalDenied => "autonomous_safety_critical_denied",
+        .HumanApprovalRequired => "human_approval_required",
+        .DuplicateDispatch => "duplicate_dispatch",
+        .InvalidEvidence => "invalid_evidence",
+        .EvidenceRequired => "evidence_required",
+        .EvidenceTooLarge => "evidence_too_large",
+        .UnsupportedEvidenceType => "unsupported_evidence_type",
+        .UnknownEvidence => "unknown_evidence",
+        .DuplicateEvidence => "duplicate_evidence",
+        .UnknownPod => "unknown_pod",
+        .DuplicatePod => "duplicate_pod",
+        .InvalidPod => "invalid_pod",
+        .InvalidRts => "invalid_rts",
+        .DuplicateRts => "duplicate_rts",
+        .ReturnToServiceChecksFailed => "return_to_service_checks_failed"
+    }
+}
+
+pub fn valid_id(value: str) -> bool {
+    if value.len() == 0 || value.len() > MAX_ID_LEN { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn valid_text(value: str) -> bool {
+    if value.len() == 0 || value.len() > MAX_TEXT_LEN { return false }
+    if value.trim() != value { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+pub fn valid_reference(value: str) -> bool {
+    if value.len() == 0 || value.len() > MAX_REFERENCE_LEN { return false }
+    if value.trim() != value { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' ||
+            b == ':' || b == '/' || b == '@'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn timestamp_ns(value: str) -> Option<i64> {
+    if value.len() == 0 || value.len() > 40 { return .None }
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(ts) = parsed else { return .None }
+    if std.time.format_rfc3339(ts) != value { return .None }
+    .Some(ts.ns)
+}
+
+// Freshness is always explicit and input-clock driven. Missing or future
+// observations are unknown; older-than-threshold observations are stale.
+pub fn freshness_of(observed_ns: i64, now_ns: i64, stale_after_secs: u64) -> Freshness {
+    if observed_ns > now_ns { return .Unknown }
+    let bounded = if stale_after_secs > MAX_STALE_SECS { MAX_STALE_SECS } else { stale_after_secs }
+    let limit_ns = bounded.to_i64() * 1_000_000_000
+    if now_ns - observed_ns > limit_ns { return .Stale }
+    .Fresh
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Freshness { Fresh, Stale, Unknown }
+
+pub fn freshness_wire(freshness: Freshness) -> str {
+    match freshness {
+        .Fresh => "fresh",
+        .Stale => "stale",
+        .Unknown => "unknown"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evidence metadata shared by proof of delivery and service records
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct EvidenceUpload {
+    pub id: str
+    pub tenant: str
+    pub document_ref: str
+    pub content_type: str
+    pub content: Vec<u8>
+}
+
+@derive(Eq)
+pub struct ServiceEvidenceRequest {
+    pub upload: EvidenceUpload
+    pub evidence_type: str
+    pub captured_at: str
+    pub incident_id: str
+    pub actor: str
+}
+
+@derive(Eq, std.Json)
+pub struct Evidence {
+    pub id: str
+    pub tenant: str
+    pub evidence_type: str
+    pub document_ref: str
+    pub content_type: str
+    pub byte_size: u64
+    pub sha256: str
+    pub captured_at: str
+    pub actor: str
+}
+
+pub fn evidence_type_valid(value: str) -> bool {
+    value == "photo" || value == "signature" || value == "document"
+}
+
+pub fn evidence_content_type_valid(value: str) -> bool {
+    value == "image/png" || value == "image/jpeg" || value == "image/webp" ||
+        value == "application/pdf" || value == "text/plain"
+}
+
+pub fn hash_hex_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+// Validates metadata, bounded content and digest before returning evidence.
+// Raw content is never returned and is not retained by callers of the state.
+pub fn build_evidence(
+    upload: EvidenceUpload,
+    evidence_type: str,
+    captured_at: str,
+    actor: str
+) -> Result<Evidence, LogisticError> {
+    if !valid_id(upload.id) || !valid_id(upload.tenant) || !valid_id(actor) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_reference(upload.document_ref) { return .Err(.InvalidEvidence) }
+    if !evidence_type_valid(evidence_type) { return .Err(.InvalidEvidence) }
+    if !evidence_content_type_valid(upload.content_type) {
+        return .Err(.UnsupportedEvidenceType)
+    }
+    if upload.content.is_empty() { return .Err(.InvalidEvidence) }
+    if upload.content.len() > MAX_EVIDENCE_BYTES { return .Err(.EvidenceTooLarge) }
+    if timestamp_ns(captured_at).is_none() { return .Err(.InvalidTimestamp) }
+    let digest = std.crypto.sha256(upload.content.view_of())
+    let sha = std.enc.hex_32(digest)
+    .Ok(Evidence {
+        id: upload.id.clone(), tenant: upload.tenant.clone(),
+        evidence_type: evidence_type.clone(), document_ref: upload.document_ref.clone(),
+        content_type: upload.content_type.clone(), byte_size: upload.content.len(),
+        sha256: sha, captured_at: captured_at.clone(), actor: actor.clone()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Manifest: shipment -> container/pallet -> lot -> serial hierarchy
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, std.Json)
+pub enum NodeKind { Shipment, Container, Pallet, Lot, Serial }
+
+pub fn node_kind_wire(kind: NodeKind) -> str {
+    match kind {
+        .Shipment => "shipment",
+        .Container => "container",
+        .Pallet => "pallet",
+        .Lot => "lot",
+        .Serial => "serial"
+    }
+}
+
+pub fn parse_node_kind(value: str) -> Option<NodeKind> {
+    match value {
+        "shipment" => .Some(.Shipment),
+        "container" => .Some(.Container),
+        "pallet" => .Some(.Pallet),
+        "lot" => .Some(.Lot),
+        "serial" => .Some(.Serial),
+        _ => .None
+    }
+}
+
+pub fn can_contain(parent: NodeKind, child: NodeKind) -> bool {
+    match parent {
+        .Shipment => child is .Container | .Pallet | .Lot,
+        .Container => child is .Container | .Pallet | .Lot,
+        .Pallet => child is .Lot | .Serial,
+        .Lot => child == .Serial,
+        .Serial => false
+    }
+}
+
+@derive(Eq)
+pub struct ManifestNode {
+    pub id: str
+    pub tenant: str
+    pub kind: NodeKind
+    pub parent_id: Option<str>
+    pub owner: str
+    pub custodian: str
+    pub commodity: str
+    pub declared_qty: u64
+}
+
+pub fn validate_node(node: ManifestNode) -> Result<(), LogisticError> {
+    if !valid_id(node.id) || !valid_id(node.tenant) { return .Err(.InvalidIdentifier) }
+    if !valid_id(node.owner) || !valid_id(node.custodian) { return .Err(.InvalidIdentifier) }
+    if !valid_text(node.commodity) { return .Err(.InvalidText) }
+    if node.declared_qty == 0 || node.declared_qty > 1_000_000_000 {
+        return .Err(.InvalidQuantity)
+    }
+    match node.parent_id {
+        .Some(parent_id) => if !valid_id(parent_id) { return .Err(.InvalidIdentifier) },
+        .None => {}
+    }
+    if node.kind == .Shipment && node.parent_id.is_some() {
+        return .Err(.InvalidParent)
+    }
+    if node.kind != .Shipment && node.parent_id.is_none() {
+        return .Err(.InvalidParent)
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+pub enum TransferKind { Ownership, Custody }
+
+pub fn transfer_kind_wire(kind: TransferKind) -> str {
+    match kind {
+        .Ownership => "ownership",
+        .Custody => "custody"
+    }
+}
+
+@derive(Eq)
+pub struct TransferRequest {
+    pub node_id: str
+    pub kind: TransferKind
+    pub to_party: str
+    pub actor: str,
+    pub timestamp: str,
+    pub source: str,
+    pub idempotency_key: str
+}
+
+@derive(Eq)
+pub struct TransferRecord {
+    pub seq: u64
+    pub tenant: str
+    pub node_id: str
+    pub kind: TransferKind
+    pub from_party: str
+    pub to_party: str
+    pub actor: str
+    pub timestamp: str
+    pub source: str
+    pub idempotency_key: str
+}
+
+@derive(Eq)
+pub struct TransferPosting {
+    pub transfer: TransferRecord
+    pub duplicate: bool
+}
+
+@derive(Eq)
+pub struct TransferKey {
+    pub key: str
+    pub request: TransferRequest
+    pub seq: u64
+}
+
+@derive(Copy, Eq)
+pub enum DiscrepancyKind { Overage, Shortage, Damage, Discrepancy }
+
+pub fn discrepancy_kind_wire(kind: DiscrepancyKind) -> str {
+    match kind {
+        .Overage => "overage",
+        .Shortage => "shortage",
+        .Damage => "damage",
+        .Discrepancy => "discrepancy"
+    }
+}
+
+@derive(Eq)
+pub struct DiscrepancyRequest {
+    pub id: str
+    pub shipment_id: str
+    pub node_id: Option<str>
+    pub kind: DiscrepancyKind
+    pub expected_qty: u64
+    pub actual_qty: u64
+    pub damaged_qty: u64
+    pub note: str
+    pub actor: str
+    pub timestamp: str
+    pub source: str
+    pub idempotency_key: str
+}
+
+@derive(Eq)
+pub struct DiscrepancyRecord {
+    pub seq: u64
+    pub id: str
+    pub tenant: str
+    pub shipment_id: str
+    pub node_id: Option<str>
+    pub kind: DiscrepancyKind
+    pub expected_qty: u64
+    pub actual_qty: u64
+    pub damaged_qty: u64
+    pub note: str
+    pub actor: str
+    pub timestamp: str
+    pub source: str,
+    pub idempotency_key: str
+}
+
+@derive(Eq)
+pub struct DiscrepancyPosting {
+    pub record: DiscrepancyRecord
+    pub duplicate: bool
+}
+
+@derive(Eq)
+pub struct DiscrepancyKey {
+    pub key: str
+    pub request: DiscrepancyRequest
+    pub seq: u64
+}
+
+@derive(Eq, std.Json)
+pub struct DiscrepancySummary {
+    pub shipment_id: str
+    pub overage_count: u64
+    pub shortage_count: u64
+    pub damage_count: u64,
+    pub discrepancy_count: u64,
+    pub total_overage_qty: u64,
+    pub total_shortage_qty: u64,
+    pub total_damaged_qty: u64
+}
+
+@derive(Eq)
+pub struct PodRequest {
+    pub id: str
+    pub shipment_id: str
+    pub recipient: str,
+    pub delivered_at: str,
+    pub recorded_at: str,
+    pub actor: str,
+    pub source: str,
+    pub idempotency_key: str,
+    pub evidence_ids: Vec<str>
+}
+
+@derive(Eq, std.Json)
+pub struct ProofOfDelivery {
+    pub id: str
+    pub tenant: str,
+    pub shipment_id: str,
+    pub recipient: str,
+    pub delivered_at: str,
+    pub recorded_at: str,
+    pub actor: str,
+    pub source: str,
+    pub idempotency_key: str,
+    pub evidence_ids: Vec<str>
+}
+
+@derive(Eq)
+pub struct PodPosting {
+    pub pod: ProofOfDelivery,
+    pub duplicate: bool
+}
+
+@derive(Eq)
+pub struct PodKey {
+    pub key: str,
+    pub request: PodRequest,
+    pub seq: u64
+}
+
+@derive(Eq)
+pub struct ManifestEvent {
+    pub seq: u64
+    pub tenant: str
+    pub kind: str
+    pub node_id: str
+    pub detail: str
+}
+
+@derive(Eq)
+pub struct ManifestState {
+    pub organization: str,
+    pub nodes: Vec<ManifestNode>,
+    pub transfers: Vec<TransferRecord>,
+    pub transfer_keys: Vec<TransferKey>,
+    pub discrepancies: Vec<DiscrepancyRecord>,
+    pub discrepancy_keys: Vec<DiscrepancyKey>,
+    pub evidence: Vec<Evidence>,
+    pub pods: Vec<ProofOfDelivery>,
+    pub pod_keys: Vec<PodKey>,
+    pub events: Vec<ManifestEvent>
+}
+
+pub fn ManifestState.new(organization: str) -> ManifestState {
+    ManifestState {
+        organization: organization.clone(),
+        nodes: [], transfers: [], transfer_keys: [],
+        discrepancies: [], discrepancy_keys: [],
+        evidence: [], pods: [], pod_keys: [], events: []
+    }
+}
+
+priv fn node_index(nodes: Vec<ManifestNode>, id: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn node_lookup(state: ManifestState, id: str) -> Option<ManifestNode> {
+    let .Some(index) = node_index(state.nodes, id) else { return .None }
+    .Some(state.nodes[index].clone())
+}
+
+priv fn append_manifest_event(
+    mut state: ManifestState,
+    kind: str,
+    node_id: str,
+    detail: str
+) -> Result<(), LogisticError> {
+    if state.events.len() >= MAX_MANIFEST_EVENTS { return .Err(.LimitReached) }
+    state.events.push(ManifestEvent {
+        seq: state.events.len() + 1,
+        tenant: state.organization.clone(),
+        kind: kind.clone(), node_id: node_id.clone(), detail: detail.clone()
+    })
+    .Ok(())
+}
+
+pub fn ManifestState.add_node(mut state: ManifestState, node: ManifestNode) -> Result<(), LogisticError> {
+    if node.tenant != state.organization { return .Err(.TenantMismatch) }
+    validate_node(node)?
+    if node_index(state.nodes, node.id) is .Some(_) { return .Err(.DuplicateNode) }
+    if state.nodes.len() >= MAX_NODES || state.events.len() >= MAX_MANIFEST_EVENTS {
+        return .Err(.LimitReached)
+    }
+    match node.parent_id {
+        .Some(parent_id) => {
+            if node.kind == .Shipment { return .Err(.InvalidParent) }
+            let .Some(parent_index) = node_index(state.nodes, parent_id) else {
+                return .Err(.UnknownNode)
+            }
+            let parent = state.nodes[parent_index].clone()
+            if parent.tenant != node.tenant { return .Err(.TenantMismatch) }
+            if !can_contain(parent.kind, node.kind) { return .Err(.InvalidContainment) }
+        },
+        .None => {
+            if node.kind != .Shipment { return .Err(.InvalidParent) }
+        }
+    }
+    let detail = node_kind_wire(node.kind)
+    state.nodes.push(node.clone())
+    append_manifest_event(mut state, "node_added", node.id, detail)?
+    .Ok(())
+}
+
+// True when ancestor_id is the node itself or an ancestor of descendant_id.
+// Traversal is bounded by the node count and only sees this tenant's state.
+pub fn contains(state: ManifestState, ancestor_id: str, descendant_id: str) -> bool {
+    let .Some(first) = node_lookup(state, descendant_id) else { return false }
+    if node_index(state.nodes, ancestor_id) is .None { return false }
+    if ancestor_id == descendant_id { return true }
+    let cursor = first.parent_id.clone()
+    let steps: u64 = 0
+    while cursor is .Some(current) {
+        if current == ancestor_id { return true }
+        steps += 1
+        if steps > state.nodes.len() { return false }
+        let .Some(node) = node_lookup(state, current) else { return false }
+        cursor = node.parent_id.clone()
+    }
+    false
+}
+
+pub fn descendants(state: ManifestState, ancestor_id: str) -> Vec<ManifestNode> {
+    let found: Vec<ManifestNode> = []
+    if node_index(state.nodes, ancestor_id) is .None { return found }
+    for node in state.nodes {
+        if node.tenant == state.organization && contains(state, ancestor_id, node.id) {
+            found.push(node.clone())
+        }
+    }
+    found
+}
+
+pub fn ancestors(state: ManifestState, node_id: str) -> Vec<str> {
+    let chain: Vec<str> = []
+    let .Some(origin) = node_lookup(state, node_id) else { return chain }
+    let cursor = origin.parent_id.clone()
+    let steps: u64 = 0
+    while cursor is .Some(current) {
+        chain.push(current.clone())
+        steps += 1
+        if steps > state.nodes.len() { break }
+        let .Some(node) = node_lookup(state, current) else { break }
+        cursor = node.parent_id.clone()
+    }
+    chain
+}
+
+pub fn ManifestState.transfer(
+    mut state: ManifestState,
+    request: TransferRequest
+) -> Result<TransferPosting, LogisticError> {
+    if !valid_id(request.node_id) || !valid_id(request.to_party) ||
+        !valid_id(request.actor) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_id(request.source) { return .Err(.InvalidText) }
+    if timestamp_ns(request.timestamp).is_none() { return .Err(.InvalidTimestamp) }
+    if !valid_id(request.idempotency_key) || request.idempotency_key.len() > MAX_KEY_LEN {
+        return .Err(.IdempotencyKeyRequired)
+    }
+    for index in 0..state.transfer_keys.len() {
+        let key = state.transfer_keys[index].clone()
+        if key.key == request.idempotency_key {
+            if key.request != request { return .Err(.IdempotencyConflict) }
+            for transfer in state.transfers {
+                if transfer.seq == key.seq {
+                    return .Ok(TransferPosting { transfer: transfer.clone(), duplicate: true })
+                }
+            }
+            return .Err(.InvalidTransfer)
+        }
+    }
+    if state.transfers.len() >= MAX_TRANSFERS || state.events.len() >= MAX_MANIFEST_EVENTS {
+        return .Err(.LimitReached)
+    }
+    let .Some(node_index) = node_index(state.nodes, request.node_id) else {
+        return .Err(.UnknownNode)
+    }
+    let node = state.nodes[node_index].clone()
+    if node.tenant != state.organization { return .Err(.TenantMismatch) }
+    let from_party = match request.kind {
+        .Ownership => node.owner.clone(),
+        .Custody => node.custodian.clone()
+    }
+    if from_party == request.to_party { return .Err(.InvalidTransfer) }
+    let updated = node.clone()
+    match request.kind {
+        .Ownership => { updated.owner = request.to_party.clone() },
+        .Custody => { updated.custodian = request.to_party.clone() }
+    }
+    let seq = state.transfers.len() + 1
+    let record = TransferRecord {
+        seq, tenant: state.organization.clone(), node_id: request.node_id.clone(),
+        kind: request.kind, from_party: from_party.clone(),
+        to_party: request.to_party.clone(), actor: request.actor.clone(),
+        timestamp: request.timestamp.clone(), source: request.source.clone(),
+        idempotency_key: request.idempotency_key.clone()
+    }
+    state.nodes[node_index] = updated
+    state.transfers.push(record.clone())
+    state.transfer_keys.push(TransferKey {
+        key: request.idempotency_key.clone(), request: request.clone(), seq
+    })
+    let detail = "${transfer_kind_wire(request.kind)}:${from_party}->${request.to_party}"
+    append_manifest_event(mut state, "transfer", request.node_id, detail)?
+    .Ok(TransferPosting { transfer: record, duplicate: false })
+}
+
+// Returns at most limit recent transfers for a node, oldest first, bounded by
+// MAX_HISTORY_QUERY. History is append-only and never rewritten by transfers.
+pub fn transfer_history(state: ManifestState, node_id: str, limit: u64) -> Vec<TransferRecord> {
+    if node_index(state.nodes, node_id) is .None { return Vec.new() }
+    let matched: Vec<TransferRecord> = []
+    for transfer in state.transfers {
+        if transfer.tenant == state.organization && transfer.node_id == node_id {
+            matched.push(transfer.clone())
+        }
+    }
+    let cap = if limit > MAX_HISTORY_QUERY { MAX_HISTORY_QUERY } else { limit }
+    if cap == 0 { return Vec.new() }
+    if matched.len() <= cap { return matched }
+    let start = matched.len() - cap
+    matched.slice(start, matched.len())
+}
+
+pub fn ManifestState.record_discrepancy(
+    mut state: ManifestState,
+    request: DiscrepancyRequest
+) -> Result<DiscrepancyPosting, LogisticError> {
+    if !valid_id(request.id) || !valid_id(request.shipment_id) ||
+        !valid_id(request.actor) || !valid_id(request.source) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_text(request.note) { return .Err(.InvalidText) }
+    if timestamp_ns(request.timestamp).is_none() { return .Err(.InvalidTimestamp) }
+    if !valid_id(request.idempotency_key) || request.idempotency_key.len() > MAX_KEY_LEN {
+        return .Err(.IdempotencyKeyRequired)
+    }
+    if request.node_id is .Some(node_id) {
+        if !valid_id(node_id) { return .Err(.InvalidIdentifier) }
+    }
+    if request.expected_qty == 0 || request.expected_qty > 1_000_000_000 ||
+        request.actual_qty > 1_000_000_000 || request.damaged_qty > 1_000_000_000 {
+        return .Err(.InvalidQuantity)
+    }
+    match request.kind {
+        .Overage => if request.actual_qty <= request.expected_qty || request.damaged_qty != 0 {
+            return .Err(.InvalidDiscrepancy)
+        },
+        .Shortage => if request.actual_qty >= request.expected_qty || request.damaged_qty != 0 {
+            return .Err(.InvalidDiscrepancy)
+        },
+        .Damage => if request.damaged_qty == 0 || request.damaged_qty > request.expected_qty {
+            return .Err(.InvalidDiscrepancy)
+        },
+        .Discrepancy => if request.actual_qty == request.expected_qty || request.damaged_qty != 0 {
+            return .Err(.InvalidDiscrepancy)
+        }
+    }
+    for index in 0..state.discrepancy_keys.len() {
+        let key = state.discrepancy_keys[index].clone()
+        if key.key == request.idempotency_key {
+            if key.request != request { return .Err(.IdempotencyConflict) }
+            for record in state.discrepancies {
+                if record.seq == key.seq {
+                    return .Ok(DiscrepancyPosting { record: record.clone(), duplicate: true })
+                }
+            }
+            return .Err(.InvalidDiscrepancy)
+        }
+    }
+    for existing in state.discrepancies {
+        if existing.id == request.id { return .Err(.DuplicateDiscrepancy) }
+    }
+    if state.discrepancies.len() >= MAX_DISCREPANCIES ||
+        state.events.len() >= MAX_MANIFEST_EVENTS {
+        return .Err(.LimitReached)
+    }
+    let .Some(shipment_index) = node_index(state.nodes, request.shipment_id) else {
+        return .Err(.UnknownShipment)
+    }
+    let shipment = state.nodes[shipment_index].clone()
+    if shipment.kind != .Shipment || shipment.tenant != state.organization {
+        return .Err(.UnknownShipment)
+    }
+    match request.node_id {
+        .Some(node_id) => {
+            if !contains(state, request.shipment_id, node_id) { return .Err(.UnknownNode) }
+        },
+        .None => {}
+    }
+    let seq = state.discrepancies.len() + 1
+    let record = DiscrepancyRecord {
+        seq, id: request.id.clone(), tenant: state.organization.clone(),
+        shipment_id: request.shipment_id.clone(), node_id: request.node_id.clone(),
+        kind: request.kind, expected_qty: request.expected_qty,
+        actual_qty: request.actual_qty, damaged_qty: request.damaged_qty,
+        note: request.note.clone(), actor: request.actor.clone(),
+        timestamp: request.timestamp.clone(), source: request.source.clone(),
+        idempotency_key: request.idempotency_key.clone()
+    }
+    state.discrepancies.push(record.clone())
+    state.discrepancy_keys.push(DiscrepancyKey {
+        key: request.idempotency_key.clone(), request: request.clone(), seq
+    })
+    let detail = "${discrepancy_kind_wire(request.kind)}:${request.id}"
+    append_manifest_event(mut state, "discrepancy_recorded", request.shipment_id, detail)?
+    .Ok(DiscrepancyPosting { record, duplicate: false })
+}
+
+pub fn discrepancy_summary(
+    state: ManifestState,
+    shipment_id: str
+) -> Option<DiscrepancySummary> {
+    let .Some(index) = node_index(state.nodes, shipment_id) else { return .None }
+    if state.nodes[index].kind != .Shipment { return .None }
+    let summary = DiscrepancySummary {
+        shipment_id: shipment_id.clone(), overage_count: 0, shortage_count: 0,
+        damage_count: 0, discrepancy_count: 0, total_overage_qty: 0,
+        total_shortage_qty: 0, total_damaged_qty: 0
+    }
+    for record in state.discrepancies {
+        if record.shipment_id != shipment_id || record.tenant != state.organization {
+            continue
+        }
+        match record.kind {
+            .Overage => {
+                summary.overage_count += 1
+                summary.total_overage_qty += record.actual_qty - record.expected_qty
+            },
+            .Shortage => {
+                summary.shortage_count += 1
+                summary.total_shortage_qty += record.expected_qty - record.actual_qty
+            },
+            .Damage => {
+                summary.damage_count += 1
+                summary.total_damaged_qty += record.damaged_qty
+            },
+            .Discrepancy => {
+                summary.discrepancy_count += 1
+            }
+        }
+    }
+    .Some(summary)
+}
+
+pub fn ManifestState.add_evidence(
+    mut state: ManifestState,
+    upload: EvidenceUpload,
+    evidence_type: str,
+    captured_at: str,
+    actor: str
+) -> Result<Evidence, LogisticError> {
+    if upload.tenant != state.organization { return .Err(.TenantMismatch) }
+    let evidence = build_evidence(upload, evidence_type, captured_at, actor)?
+    for existing in state.evidence {
+        if existing.id == evidence.id { return .Err(.DuplicateEvidence) }
+    }
+    if state.evidence.len() >= MAX_EVIDENCE || state.events.len() >= MAX_MANIFEST_EVENTS {
+        return .Err(.LimitReached)
+    }
+    state.evidence.push(evidence.clone())
+    append_manifest_event(mut state, "evidence_added", evidence.id, evidence.evidence_type)?
+    .Ok(evidence)
+}
+
+pub fn evidence_lookup(state: ManifestState, id: str) -> Option<Evidence> {
+    for existing in state.evidence {
+        if existing.id == id { return .Some(existing.clone()) }
+    }
+    .None
+}
+
+pub fn ManifestState.record_pod(
+    mut state: ManifestState,
+    request: PodRequest
+) -> Result<PodPosting, LogisticError> {
+    if !valid_id(request.id) || !valid_id(request.shipment_id) ||
+        !valid_id(request.recipient) || !valid_id(request.actor) ||
+        !valid_id(request.source) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_id(request.idempotency_key) || request.idempotency_key.len() > MAX_KEY_LEN {
+        return .Err(.IdempotencyKeyRequired)
+    }
+    if timestamp_ns(request.delivered_at).is_none() || timestamp_ns(request.recorded_at).is_none() {
+        return .Err(.InvalidTimestamp)
+    }
+    let delivered_ns = timestamp_ns(request.delivered_at) ?? 0
+    let recorded_ns = timestamp_ns(request.recorded_at) ?? 0
+    if delivered_ns > recorded_ns { return .Err(.InvalidTimestamp) }
+    if request.evidence_ids.is_empty() { return .Err(.EvidenceRequired) }
+    if request.evidence_ids.len() > MAX_POD_EVIDENCE { return .Err(.InvalidEvidence) }
+    for index in 0..request.evidence_ids.len() {
+        let id = request.evidence_ids[index]
+        if !valid_id(id) { return .Err(.InvalidEvidence) }
+        for later in (index + 1)..request.evidence_ids.len() {
+            if request.evidence_ids[later] == id { return .Err(.InvalidEvidence) }
+        }
+    }
+    for key in state.pod_keys {
+        if key.key == request.idempotency_key {
+            if key.request != request { return .Err(.IdempotencyConflict) }
+            for pod in state.pods {
+                if pod.id == key.request.id {
+                    return .Ok(PodPosting { pod: pod.clone(), duplicate: true })
+                }
+            }
+            return .Err(.InvalidPod)
+        }
+    }
+    for existing in state.pods {
+        if existing.id == request.id { return .Err(.DuplicatePod) }
+    }
+    if state.pods.len() >= MAX_PODS || state.events.len() >= MAX_MANIFEST_EVENTS {
+        return .Err(.LimitReached)
+    }
+    let .Some(shipment_index) = node_index(state.nodes, request.shipment_id) else {
+        return .Err(.UnknownShipment)
+    }
+    let shipment = state.nodes[shipment_index].clone()
+    if shipment.kind != .Shipment || shipment.tenant != state.organization {
+        return .Err(.UnknownShipment)
+    }
+    for evidence_id in request.evidence_ids {
+        let .Some(evidence) = evidence_lookup(state, evidence_id) else {
+            return .Err(.UnknownEvidence)
+        }
+        if evidence.tenant != state.organization { return .Err(.UnknownEvidence) }
+    }
+    let pod = ProofOfDelivery {
+        id: request.id.clone(), tenant: state.organization.clone(),
+        shipment_id: request.shipment_id.clone(), recipient: request.recipient.clone(),
+        delivered_at: request.delivered_at.clone(), recorded_at: request.recorded_at.clone(),
+        actor: request.actor.clone(), source: request.source.clone(),
+        idempotency_key: request.idempotency_key.clone(),
+        evidence_ids: request.evidence_ids.clone()
+    }
+    state.pods.push(pod.clone())
+    state.pod_keys.push(PodKey {
+        key: request.idempotency_key.clone(), request: request.clone(),
+        seq: state.pods.len()
+    })
+    append_manifest_event(mut state, "pod_recorded", request.shipment_id, request.id)?
+    .Ok(PodPosting { pod, duplicate: false })
+}
+
+pub fn pod_lookup(state: ManifestState, id: str) -> Option<ProofOfDelivery> {
+    for pod in state.pods {
+        if pod.id == id { return .Some(pod.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Multimodal journey, legs, stops, route and event ingestion
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, std.Json)
+pub enum Mode { Truck, Rail, Vessel, Barge, Air, Warehouse, Intermodal }
+
+pub fn mode_wire(mode: Mode) -> str {
+    match mode {
+        .Truck => "truck",
+        .Rail => "rail",
+        .Vessel => "vessel",
+        .Barge => "barge",
+        .Air => "air",
+        .Warehouse => "warehouse",
+        .Intermodal => "intermodal"
+    }
+}
+
+pub fn parse_mode(value: str) -> Option<Mode> {
+    match value {
+        "truck" => .Some(.Truck),
+        "rail" => .Some(.Rail),
+        "vessel" => .Some(.Vessel),
+        "barge" => .Some(.Barge),
+        "air" => .Some(.Air),
+        "warehouse" => .Some(.Warehouse),
+        "intermodal" => .Some(.Intermodal),
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum JourneyStatus { Planned, InTransit, Delayed, Arrived, Delivered, Exception, Unknown }
+
+pub fn journey_status_wire(status: JourneyStatus) -> str {
+    match status {
+        .Planned => "planned",
+        .InTransit => "in_transit",
+        .Delayed => "delayed",
+        .Arrived => "arrived",
+        .Delivered => "delivered",
+        .Exception => "exception",
+        .Unknown => "unknown"
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum EtaStatus { OnTime, Early, Late, Unknown }
+
+pub fn eta_status_wire(status: EtaStatus) -> str {
+    match status {
+        .OnTime => "on_time",
+        .Early => "early",
+        .Late => "late",
+        .Unknown => "unknown"
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum EventType {
+    Departed, InTransit, Delayed, Arrived, Delivered, EtaUpdate, Exception,
+    ExceptionCleared, StopArrived, StopDeparted
+}
+
+pub fn event_type_wire(event_type: EventType) -> str {
+    match event_type {
+        .Departed => "departed",
+        .InTransit => "in_transit",
+        .Delayed => "delayed",
+        .Arrived => "arrived",
+        .Delivered => "delivered",
+        .EtaUpdate => "eta_updated",
+        .Exception => "exception",
+        .ExceptionCleared => "exception_cleared",
+        .StopArrived => "stop_arrived",
+        .StopDeparted => "stop_departed"
+    }
+}
+
+pub fn parse_event_type(value: str) -> Option<EventType> {
+    match value {
+        "departed" => .Some(.Departed),
+        "in_transit" => .Some(.InTransit),
+        "delayed" => .Some(.Delayed),
+        "arrived" => .Some(.Arrived),
+        "delivered" => .Some(.Delivered),
+        "eta_updated" => .Some(.EtaUpdate),
+        "exception" => .Some(.Exception),
+        "exception_cleared" => .Some(.ExceptionCleared),
+        "stop_arrived" => .Some(.StopArrived),
+        "stop_departed" => .Some(.StopDeparted),
+        _ => .None
+    }
+}
+
+@derive(Eq)
+pub struct Journey {
+    pub id: str
+    pub tenant: str
+    pub shipment_id: str
+    pub origin: str
+    pub destination: str
+    pub planned_eta: Option<str>
+}
+
+@derive(Eq)
+pub struct Leg {
+    pub id: str
+    pub tenant: str
+    pub journey_id: str
+    pub sequence: u64
+    pub mode: Mode
+    pub carrier: str
+    pub origin: str
+    pub destination: str
+    pub planned_departure: str
+    pub planned_arrival: str
+}
+
+@derive(Eq)
+pub struct Stop {
+    pub id: str
+    pub tenant: str
+    pub journey_id: str
+    pub leg_id: str
+    pub sequence: u64
+    pub location: str
+    pub planned_arrival: str
+    pub planned_departure: str
+}
+
+@derive(Eq)
+pub struct RoutePoint {
+    pub tenant: str
+    pub journey_id: str
+    pub sequence: u64
+    pub mode: Mode
+    pub location: str
+}
+
+@derive(Eq)
+pub struct IngestRequest {
+    pub event_id: str
+    pub idempotency_key: str
+    pub journey_id: str
+    pub leg_id: Option<str>
+    pub stop_id: Option<str>
+    pub event_type: EventType
+    pub occurred_at: str
+    pub eta: Option<str>
+    pub exception_code: Option<str>
+    pub location: Option<str>
+}
+
+@derive(Eq)
+pub struct JourneyEvent {
+    pub seq: u64
+    pub tenant: str
+    pub event_id: str
+    pub idempotency_key: str
+    pub journey_id: str
+    pub leg_id: Option<str>
+    pub stop_id: Option<str>
+    pub event_type: EventType
+    pub occurred_at: str
+    pub occurred_ns: i64
+    pub received_at: str
+    pub eta: Option<str>
+    pub exception_code: Option<str>
+    pub location: Option<str>
+}
+
+@derive(Eq)
+pub struct EventDedup {
+    pub event_id: str
+    pub idempotency_key: str
+    pub request: IngestRequest
+    pub seq: u64
+}
+
+@derive(Copy, Eq)
+pub struct IngestResult {
+    pub seq: u64
+    pub duplicate: bool
+    pub out_of_order: bool
+}
+
+@derive(Eq, std.Json)
+pub struct JourneyProjection {
+    pub journey_id: str
+    pub tenant: str
+    pub status: JourneyStatus
+    pub eta_status: EtaStatus
+    pub freshness: Freshness
+    pub planned_eta: Option<str>
+    pub current_eta: Option<str>
+    pub exception_code: Option<str>
+    pub last_event_id: Option<str>
+    pub last_occurred_at: Option<str>
+    pub accepted_events: u64
+}
+
+@derive(Eq, std.Json)
+pub struct StopProjection {
+    pub stop_id: str
+    pub journey_id: str
+    pub arrived_at: Option<str>
+    pub departed_at: Option<str>
+    pub freshness: Freshness
+    pub accepted_events: u64
+}
+
+@derive(Eq)
+pub struct JourneyState {
+    pub organization: str
+    pub journeys: Vec<Journey>
+    pub legs: Vec<Leg>
+    pub stops: Vec<Stop>
+    pub route: Vec<RoutePoint>
+    pub events: Vec<JourneyEvent>
+    pub dedup: Vec<EventDedup>
+}
+
+pub fn JourneyState.new(organization: str) -> JourneyState {
+    JourneyState {
+        organization: organization.clone(), journeys: [], legs: [],
+        stops: [], route: [], events: [], dedup: []
+    }
+}
+
+pub fn JourneyState.add_journey(mut state: JourneyState, journey: Journey) -> Result<(), LogisticError> {
+    if journey.tenant != state.organization { return .Err(.TenantMismatch) }
+    if !valid_id(journey.id) || !valid_id(journey.shipment_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_text(journey.origin) || !valid_text(journey.destination) {
+        return .Err(.InvalidText)
+    }
+    match journey.planned_eta {
+        .Some(eta) => if timestamp_ns(eta).is_none() { return .Err(.InvalidTimestamp) },
+        .None => {}
+    }
+    for existing in state.journeys {
+        if existing.id == journey.id { return .Err(.DuplicateJourney) }
+    }
+    if state.journeys.len() >= MAX_JOURNEYS { return .Err(.LimitReached) }
+    state.journeys.push(journey.clone())
+    .Ok(())
+}
+
+pub fn journey_lookup(state: JourneyState, id: str) -> Option<Journey> {
+    for journey in state.journeys {
+        if journey.id == id { return .Some(journey.clone()) }
+    }
+    .None
+}
+
+pub fn leg_lookup(state: JourneyState, id: str) -> Option<Leg> {
+    for leg in state.legs {
+        if leg.id == id { return .Some(leg.clone()) }
+    }
+    .None
+}
+
+pub fn stop_lookup(state: JourneyState, id: str) -> Option<Stop> {
+    for stop in state.stops {
+        if stop.id == id { return .Some(stop.clone()) }
+    }
+    .None
+}
+
+pub fn JourneyState.add_leg(mut state: JourneyState, leg: Leg) -> Result<(), LogisticError> {
+    if leg.tenant != state.organization { return .Err(.TenantMismatch) }
+    if !valid_id(leg.id) || !valid_id(leg.journey_id) || !valid_id(leg.carrier) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_text(leg.origin) || !valid_text(leg.destination) {
+        return .Err(.InvalidText)
+    }
+    if leg.sequence == 0 { return .Err(.InvalidLeg) }
+    if journey_lookup(state, leg.journey_id) is .None { return .Err(.UnknownJourney) }
+    let departure = match timestamp_ns(leg.planned_departure) {
+        .Some(value) => value,
+        .None => { return .Err(.InvalidTimestamp) }
+    }
+    let arrival = match timestamp_ns(leg.planned_arrival) {
+        .Some(value) => value,
+        .None => { return .Err(.InvalidTimestamp) }
+    }
+    if departure > arrival { return .Err(.InvalidLeg) }
+    for existing in state.legs {
+        if existing.id == leg.id { return .Err(.DuplicateLeg) }
+        if existing.journey_id == leg.journey_id && existing.sequence == leg.sequence {
+            return .Err(.DuplicateLeg)
+        }
+    }
+    if state.legs.len() >= MAX_LEGS { return .Err(.LimitReached) }
+    state.legs.push(leg.clone())
+    .Ok(())
+}
+
+pub fn JourneyState.add_stop(mut state: JourneyState, stop: Stop) -> Result<(), LogisticError> {
+    if stop.tenant != state.organization { return .Err(.TenantMismatch) }
+    if !valid_id(stop.id) || !valid_id(stop.journey_id) || !valid_id(stop.leg_id) ||
+        !valid_id(stop.location) {
+        return .Err(.InvalidIdentifier)
+    }
+    if stop.sequence == 0 { return .Err(.InvalidStop) }
+    let .Some(journey) = journey_lookup(state, stop.journey_id) else {
+        return .Err(.UnknownJourney)
+    }
+    let .Some(leg) = leg_lookup(state, stop.leg_id) else { return .Err(.UnknownLeg) }
+    if journey.id != stop.journey_id || leg.journey_id != stop.journey_id {
+        return .Err(.InvalidStop)
+    }
+    let arrival = match timestamp_ns(stop.planned_arrival) {
+        .Some(value) => value,
+        .None => { return .Err(.InvalidTimestamp) }
+    }
+    let departure = match timestamp_ns(stop.planned_departure) {
+        .Some(value) => value,
+        .None => { return .Err(.InvalidTimestamp) }
+    }
+    if arrival > departure { return .Err(.InvalidStop) }
+    for existing in state.stops {
+        if existing.id == stop.id { return .Err(.DuplicateStop) }
+        if existing.leg_id == stop.leg_id && existing.sequence == stop.sequence {
+            return .Err(.DuplicateStop)
+        }
+    }
+    if state.stops.len() >= MAX_STOPS { return .Err(.LimitReached) }
+    state.stops.push(stop.clone())
+    .Ok(())
+}
+
+pub fn JourneyState.add_route_point(
+    mut state: JourneyState,
+    point: RoutePoint
+) -> Result<(), LogisticError> {
+    if point.tenant != state.organization { return .Err(.TenantMismatch) }
+    if !valid_id(point.journey_id) || !valid_id(point.location) {
+        return .Err(.InvalidIdentifier)
+    }
+    if point.sequence == 0 { return .Err(.InvalidRoutePoint) }
+    if journey_lookup(state, point.journey_id) is .None { return .Err(.UnknownJourney) }
+    for existing in state.route {
+        if existing.journey_id == point.journey_id &&
+            existing.sequence == point.sequence {
+            return .Err(.DuplicateRoutePoint)
+        }
+    }
+    if state.route.len() >= MAX_ROUTE_POINTS { return .Err(.LimitReached) }
+    state.route.push(point.clone())
+    .Ok(())
+}
+
+pub fn journey_route(state: JourneyState, journey_id: str) -> Vec<RoutePoint> {
+    let points: Vec<RoutePoint> = []
+    for point in state.route {
+        if point.tenant == state.organization && point.journey_id == journey_id {
+            points.push(point.clone())
+        }
+    }
+    points.sort_by { a, b => {
+        if a.sequence < b.sequence { .Less } else if a.sequence > b.sequence { .Greater } else { .Equal }
+    } }
+    points
+}
+
+priv fn compare_journey_events(a: JourneyEvent, b: JourneyEvent) -> Ordering {
+    if a.occurred_ns < b.occurred_ns { return .Less }
+    if a.occurred_ns > b.occurred_ns { return .Greater }
+    if a.event_id < b.event_id { return .Less }
+    if a.event_id > b.event_id { return .Greater }
+    .Equal
+}
+
+// Ingest one journey event. Both event_id and idempotency_key are unique keys
+// for this tenant: replaying the same request is a duplicate, while reusing a
+// key with different content is rejected without changing state.
+pub fn JourneyState.ingest(
+    mut state: JourneyState,
+    request: IngestRequest,
+    received_at: str
+) -> Result<IngestResult, LogisticError> {
+    if !valid_id(request.event_id) || !valid_id(request.journey_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_id(request.idempotency_key) || request.idempotency_key.len() > MAX_KEY_LEN {
+        return .Err(.IdempotencyKeyRequired)
+    }
+    if timestamp_ns(received_at).is_none() { return .Err(.InvalidTimestamp) }
+    let occurred_ns = match timestamp_ns(request.occurred_at) {
+        .Some(value) => value,
+        .None => { return .Err(.InvalidTimestamp) }
+    }
+    for entry in state.dedup {
+        if entry.event_id == request.event_id || entry.idempotency_key == request.idempotency_key {
+            if entry.request == request {
+                return .Ok(IngestResult { seq: entry.seq, duplicate: true, out_of_order: false })
+            }
+            return .Err(.IdempotencyConflict)
+        }
+    }
+    if journey_lookup(state, request.journey_id) is .None {
+        return .Err(.UnknownJourney)
+    }
+    match request.leg_id {
+        .Some(leg_id) => {
+            let .Some(leg) = leg_lookup(state, leg_id) else { return .Err(.UnknownLeg) }
+            if leg.journey_id != request.journey_id { return .Err(.InvalidEvent) }
+        },
+        .None => {}
+    }
+    match request.stop_id {
+        .Some(stop_id) => {
+            let .Some(stop) = stop_lookup(state, stop_id) else { return .Err(.UnknownStop) }
+            if stop.journey_id != request.journey_id { return .Err(.InvalidEvent) }
+            if request.leg_id is .Some(leg_id) && stop.leg_id != leg_id {
+                return .Err(.InvalidEvent)
+            }
+        },
+        .None => {}
+    }
+    match request.event_type {
+        .EtaUpdate => {
+            if request.eta is .None { return .Err(.InvalidEvent) }
+            let .Some(eta) = request.eta else { return .Err(.InvalidEvent) }
+            if timestamp_ns(eta).is_none() { return .Err(.InvalidTimestamp) }
+            if request.exception_code is .Some(_) { return .Err(.InvalidEvent) }
+        },
+        .Exception => {
+            if request.eta is .Some(_) { return .Err(.InvalidEvent) }
+            let .Some(code) = request.exception_code else { return .Err(.InvalidEvent) }
+            if !valid_id(code) { return .Err(.InvalidIdentifier) }
+        },
+        .StopArrived | .StopDeparted => {
+            if request.stop_id is .None || request.eta is .Some(_) ||
+                request.exception_code is .Some(_) {
+                return .Err(.InvalidEvent)
+            }
+        },
+        _ => {
+            if request.eta is .Some(_) || request.exception_code is .Some(_) {
+                return .Err(.InvalidEvent)
+            }
+        }
+    }
+    match request.location {
+        .Some(location) => if !valid_id(location) { return .Err(.InvalidIdentifier) },
+        .None => {}
+    }
+    if state.events.len() >= MAX_JOURNEY_EVENTS || state.dedup.len() >= MAX_EVENT_KEYS {
+        return .Err(.LimitReached)
+    }
+    let latest_ns: Option<i64> = .None
+    for event in state.events {
+        if event.journey_id == request.journey_id &&
+            (latest_ns.is_none() || event.occurred_ns > latest_ns.unwrap_or(event.occurred_ns)) {
+            latest_ns = .Some(event.occurred_ns)
+        }
+    }
+    let out_of_order = match latest_ns {
+        .Some(value) => occurred_ns < value,
+        .None => false
+    }
+    let seq = state.events.len() + 1
+    let event = JourneyEvent {
+        seq, tenant: state.organization.clone(), event_id: request.event_id.clone(),
+        idempotency_key: request.idempotency_key.clone(),
+        journey_id: request.journey_id.clone(), leg_id: request.leg_id.clone(),
+        stop_id: request.stop_id.clone(), event_type: request.event_type,
+        occurred_at: request.occurred_at.clone(), occurred_ns,
+        received_at: received_at.clone(), eta: request.eta.clone(),
+        exception_code: request.exception_code.clone(), location: request.location.clone()
+    }
+    state.events.push(event)
+    state.dedup.push(EventDedup {
+        event_id: request.event_id.clone(), idempotency_key: request.idempotency_key.clone(),
+        request: request.clone(), seq
+    })
+    .Ok(IngestResult { seq, duplicate: false, out_of_order })
+}
+
+// Derives the latest state by replaying accepted events in a canonical
+// (occurred_at, event_id) order. Arrival order never rewrites history and does
+// not change the projection, so out-of-order deliveries are deterministic.
+pub fn project_journey(
+    state: JourneyState,
+    journey_id: str,
+    now_ns: i64,
+    stale_after_secs: u64
+) -> Option<JourneyProjection> {
+    let .Some(journey) = journey_lookup(state, journey_id) else { return .None }
+    let relevant: Vec<JourneyEvent> = []
+    for event in state.events {
+        if event.tenant == state.organization && event.journey_id == journey_id {
+            relevant.push(event.clone())
+        }
+    }
+    relevant.sort_by { a, b => compare_journey_events(a, b) }
+    let accepted = relevant.len()
+    let base = JourneyStatus.Planned
+    let current_eta: Option<str> = .None
+    let exception_code: Option<str> = .None
+    let last_event: Option<JourneyEvent> = .None
+    for event in relevant {
+        match event.event_type {
+            .Departed | .InTransit => base = .InTransit,
+            .Delayed => base = .Delayed,
+            .Arrived => base = .Arrived,
+            .Delivered => {
+                base = .Delivered
+                exception_code = .None
+            },
+            .EtaUpdate => current_eta = event.eta.clone(),
+            .Exception => exception_code = event.exception_code.clone(),
+            .ExceptionCleared => exception_code = .None,
+            .StopArrived | .StopDeparted => {}
+        }
+        last_event = .Some(event.clone())
+    }
+    let status = if exception_code.is_some() { JourneyStatus.Exception } else { base }
+    let eta_status = match (current_eta.clone(), journey.planned_eta.clone()) {
+        (.Some(current), .Some(planned)) => {
+            let c = timestamp_ns(current) ?? 0
+            let p = timestamp_ns(planned) ?? 0
+            if c < p { EtaStatus.Early } else if c > p { EtaStatus.Late } else { EtaStatus.OnTime }
+        },
+        _ => EtaStatus.Unknown
+    }
+    let freshness = match last_event.clone() {
+        .Some(event) => freshness_of(event.occurred_ns, now_ns, stale_after_secs),
+        .None => Freshness.Unknown
+    }
+    let last_event_id: Option<str> = match last_event.clone() {
+        .Some(event) => .Some(event.event_id.clone()),
+        .None => .None
+    }
+    let last_occurred_at: Option<str> = match last_event {
+        .Some(event) => .Some(event.occurred_at.clone()),
+        .None => .None
+    }
+    .Some(JourneyProjection {
+        journey_id: journey.id.clone(), tenant: journey.tenant.clone(),
+        status, eta_status, freshness, planned_eta: journey.planned_eta.clone(),
+        current_eta, exception_code, last_event_id, last_occurred_at,
+        accepted_events: accepted
+    })
+}
+
+pub fn project_stop(
+    state: JourneyState,
+    stop_id: str,
+    now_ns: i64,
+    stale_after_secs: u64
+) -> Option<StopProjection> {
+    let .Some(stop) = stop_lookup(state, stop_id) else { return .None }
+    let relevant: Vec<JourneyEvent> = []
+    for event in state.events {
+        let matches = match event.stop_id {
+            .Some(value) => value == stop_id,
+            .None => false
+        }
+        if event.tenant == state.organization && matches {
+            relevant.push(event.clone())
+        }
+    }
+    relevant.sort_by { a, b => compare_journey_events(a, b) }
+    let arrived: Option<str> = .None
+    let departed: Option<str> = .None
+    let last_ns: Option<i64> = .None
+    let count: u64 = 0
+    for event in relevant {
+        match event.event_type {
+            .StopArrived => {
+                if arrived.is_none() { arrived = .Some(event.occurred_at.clone()) }
+            },
+            .StopDeparted => departed = .Some(event.occurred_at.clone()),
+            _ => {}
+        }
+        last_ns = .Some(event.occurred_ns)
+        count += 1
+    }
+    let freshness = match last_ns {
+        .Some(ns) => freshness_of(ns, now_ns, stale_after_secs),
+        .None => Freshness.Unknown
+    }
+    .Some(StopProjection {
+        stop_id: stop.id.clone(), journey_id: stop.journey_id.clone(),
+        arrived_at: arrived, departed_at: departed, freshness,
+        accepted_events: count
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Location/condition observations over distinct entity kinds
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, std.Json)
+pub enum TrackedKind { MovableAsset, Cargo, Vehicle }
+
+pub fn tracked_kind_wire(kind: TrackedKind) -> str {
+    match kind {
+        .MovableAsset => "movable_asset",
+        .Cargo => "cargo",
+        .Vehicle => "vehicle"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ObservationKind { Location, Condition }
+
+@derive(Eq)
+pub struct TrackedEntity {
+    pub id: str
+    pub tenant: str
+    pub kind: TrackedKind
+    pub label: str
+    pub shipment_id: Option<str>
+}
+
+@derive(Eq)
+pub struct ObservationRequest {
+    pub entity_id: str
+    pub kind: ObservationKind
+    pub source: str
+    pub observed_at: str
+    pub received_at: str
+    pub latitude_micro: Option<i64>
+    pub longitude_micro: Option<i64>
+    pub accuracy_mm: Option<u64>
+    pub temperature_milli_c: Option<i64>
+    pub humidity_milli_pct: Option<u64>
+    pub condition_code: str
+    pub confidence_bp: u64
+    pub idempotency_key: str
+}
+
+@derive(Eq)
+pub struct Observation {
+    pub seq: u64
+    pub tenant: str
+    pub entity_id: str
+    pub kind: ObservationKind
+    pub source: str
+    pub observed_at: str
+    pub observed_ns: i64
+    pub received_at: str
+    pub latitude_micro: Option<i64>
+    pub longitude_micro: Option<i64>
+    pub accuracy_mm: Option<u64>
+    pub temperature_milli_c: Option<i64>
+    pub humidity_milli_pct: Option<u64>
+    pub condition_code: str
+    pub confidence_bp: u64
+    pub idempotency_key: str
+}
+
+@derive(Eq)
+pub struct ObservationPosting {
+    pub seq: u64
+    pub duplicate: bool
+    pub observation: Observation
+}
+
+@derive(Eq)
+pub struct ObservationKey {
+    pub key: str
+    pub request: ObservationRequest,
+    pub seq: u64
+}
+
+@derive(Eq, std.Json)
+pub struct LocationView {
+    pub entity_id: str
+    pub entity_kind: TrackedKind
+    pub known: bool
+    pub latitude_micro: Option<i64>
+    pub longitude_micro: Option<i64>
+    pub source: str
+    pub observed_at: str
+    pub received_at: str
+    pub accuracy_mm: Option<u64>
+    pub confidence_bp: u64
+    pub freshness: Freshness
+}
+
+@derive(Eq, std.Json)
+pub struct ConditionView {
+    pub entity_id: str,
+    pub entity_kind: TrackedKind,
+    pub known: bool,
+    pub temperature_milli_c: Option<i64>,
+    pub humidity_milli_pct: Option<u64>,
+    pub condition_code: Option<str>,
+    pub source: str,
+    pub observed_at: str,
+    pub received_at: str,
+    pub confidence_bp: u64,
+    pub freshness: Freshness
+}
+
+@derive(Eq)
+pub struct ObservationState {
+    pub organization: str,
+    pub entities: Vec<TrackedEntity>,
+    pub observations: Vec<Observation>,
+    pub keys: Vec<ObservationKey>
+}
+
+pub fn ObservationState.new(organization: str) -> ObservationState {
+    ObservationState {
+        organization: organization.clone(), entities: [], observations: [], keys: []
+    }
+}
+
+pub fn ObservationState.register_entity(
+    mut state: ObservationState,
+    entity: TrackedEntity
+) -> Result<(), LogisticError> {
+    if entity.tenant != state.organization { return .Err(.TenantMismatch) }
+    if !valid_id(entity.id) || !valid_id(entity.tenant) { return .Err(.InvalidIdentifier) }
+    if !valid_text(entity.label) { return .Err(.InvalidText) }
+    match entity.shipment_id {
+        .Some(shipment_id) => if !valid_id(shipment_id) { return .Err(.InvalidIdentifier) },
+        .None => {}
+    }
+    for existing in state.entities {
+        if existing.id == entity.id { return .Err(.DuplicateEntity) }
+    }
+    if state.entities.len() >= MAX_ENTITIES { return .Err(.LimitReached) }
+    state.entities.push(entity.clone())
+    .Ok(())
+}
+
+pub fn entity_lookup(state: ObservationState, id: str) -> Option<TrackedEntity> {
+    for entity in state.entities {
+        if entity.id == id { return .Some(entity.clone()) }
+    }
+    .None
+}
+
+priv fn observation_valid(request: ObservationRequest) -> Result<(), LogisticError> {
+    if !valid_id(request.entity_id) || !valid_id(request.source) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_id(request.idempotency_key) || request.idempotency_key.len() > MAX_KEY_LEN {
+        return .Err(.IdempotencyKeyRequired)
+    }
+    if timestamp_ns(request.observed_at).is_none() || timestamp_ns(request.received_at).is_none() {
+        return .Err(.InvalidTimestamp)
+    }
+    if request.confidence_bp > 10_000 { return .Err(.InvalidObservation) }
+    match request.kind {
+        .Location => {
+            if request.latitude_micro is .None || request.longitude_micro is .None ||
+                request.accuracy_mm is .None || request.temperature_milli_c is .Some(_) ||
+                request.humidity_milli_pct is .Some(_) || !request.condition_code.is_empty() {
+                return .Err(.InvalidObservation)
+            }
+            let lat = match request.latitude_micro {
+                .Some(value) => value,
+                .None => { return .Err(.InvalidObservation) }
+            }
+            let lon = match request.longitude_micro {
+                .Some(value) => value,
+                .None => { return .Err(.InvalidObservation) }
+            }
+            let accuracy = match request.accuracy_mm {
+                .Some(value) => value,
+                .None => { return .Err(.InvalidObservation) }
+            }
+            if lat < -90_000_000 || lat > 90_000_000 ||
+                lon < -180_000_000 || lon > 180_000_000 ||
+                accuracy == 0 || accuracy > 1_000_000_000 {
+                return .Err(.InvalidObservation)
+            }
+        },
+        .Condition => {
+            if request.latitude_micro is .Some(_) || request.longitude_micro is .Some(_) ||
+                request.accuracy_mm is .Some(_) {
+                return .Err(.InvalidObservation)
+            }
+            match request.temperature_milli_c {
+                .Some(temp) => if temp < -100_000 || temp > 200_000 {
+                    return .Err(.InvalidObservation)
+                },
+                .None => {}
+            }
+            match request.humidity_milli_pct {
+                .Some(value) => if value > 100_000 { return .Err(.InvalidObservation) },
+                .None => {}
+            }
+            if !request.condition_code.is_empty() && !valid_id(request.condition_code) {
+                return .Err(.InvalidObservation)
+            }
+            if request.temperature_milli_c is .None &&
+                request.humidity_milli_pct is .None && request.condition_code.is_empty() {
+                return .Err(.InvalidObservation)
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn ObservationState.ingest(
+    mut state: ObservationState,
+    request: ObservationRequest
+) -> Result<ObservationPosting, LogisticError> {
+    if !valid_id(request.entity_id) { return .Err(.InvalidIdentifier) }
+    if !valid_id(request.idempotency_key) || request.idempotency_key.len() > MAX_KEY_LEN {
+        return .Err(.IdempotencyKeyRequired)
+    }
+    for index in 0..state.keys.len() {
+        let key = state.keys[index].clone()
+        if key.key == request.idempotency_key {
+            if key.request != request { return .Err(.IdempotencyConflict) }
+            for observation in state.observations {
+                if observation.seq == key.seq {
+                    return .Ok(ObservationPosting {
+                        seq: key.seq, duplicate: true, observation: observation.clone()
+                    })
+                }
+            }
+            return .Err(.InvalidObservation)
+        }
+    }
+    observation_valid(request)?
+    if entity_lookup(state, request.entity_id) is .None { return .Err(.UnknownEntity) }
+    if state.observations.len() >= MAX_OBSERVATIONS { return .Err(.LimitReached) }
+    let observed_ns = timestamp_ns(request.observed_at) ?? 0
+    let seq = state.observations.len() + 1
+    let observation = Observation {
+        seq, tenant: state.organization.clone(), entity_id: request.entity_id.clone(),
+        kind: request.kind, source: request.source.clone(),
+        observed_at: request.observed_at.clone(), observed_ns,
+        received_at: request.received_at.clone(),
+        latitude_micro: request.latitude_micro, longitude_micro: request.longitude_micro,
+        accuracy_mm: request.accuracy_mm,
+        temperature_milli_c: request.temperature_milli_c,
+        humidity_milli_pct: request.humidity_milli_pct,
+        condition_code: request.condition_code.clone(),
+        confidence_bp: request.confidence_bp,
+        idempotency_key: request.idempotency_key.clone()
+    }
+    state.observations.push(observation.clone())
+    state.keys.push(ObservationKey {
+        key: request.idempotency_key.clone(), request: request.clone(), seq
+    })
+    .Ok(ObservationPosting { seq, duplicate: false, observation })
+}
+
+priv fn observation_is_newer(a: Observation, b: Observation) -> bool {
+    if a.observed_ns > b.observed_ns { return true }
+    if a.observed_ns < b.observed_ns { return false }
+    a.idempotency_key > b.idempotency_key
+}
+
+priv fn latest_observation(
+    state: ObservationState,
+    entity_id: str,
+    kind: ObservationKind
+) -> Option<Observation> {
+    let best: Option<Observation> = .None
+    for observation in state.observations {
+        if observation.tenant != state.organization ||
+            observation.entity_id != entity_id || observation.kind != kind {
+            continue
+        }
+        match best {
+            .None => best = .Some(observation.clone()),
+            .Some(current) => {
+                if observation_is_newer(observation, current) {
+                    best = .Some(observation.clone())
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn last_location(
+    state: ObservationState,
+    entity_id: str,
+    now_ns: i64,
+    stale_after_secs: u64
+) -> Option<LocationView> {
+    let .Some(entity) = entity_lookup(state, entity_id) else { return .None }
+    if entity.tenant != state.organization { return .None }
+    let .Some(observation) = latest_observation(state, entity_id, .Location) else { return .None }
+    let freshness = freshness_of(observation.observed_ns, now_ns, stale_after_secs)
+    let known = freshness == .Fresh
+    .Some(LocationView {
+        entity_id: entity.id.clone(), entity_kind: entity.kind, known,
+        latitude_micro: if known { observation.latitude_micro } else { .None },
+        longitude_micro: if known { observation.longitude_micro } else { .None },
+        source: observation.source.clone(), observed_at: observation.observed_at.clone(),
+        received_at: observation.received_at.clone(),
+        accuracy_mm: observation.accuracy_mm,
+        confidence_bp: observation.confidence_bp, freshness
+    })
+}
+
+pub fn last_condition(
+    state: ObservationState,
+    entity_id: str,
+    now_ns: i64,
+    stale_after_secs: u64
+) -> Option<ConditionView> {
+    let .Some(entity) = entity_lookup(state, entity_id) else { return .None }
+    if entity.tenant != state.organization { return .None }
+    let .Some(observation) = latest_observation(state, entity_id, .Condition) else { return .None }
+    let freshness = freshness_of(observation.observed_ns, now_ns, stale_after_secs)
+    let known = freshness == .Fresh
+    .Some(ConditionView {
+        entity_id: entity.id.clone(), entity_kind: entity.kind, known,
+        temperature_milli_c: if known { observation.temperature_milli_c } else { .None },
+        humidity_milli_pct: if known { observation.humidity_milli_pct } else { .None },
+        condition_code: if known && !observation.condition_code.is_empty() {
+            .Some(observation.condition_code.clone())
+        } else {
+            .None
+        },
+        source: observation.source.clone(), observed_at: observation.observed_at.clone(),
+        received_at: observation.received_at.clone(),
+        confidence_bp: observation.confidence_bp, freshness
+    })
+}
+
+// Bounded newest-first history for one entity and kind. The query is scoped to
+// the state's tenant and never returns observations for another organization.
+pub fn observation_history(
+    state: ObservationState,
+    entity_id: str,
+    kind: ObservationKind,
+    limit: u64
+) -> Vec<Observation> {
+    if limit == 0 || entity_lookup(state, entity_id) is .None { return Vec.new() }
+    let matched: Vec<Observation> = []
+    for observation in state.observations {
+        if observation.tenant == state.organization &&
+            observation.entity_id == entity_id && observation.kind == kind {
+            matched.push(observation.clone())
+        }
+    }
+    matched.sort_by { a, b => {
+        if a.observed_ns > b.observed_ns { .Less }
+        else if a.observed_ns < b.observed_ns { .Greater }
+        else if a.idempotency_key > b.idempotency_key { .Less }
+        else if a.idempotency_key < b.idempotency_key { .Greater }
+        else { .Equal }
+    } }
+    let cap = if limit > MAX_HISTORY_QUERY { MAX_HISTORY_QUERY } else { limit }
+    if matched.len() <= cap { return matched }
+    matched.slice(0, cap)
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance and dispatch: incident, technician, part, RTS, no autonomous
+// safety-critical dispatch
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum IncidentKind { Breakdown, Service }
+
+pub fn incident_kind_wire(kind: IncidentKind) -> str {
+    match kind {
+        .Breakdown => "breakdown",
+        .Service => "service"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum IncidentStatus { Open, Dispatched, ReturnedToService }
+
+pub fn incident_status_wire(status: IncidentStatus) -> str {
+    match status {
+        .Open => "open",
+        .Dispatched => "dispatched",
+        .ReturnedToService => "returned_to_service"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PartStatus { Available, Reserved, Installed, Quarantined }
+
+@derive(Eq)
+pub struct Technician {
+    pub id: str
+    pub tenant: str
+    pub qualification: str
+    pub active: bool
+}
+
+@derive(Eq)
+pub struct SerializedPart {
+    pub serial: str
+    pub tenant: str
+    pub product_id: str
+    pub status: PartStatus
+}
+
+@derive(Eq)
+pub struct Incident {
+    pub id: str
+    pub tenant: str
+    pub kind: IncidentKind
+    pub asset_id: str
+    pub work_order_id: str
+    pub description: str
+    pub location: str
+    pub required_qualification: str
+    pub reported_at: str
+    pub safety_critical: bool
+    pub status: IncidentStatus
+}
+
+@derive(Eq)
+pub struct DispatchRequest {
+    pub id: str
+    pub incident_id: str
+    pub technician_id: str
+    pub serialized_part: str
+    pub autonomous: bool
+    pub human_approved: bool
+    pub approved_by: Option<str>
+    pub actor: str
+    pub timestamp: str
+    pub source: str
+    pub idempotency_key: str
+}
+
+@derive(Eq)
+pub struct DispatchRecord {
+    pub seq: u64
+    pub id: str
+    pub tenant: str
+    pub incident_id: str
+    pub asset_id: str
+    pub work_order_id: str
+    pub technician_id: str
+    pub serialized_part: str
+    pub autonomous: bool
+    pub approved_by: Option<str>
+    pub actor: str
+    pub timestamp: str
+    pub source: str
+    pub idempotency_key: str
+}
+
+@derive(Eq)
+pub struct DispatchPosting {
+    pub dispatch: DispatchRecord
+    pub duplicate: bool
+}
+
+@derive(Eq)
+pub struct DispatchKey {
+    pub key: str
+    pub request: DispatchRequest
+    pub seq: u64
+}
+
+@derive(Copy, Eq)
+pub struct RtsChecks {
+    pub functional_test_passed: bool
+    pub safety_check_passed: bool
+    pub parts_installed: bool
+}
+
+@derive(Eq)
+pub struct RtsRequest {
+    pub id: str
+    pub incident_id: str
+    pub technician_id: str
+    pub work_order_id: str
+    pub checks: RtsChecks
+    pub evidence_ids: Vec<str>
+    pub actor: str
+    pub timestamp: str
+    pub source: str
+    pub idempotency_key: str
+}
+
+@derive(Eq)
+pub struct RtsRecord {
+    pub seq: u64
+    pub id: str
+    pub tenant: str
+    pub incident_id: str,
+    pub asset_id: str
+    pub work_order_id: str
+    pub technician_id: str
+    pub checks: RtsChecks
+    pub evidence_ids: Vec<str>
+    pub actor: str
+    pub timestamp: str
+    pub source: str
+    pub idempotency_key: str
+}
+
+@derive(Eq)
+pub struct RtsPosting {
+    pub record: RtsRecord
+    pub duplicate: bool
+}
+
+@derive(Eq)
+pub struct RtsKey {
+    pub key: str
+    pub request: RtsRequest
+    pub seq: u64
+}
+
+@derive(Eq)
+pub struct MaintenanceEvent {
+    pub seq: u64
+    pub tenant: str
+    pub kind: str
+    pub incident_id: str
+    pub detail: str
+}
+
+@derive(Eq)
+pub struct MaintenanceState {
+    pub organization: str,
+    pub technicians: Vec<Technician>,
+    pub parts: Vec<SerializedPart>,
+    pub incidents: Vec<Incident>,
+    pub dispatches: Vec<DispatchRecord>,
+    pub dispatch_keys: Vec<DispatchKey>,
+    pub evidence: Vec<Evidence>,
+    pub rts_records: Vec<RtsRecord>,
+    pub rts_keys: Vec<RtsKey>,
+    pub events: Vec<MaintenanceEvent>
+}
+
+pub fn MaintenanceState.new(organization: str) -> MaintenanceState {
+    MaintenanceState {
+        organization: organization.clone(), technicians: [], parts: [], incidents: [],
+        dispatches: [], dispatch_keys: [], evidence: [], rts_records: [], rts_keys: [],
+        events: []
+    }
+}
+
+pub fn technician_lookup(state: MaintenanceState, id: str) -> Option<Technician> {
+    for technician in state.technicians {
+        if technician.id == id { return .Some(technician.clone()) }
+    }
+    .None
+}
+
+pub fn part_lookup(state: MaintenanceState, serial: str) -> Option<SerializedPart> {
+    for part in state.parts {
+        if part.serial == serial { return .Some(part.clone()) }
+    }
+    .None
+}
+
+pub fn incident_lookup(state: MaintenanceState, id: str) -> Option<Incident> {
+    for incident in state.incidents {
+        if incident.id == id { return .Some(incident.clone()) }
+    }
+    .None
+}
+
+priv fn dispatch_index_for_incident(dispatches: Vec<DispatchRecord>, incident_id: str) -> Option<u64> {
+    for i in 0..dispatches.len() {
+        if dispatches[i].incident_id == incident_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn dispatch_lookup(state: MaintenanceState, id: str) -> Option<DispatchRecord> {
+    for dispatch in state.dispatches {
+        if dispatch.id == id { return .Some(dispatch.clone()) }
+    }
+    .None
+}
+
+pub fn rts_lookup(state: MaintenanceState, id: str) -> Option<RtsRecord> {
+    for record in state.rts_records {
+        if record.id == id { return .Some(record.clone()) }
+    }
+    .None
+}
+
+pub fn service_evidence_lookup(state: MaintenanceState, id: str) -> Option<Evidence> {
+    for evidence in state.evidence {
+        if evidence.id == id { return .Some(evidence.clone()) }
+    }
+    .None
+}
+
+priv fn append_maintenance_event(
+    mut state: MaintenanceState,
+    kind: str,
+    incident_id: str,
+    detail: str
+) -> Result<(), LogisticError> {
+    if state.events.len() >= MAX_MANIFEST_EVENTS { return .Err(.LimitReached) }
+    state.events.push(MaintenanceEvent {
+        seq: state.events.len() + 1, tenant: state.organization.clone(),
+        kind: kind.clone(), incident_id: incident_id.clone(), detail: detail.clone()
+    })
+    .Ok(())
+}
+
+pub fn MaintenanceState.register_technician(
+    mut state: MaintenanceState,
+    technician: Technician
+) -> Result<(), LogisticError> {
+    if technician.tenant != state.organization { return .Err(.TenantMismatch) }
+    if !valid_id(technician.id) || !valid_id(technician.qualification) {
+        return .Err(.InvalidIdentifier)
+    }
+    if technician_lookup(state, technician.id) is .Some(_) {
+        return .Err(.DuplicateTechnician)
+    }
+    if state.technicians.len() >= MAX_TECHNICIANS { return .Err(.LimitReached) }
+    state.technicians.push(technician.clone())
+    .Ok(())
+}
+
+pub fn MaintenanceState.register_part(
+    mut state: MaintenanceState,
+    part: SerializedPart
+) -> Result<(), LogisticError> {
+    if part.tenant != state.organization { return .Err(.TenantMismatch) }
+    if !valid_id(part.serial) || !valid_id(part.product_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    if part_lookup(state, part.serial) is .Some(_) { return .Err(.DuplicatePart) }
+    if state.parts.len() >= MAX_PARTS { return .Err(.LimitReached) }
+    state.parts.push(part.clone())
+    .Ok(())
+}
+
+pub fn MaintenanceState.report_incident(
+    mut state: MaintenanceState,
+    incident: Incident
+) -> Result<(), LogisticError> {
+    if incident.tenant != state.organization { return .Err(.TenantMismatch) }
+    if !valid_id(incident.id) || !valid_id(incident.asset_id) ||
+        !valid_id(incident.work_order_id) || !valid_id(incident.location) ||
+        !valid_id(incident.required_qualification) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_text(incident.description) { return .Err(.InvalidText) }
+    if timestamp_ns(incident.reported_at).is_none() { return .Err(.InvalidTimestamp) }
+    if incident.status != .Open { return .Err(.InvalidIncidentState) }
+    if incident_lookup(state, incident.id) is .Some(_) {
+        return .Err(.DuplicateIncident)
+    }
+    if state.incidents.len() >= MAX_INCIDENTS || state.events.len() >= MAX_MANIFEST_EVENTS {
+        return .Err(.LimitReached)
+    }
+    state.incidents.push(incident.clone())
+    let detail = "${incident_kind_wire(incident.kind)}:${incident.asset_id}"
+    append_maintenance_event(mut state, "incident_reported", incident.id, detail)?
+    .Ok(())
+}
+
+pub fn MaintenanceState.dispatch(
+    mut state: MaintenanceState,
+    request: DispatchRequest
+) -> Result<DispatchPosting, LogisticError> {
+    if !valid_id(request.id) || !valid_id(request.incident_id) ||
+        !valid_id(request.technician_id) || !valid_id(request.serialized_part) ||
+        !valid_id(request.actor) || !valid_id(request.source) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_id(request.idempotency_key) || request.idempotency_key.len() > MAX_KEY_LEN {
+        return .Err(.IdempotencyKeyRequired)
+    }
+    if timestamp_ns(request.timestamp).is_none() { return .Err(.InvalidTimestamp) }
+    match request.approved_by {
+        .Some(approver) => if !valid_id(approver) { return .Err(.InvalidIdentifier) },
+        .None => {}
+    }
+    for key in state.dispatch_keys {
+        if key.key == request.idempotency_key {
+            if key.request != request { return .Err(.IdempotencyConflict) }
+            for dispatch in state.dispatches {
+                if dispatch.seq == key.seq {
+                    return .Ok(DispatchPosting {
+                        dispatch: dispatch.clone(), duplicate: true
+                    })
+                }
+            }
+            return .Err(.InvalidDispatch)
+        }
+    }
+    for existing in state.dispatches {
+        if existing.id == request.id { return .Err(.DuplicateDispatch) }
+    }
+    if state.dispatches.len() >= MAX_DISPATCHES || state.events.len() >= MAX_MANIFEST_EVENTS {
+        return .Err(.LimitReached)
+    }
+    let .Some(incident_index) = incident_index(state.incidents, request.incident_id) else {
+        return .Err(.UnknownIncident)
+    }
+    let incident = state.incidents[incident_index].clone()
+    if incident.tenant != state.organization || incident.status != .Open {
+        return .Err(.InvalidIncidentState)
+    }
+    let .Some(tech_index) = technician_index(state.technicians, request.technician_id) else {
+        return .Err(.UnknownTechnician)
+    }
+    let technician = state.technicians[tech_index].clone()
+    if technician.tenant != state.organization || !technician.active {
+        return .Err(.TechnicianUnavailable)
+    }
+    if technician.qualification != incident.required_qualification {
+        return .Err(.QualificationMismatch)
+    }
+    let .Some(part_index) = part_index(state.parts, request.serialized_part) else {
+        return .Err(.UnknownPart)
+    }
+    let part = state.parts[part_index].clone()
+    if part.tenant != state.organization || part.status != .Available {
+        return .Err(.PartUnavailable)
+    }
+    if incident.safety_critical {
+        if request.autonomous {
+            return .Err(.AutonomousSafetyCriticalDenied)
+        }
+        if !request.human_approved || request.approved_by.is_none() {
+            return .Err(.HumanApprovalRequired)
+        }
+    }
+    let approved_by = request.approved_by.clone()
+    let seq = state.dispatches.len() + 1
+    let dispatch = DispatchRecord {
+        seq, id: request.id.clone(), tenant: state.organization.clone(),
+        incident_id: incident.id.clone(), asset_id: incident.asset_id.clone(),
+        work_order_id: incident.work_order_id.clone(),
+        technician_id: technician.id.clone(), serialized_part: part.serial.clone(),
+        autonomous: request.autonomous, approved_by: approved_by,
+        actor: request.actor.clone(), timestamp: request.timestamp.clone(),
+        source: request.source.clone(), idempotency_key: request.idempotency_key.clone()
+    }
+    let updated_part = part.clone()
+    updated_part.status = .Reserved
+    let updated_incident = incident.clone()
+    updated_incident.status = .Dispatched
+    state.parts[part_index] = updated_part
+    state.incidents[incident_index] = updated_incident
+    state.dispatches.push(dispatch.clone())
+    state.dispatch_keys.push(DispatchKey {
+        key: request.idempotency_key.clone(), request: request.clone(), seq
+    })
+    append_maintenance_event(mut state, "incident_dispatched", request.incident_id, request.id)?
+    .Ok(DispatchPosting { dispatch, duplicate: false })
+}
+
+pub fn MaintenanceState.add_service_evidence(
+    mut state: MaintenanceState,
+    request: ServiceEvidenceRequest
+) -> Result<Evidence, LogisticError> {
+    if request.upload.tenant != state.organization { return .Err(.TenantMismatch) }
+    if incident_lookup(state, request.incident_id) is .None { return .Err(.UnknownIncident) }
+    let incident_id = request.incident_id.clone()
+    let evidence = build_evidence(
+        request.upload, request.evidence_type, request.captured_at, request.actor
+    )?
+    for existing in state.evidence {
+        if existing.id == evidence.id { return .Err(.DuplicateEvidence) }
+    }
+    if state.evidence.len() >= MAX_EVIDENCE || state.events.len() >= MAX_MANIFEST_EVENTS {
+        return .Err(.LimitReached)
+    }
+    state.evidence.push(evidence.clone())
+    append_maintenance_event(mut state, "evidence_added", incident_id, evidence.id)?
+    .Ok(evidence)
+}
+
+// Return-to-service fails closed unless the dispatched technician and work
+// order match, every checklist item passed and at least one registered
+// evidence record exists for this tenant.
+pub fn MaintenanceState.return_to_service(
+    mut state: MaintenanceState,
+    request: RtsRequest
+) -> Result<RtsPosting, LogisticError> {
+    if !valid_id(request.id) || !valid_id(request.incident_id) ||
+        !valid_id(request.technician_id) || !valid_id(request.work_order_id) ||
+        !valid_id(request.actor) || !valid_id(request.source) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_id(request.idempotency_key) || request.idempotency_key.len() > MAX_KEY_LEN {
+        return .Err(.IdempotencyKeyRequired)
+    }
+    if timestamp_ns(request.timestamp).is_none() { return .Err(.InvalidTimestamp) }
+    if request.evidence_ids.len() > MAX_RTS_EVIDENCE { return .Err(.InvalidRts) }
+    for key in state.rts_keys {
+        if key.key == request.idempotency_key {
+            if key.request != request { return .Err(.IdempotencyConflict) }
+            for record in state.rts_records {
+                if record.seq == key.seq {
+                    return .Ok(RtsPosting { record: record.clone(), duplicate: true })
+                }
+            }
+            return .Err(.InvalidRts)
+        }
+    }
+    for existing in state.rts_records {
+        if existing.id == request.id { return .Err(.DuplicateRts) }
+    }
+    if !request.checks.functional_test_passed ||
+        !request.checks.safety_check_passed || !request.checks.parts_installed {
+        return .Err(.ReturnToServiceChecksFailed)
+    }
+    if request.evidence_ids.is_empty() { return .Err(.EvidenceRequired) }
+    for index in 0..request.evidence_ids.len() {
+        let evidence_id = request.evidence_ids[index]
+        if !valid_id(evidence_id) { return .Err(.InvalidEvidence) }
+        for later in (index + 1)..request.evidence_ids.len() {
+            if request.evidence_ids[later] == evidence_id {
+                return .Err(.InvalidEvidence)
+            }
+        }
+    }
+    let .Some(incident_index) = incident_index(state.incidents, request.incident_id) else {
+        return .Err(.UnknownIncident)
+    }
+    let incident = state.incidents[incident_index].clone()
+    if incident.tenant != state.organization || incident.status != .Dispatched {
+        return .Err(.InvalidIncidentState)
+    }
+    let .Some(dispatch_index) = dispatch_index_for_incident(state.dispatches, request.incident_id) else {
+        return .Err(.InvalidIncidentState)
+    }
+    let dispatch = state.dispatches[dispatch_index].clone()
+    if dispatch.technician_id != request.technician_id ||
+        dispatch.work_order_id != request.work_order_id {
+        return .Err(.InvalidRts)
+    }
+    for evidence_id in request.evidence_ids {
+        let .Some(evidence) = service_evidence_lookup(state, evidence_id) else {
+            return .Err(.UnknownEvidence)
+        }
+        if evidence.tenant != state.organization { return .Err(.UnknownEvidence) }
+    }
+    if state.rts_records.len() >= MAX_RTS_RECORDS ||
+        state.events.len() >= MAX_MANIFEST_EVENTS {
+        return .Err(.LimitReached)
+    }
+    let .Some(part_index) = part_index(state.parts, dispatch.serialized_part) else {
+        return .Err(.UnknownPart)
+    }
+    let updated_part = state.parts[part_index].clone()
+    updated_part.status = .Installed
+    let updated_incident = incident.clone()
+    updated_incident.status = .ReturnedToService
+    let seq = state.rts_records.len() + 1
+    let record = RtsRecord {
+        seq, id: request.id.clone(), tenant: state.organization.clone(),
+        incident_id: incident.id.clone(), asset_id: incident.asset_id.clone(),
+        work_order_id: dispatch.work_order_id.clone(),
+        technician_id: dispatch.technician_id.clone(), checks: request.checks,
+        evidence_ids: request.evidence_ids.clone(), actor: request.actor.clone(),
+        timestamp: request.timestamp.clone(), source: request.source.clone(),
+        idempotency_key: request.idempotency_key.clone()
+    }
+    state.parts[part_index] = updated_part
+    state.incidents[incident_index] = updated_incident
+    state.rts_records.push(record.clone())
+    state.rts_keys.push(RtsKey {
+        key: request.idempotency_key.clone(), request: request.clone(), seq
+    })
+    append_maintenance_event(mut state, "returned_to_service", request.incident_id, request.id)?
+    .Ok(RtsPosting { record, duplicate: false })
+}
+
+priv fn incident_index(incidents: Vec<Incident>, id: str) -> Option<u64> {
+    for i in 0..incidents.len() {
+        if incidents[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn technician_index(technicians: Vec<Technician>, id: str) -> Option<u64> {
+    for i in 0..technicians.len() {
+        if technicians[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn part_index(parts: Vec<SerializedPart>, serial: str) -> Option<u64> {
+    for i in 0..parts.len() {
+        if parts[i].serial == serial { return .Some(i) }
+    }
+    .None
+}
