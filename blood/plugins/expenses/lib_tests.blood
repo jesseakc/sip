@@ -1,0 +1,949 @@
+namespace expenses
+
+priv fn t_money(amount: u64, currency: str) -> Money {
+    Money { amount_minor: amount, currency: currency.clone() }
+}
+
+priv fn t_line() -> ExpenseLine {
+    ExpenseLine {
+        id: "E1", tenant_id: "north", owner_id: "tech-1", report_id: .Some("ER1"),
+        category: .Lodging, merchant: "North Lodge", amount: t_money(18450, "USD"),
+        payment_source: .EmployeePaid, reimbursable: true, billable: true,
+        status: .Draft,
+        occurred_at: "2026-02-03T00:00:00Z",
+        created_at: "2026-02-03T12:00:00Z",
+        updated_at: "2026-02-03T12:00:00Z",
+        linked_refs: [
+            LinkedRef { target_type: "work_order", target_id: "WO-1" }
+        ]
+    }
+}
+
+priv fn t_tech_owner() -> Actor {
+    Actor { id: "tech-1", tenant_id: "north", team_id: "field-1", role: .Technician }
+}
+
+priv fn t_tech_other() -> Actor {
+    Actor { id: "tech-2", tenant_id: "north", team_id: "field-1", role: .Technician }
+}
+
+priv fn t_reviewer() -> Actor {
+    Actor { id: "rev-1", tenant_id: "north", team_id: "field-1", role: .Reviewer }
+}
+
+priv fn t_reviewer_other_team() -> Actor {
+    Actor { id: "rev-2", tenant_id: "north", team_id: "field-2", role: .Reviewer }
+}
+
+priv fn t_reviewer_self() -> Actor {
+    Actor { id: "tech-1", tenant_id: "north", team_id: "field-1", role: .Reviewer }
+}
+
+priv fn t_finance() -> Actor {
+    Actor { id: "fin-1", tenant_id: "north", team_id: "finance", role: .Finance }
+}
+
+priv fn t_finance_south() -> Actor {
+    Actor { id: "fin-2", tenant_id: "south", team_id: "finance", role: .Finance }
+}
+
+priv fn t_draft_report() -> ExpenseReport {
+    ExpenseReport {
+        id: "ER1", tenant_id: "north", owner_id: "tech-1", team_id: "field-1",
+        status: .Draft,
+        created_at: "2026-03-01T09:00:00Z",
+        updated_at: "2026-03-01T09:00:00Z"
+    }
+}
+
+priv fn t_empty_state() -> ReportState {
+    let history: Vec<AuditEvent> = []
+    let idempotency: Vec<IdempotencyEntry> = []
+    ReportState { report: t_draft_report(), history, idempotency }
+}
+
+priv fn t_draft_state() -> ReportState {
+    let report = t_draft_report()
+    match new_report_state(report) {
+        .Ok(state) => state,
+        .Err(_) => t_empty_state()
+    }
+}
+
+priv fn t_request(
+    tenant: str,
+    target_type: str,
+    target_id: str,
+    method: AllocationMethod,
+    value: u64
+) -> AllocationRequest {
+    AllocationRequest {
+        tenant_id: tenant.clone(),
+        target: LinkedRef { target_type: target_type.clone(), target_id: target_id.clone() },
+        method,
+        value
+    }
+}
+
+priv fn t_north_resolver(tenant_id: str, target_type: str, target_id: str) -> bool {
+    if tenant_id != "north" { return false }
+    if target_type == "work_order" {
+        return target_id == "WO-1" || target_id == "WO-2" || target_id == "WO-3"
+    }
+    if target_type == "asset" { return target_id == "A1" }
+    false
+}
+
+priv fn t_upload(content_type: str, content: Vec<u8>) -> ReceiptUpload {
+    ReceiptUpload {
+        id: "R1", tenant_id: "north", expense_line_id: "E1",
+        document_reference: "doc://receipts/R1", content_type: content_type.clone(),
+        content: content.clone()
+    }
+}
+
+priv fn t_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn t_submitted() -> ReportState {
+    let s0 = t_draft_state()
+    let result = submit(s0, t_tech_owner(), "submit-1", "2026-03-01T10:00:00Z")
+    match result {
+        .Ok(state) => state,
+        .Err(_) => t_draft_state()
+    }
+}
+
+priv fn t_approved() -> ReportState {
+    let s1 = t_submitted()
+    let result = approve(s1, t_reviewer(), "approve-1", "2026-03-02T10:00:00Z")
+    match result {
+        .Ok(state) => state,
+        .Err(_) => t_submitted()
+    }
+}
+
+test "exact money parses decimal minor units without floats and rejects invalid currencies" {
+    let .Ok(cents) = parse_decimal_minor("184.50", "USD") else {
+        assert false
+        return
+    }
+    assert cents == 18450
+    let .Ok(short) = parse_decimal_minor("184.5", "USD") else {
+        assert false
+        return
+    }
+    assert short == 18450
+    let .Ok(whole) = parse_decimal_minor("42", "USD") else {
+        assert false
+        return
+    }
+    assert whole == 4200
+    let .Ok(yen) = parse_decimal_minor("1200", "JPY") else {
+        assert false
+        return
+    }
+    assert yen == 1200
+    let .Ok(dinar) = parse_decimal_minor("1.234", "KWD") else {
+        assert false
+        return
+    }
+    assert dinar == 1234
+    let .Ok(unidad) = parse_decimal_minor("1.2345", "CLF") else {
+        assert false
+        return
+    }
+    assert unidad == 12345
+
+    let bad_precision = parse_decimal_minor("184.505", "USD")
+    let .Err(e1) = bad_precision else { assert false; return }
+    assert e1 == .InvalidDecimal
+    let yen_precision = parse_decimal_minor("1200.5", "JPY")
+    let .Err(e2) = yen_precision else { assert false; return }
+    assert e2 == .InvalidDecimal
+    for bad in ["", "1,000.00", "-1.00", "1e3", ".50", "10.", " 1.00", "abc"] {
+        let parsed = parse_decimal_minor(bad, "USD")
+        assert parsed.is_err()
+    }
+    let lower_currency = parse_decimal_minor("1.00", "usd")
+    let .Err(e3) = lower_currency else { assert false; return }
+    assert e3 == .InvalidCurrency
+
+    assert valid_currency("USD") && valid_currency("EUR") && valid_currency("JPY")
+    assert !valid_currency("usd") && !valid_currency("US") && !valid_currency("USDD")
+    assert !valid_currency("ZZZ") && !valid_currency("XXX") && !valid_currency("")
+    assert currency_exponent("USD") == .Some(2)
+    assert currency_exponent("JPY") == .Some(0)
+    assert currency_exponent("KWD") == .Some(3)
+    assert currency_exponent("CLF") == .Some(4)
+    assert currency_exponent("BAD").is_none()
+
+    assert money_valid(t_money(1, "USD"))
+    assert !money_valid(t_money(0, "USD"))
+    assert !money_valid(t_money(1, "usd"))
+    let encoded = std.json.encode(t_money(18450, "USD"))
+    assert encoded.contains("\"amount_minor\":18450") && encoded.contains("\"currency\":\"USD\"")
+    assert !encoded.contains("184.5")
+}
+
+test "currency conversion requires explicit source rate currency and effective date provenance" {
+    let money = t_money(10000, "USD")
+    let usd_eur = ExchangeRate {
+        source_currency: "USD", target_currency: "EUR", rate_micros: 925000,
+        effective_date: "2026-02-01", source: "ecb.synthetic"
+    }
+    let .Ok(euros) = convert_money(money, usd_eur) else {
+        assert false
+        return
+    }
+    assert euros.amount_minor == 9250 && euros.currency == "EUR"
+
+    let usd_jpy = ExchangeRate {
+        source_currency: "USD", target_currency: "JPY", rate_micros: 150_000_000,
+        effective_date: "2026-02-01", source: "ecb.synthetic"
+    }
+    let .Ok(yen) = convert_money(money, usd_jpy) else {
+        assert false
+        return
+    }
+    assert yen.amount_minor == 15000 && yen.currency == "JPY"
+
+    let missing_source = ExchangeRate {
+        source_currency: "USD", target_currency: "EUR", rate_micros: 925000,
+        effective_date: "2026-02-01", source: ""
+    }
+    let r1 = convert_money(money, missing_source)
+    let .Err(e1) = r1 else { assert false; return }
+    assert e1 == .MissingRateProvenance
+
+    let missing_rate = ExchangeRate {
+        source_currency: "USD", target_currency: "EUR", rate_micros: 0,
+        effective_date: "2026-02-01", source: "ecb.synthetic"
+    }
+    let r2 = convert_money(money, missing_rate)
+    let .Err(e2) = r2 else { assert false; return }
+    assert e2 == .MissingRateProvenance
+
+    let bad_date = ExchangeRate {
+        source_currency: "USD", target_currency: "EUR", rate_micros: 925000,
+        effective_date: "2026-13-40", source: "ecb.synthetic"
+    }
+    let r3 = convert_money(money, bad_date)
+    let .Err(e3) = r3 else { assert false; return }
+    assert e3 == .InvalidRate
+
+    let empty_date = ExchangeRate {
+        source_currency: "USD", target_currency: "EUR", rate_micros: 925000,
+        effective_date: "", source: "ecb.synthetic"
+    }
+    let r4 = convert_money(money, empty_date)
+    let .Err(e4) = r4 else { assert false; return }
+    assert e4 == .MissingRateProvenance
+
+    let wrong_source = ExchangeRate {
+        source_currency: "GBP", target_currency: "EUR", rate_micros: 925000,
+        effective_date: "2026-02-01", source: "ecb.synthetic"
+    }
+    let r5 = convert_money(money, wrong_source)
+    let .Err(e5) = r5 else { assert false; return }
+    assert e5 == .RateCurrencyMismatch
+}
+
+test "expense lines require positive exact amounts bounded merchant and canonical fields" {
+    let line = t_line()
+    match validate_line(line) {
+        .Ok(()) => {}
+        .Err(_) => { assert false; return }
+    }
+    let categories: Vec<ExpenseCategory> = [
+        .Airfare, .Lodging, .Meals, .Mileage, .RentalCar, .Fuel,
+        .Tolls, .Parking, .PerDiem, .Parts, .Miscellaneous
+    ]
+    for category in categories {
+        let wire = category_wire(category)
+        let parsed = parse_category(wire)
+        assert parsed.is_some()
+    }
+    assert parse_category("Lodging").is_none()
+    assert parse_category("receipt").is_none()
+    assert parse_payment_source("employee_paid") == .Some(.EmployeePaid)
+    assert parse_payment_source("cash").is_none()
+    assert payment_source_wire(.CompanyCard) == "company_card"
+    assert status_wire(.Reconciled) == "reconciled"
+
+    let zero = t_line()
+    zero.amount = t_money(0, "USD")
+    let z = validate_line(zero)
+    let .Err(ez) = z else { assert false; return }
+    assert ez == .AmountNotPositive
+
+    let bad_currency = t_line()
+    bad_currency.amount = t_money(100, "usd")
+    let bc = validate_line(bad_currency)
+    let .Err(ebc) = bc else { assert false; return }
+    assert ebc == .InvalidCurrency
+
+    let spaced_merchant = t_line()
+    spaced_merchant.merchant = " North Lodge "
+    let sm = validate_line(spaced_merchant)
+    let .Err(esm) = sm else { assert false; return }
+    assert esm == .InvalidMerchant
+
+    let long_merchant = t_line()
+    long_merchant.merchant = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let lm = validate_line(long_merchant)
+    let .Err(elm) = lm else { assert false; return }
+    assert elm == .InvalidMerchant
+
+    let control_merchant = t_line()
+    control_merchant.merchant = "North\nLodge"
+    let cm = validate_line(control_merchant)
+    let .Err(ecm) = cm else { assert false; return }
+    assert ecm == .InvalidMerchant
+
+    let bad_id = t_line()
+    bad_id.id = "bad id"
+    let bi = validate_line(bad_id)
+    let .Err(ebi) = bi else { assert false; return }
+    assert ebi == .InvalidIdentifier
+
+    let bad_time = t_line()
+    bad_time.created_at = "2026-02-03 12:00:00"
+    let bt = validate_line(bad_time)
+    let .Err(ebt) = bt else { assert false; return }
+    assert ebt == .InvalidTimestamp
+
+    let bad_link = t_line()
+    bad_link.linked_refs = [LinkedRef { target_type: "work_order", target_id: "bad id" }]
+    let bl = validate_line(bad_link)
+    let .Err(ebl) = bl else { assert false; return }
+    assert ebl == .InvalidLink
+}
+
+test "draft lines are editable only by the owner and confirmed lines reject edits" {
+    let current = t_line()
+    let updated = t_line()
+    updated.merchant = "North Lodge Revised"
+    updated.amount = t_money(20000, "USD")
+    let edited = edit_line(current, updated, t_tech_owner())
+    let .Ok(saved) = edited else { assert false; return }
+    assert saved.merchant == "North Lodge Revised"
+    assert saved.amount.amount_minor == 20000
+    assert current.merchant == "North Lodge"
+
+    let submitted = t_line()
+    submitted.status = .Submitted
+    let edit_submitted = edit_line(submitted, submitted, t_tech_owner())
+    let .Err(e1) = edit_submitted else { assert false; return }
+    assert e1 == .LineNotEditable
+
+    let wrong_actor = edit_line(t_line(), t_line(), t_tech_other())
+    let .Err(e2) = wrong_actor else { assert false; return }
+    assert e2 == .Unauthorized
+
+    let south_actor = Actor {
+        id: "tech-1", tenant_id: "south", team_id: "field-1", role: .Technician
+    }
+    let cross_tenant = edit_line(t_line(), t_line(), south_actor)
+    let .Err(e3) = cross_tenant else { assert false; return }
+    assert e3 == .CrossTenantDenied
+
+    let changed_identity = t_line()
+    changed_identity.id = "E2"
+    let identity_edit = edit_line(t_line(), changed_identity, t_tech_owner())
+    let .Err(e4) = identity_edit else { assert false; return }
+    assert e4 == .InvalidIdentifier
+}
+
+test "allocations split fixed and percentage amounts with exact remainder and no over-allocation" {
+    let total = t_money(10001, "USD")
+    let requests: Vec<AllocationRequest> = [
+        t_request("north", "work_order", "WO-1", .Percentage, 3333),
+        t_request("north", "work_order", "WO-2", .Percentage, 3333),
+        t_request("north", "work_order", "WO-3", .Percentage, 3334)
+    ]
+    let allocated = allocate(total, "north", requests, t_north_resolver)
+    let .Ok(plan) = allocated else { assert false; return }
+    assert plan.expense_total_minor == 10001
+    assert plan.allocations.len() == 3
+    assert plan.allocated_total_minor == 10001
+    assert plan.unallocated_minor == 0
+    let mut_sum: u64 = 0
+    for item in plan.allocations {
+        mut_sum += item.allocated_minor
+    }
+    assert mut_sum == plan.expense_total_minor
+    assert plan.allocations[0].allocated_minor == 3334
+    assert plan.allocations[1].allocated_minor == 3333
+    assert plan.allocations[2].allocated_minor == 3334
+
+    let partial: Vec<AllocationRequest> = [
+        t_request("north", "work_order", "WO-1", .Fixed, 2500),
+        t_request("north", "asset", "A1", .Percentage, 3000)
+    ]
+    let partial_result = allocate(t_money(10000, "USD"), "north", partial, t_north_resolver)
+    let .Ok(partial_plan) = partial_result else { assert false; return }
+    assert partial_plan.allocations[0].allocated_minor == 2500
+    assert partial_plan.allocations[1].allocated_minor == 3000
+    assert partial_plan.allocated_total_minor == 5500
+    assert partial_plan.unallocated_minor == 4500
+
+    let empty: Vec<AllocationRequest> = []
+    let empty_result = allocate(t_money(10000, "USD"), "north", empty, t_north_resolver)
+    let .Err(e_empty) = empty_result else { assert false; return }
+    assert e_empty == .EmptyAllocations
+
+    let over_fixed = allocate(
+        t_money(1000, "USD"), "north",
+        [t_request("north", "work_order", "WO-1", .Fixed, 1001)], t_north_resolver
+    )
+    let .Err(e1) = over_fixed else { assert false; return }
+    assert e1 == .OverAllocated
+
+    let over_sum = allocate(
+        t_money(1000, "USD"), "north",
+        [
+            t_request("north", "work_order", "WO-1", .Fixed, 600),
+            t_request("north", "work_order", "WO-2", .Fixed, 500)
+        ],
+        t_north_resolver
+    )
+    let .Err(e2) = over_sum else { assert false; return }
+    assert e2 == .OverAllocated
+
+    let too_much_percent = allocate(
+        t_money(1000, "USD"), "north",
+        [
+            t_request("north", "work_order", "WO-1", .Percentage, 6000),
+            t_request("north", "work_order", "WO-2", .Percentage, 5000)
+        ],
+        t_north_resolver
+    )
+    let .Err(e3) = too_much_percent else { assert false; return }
+    assert e3 == .OverAllocated
+
+    let invalid_percent = allocate(
+        t_money(1000, "USD"), "north",
+        [t_request("north", "work_order", "WO-1", .Percentage, 10001)], t_north_resolver
+    )
+    let .Err(e4) = invalid_percent else { assert false; return }
+    assert e4 == .InvalidPercentage
+
+    let zero_percent = allocate(
+        t_money(1000, "USD"), "north",
+        [t_request("north", "work_order", "WO-1", .Percentage, 0)], t_north_resolver
+    )
+    let .Err(e5) = zero_percent else { assert false; return }
+    assert e5 == .InvalidPercentage
+
+    let full_plus_fixed = allocate(
+        t_money(10000, "USD"), "north",
+        [
+            t_request("north", "work_order", "WO-1", .Fixed, 100),
+            t_request("north", "work_order", "WO-2", .Percentage, 10000)
+        ],
+        t_north_resolver
+    )
+    let .Err(e6) = full_plus_fixed else { assert false; return }
+    assert e6 == .OverAllocated
+
+    let duplicate = allocate(
+        t_money(10000, "USD"), "north",
+        [
+            t_request("north", "work_order", "WO-1", .Fixed, 100),
+            t_request("north", "work_order", "WO-1", .Percentage, 1000)
+        ],
+        t_north_resolver
+    )
+    let .Err(e7) = duplicate else { assert false; return }
+    assert e7 == .DuplicateTarget
+}
+
+test "cross-tenant and unresolved allocation targets fail closed" {
+    let total = t_money(10000, "USD")
+    let foreign_request = allocate(
+        total, "north",
+        [t_request("south", "work_order", "WO-1", .Fixed, 1000)], t_north_resolver
+    )
+    let .Err(e1) = foreign_request else { assert false; return }
+    assert e1 == .CrossTenantTarget
+
+    let unresolved = allocate(
+        total, "north",
+        [t_request("north", "work_order", "WO-SOUTH", .Fixed, 1000)], t_north_resolver
+    )
+    let .Err(e2) = unresolved else { assert false; return }
+    assert e2 == .TargetDenied
+
+    let unknown_type = allocate(
+        total, "north",
+        [t_request("north", "customer", "C1", .Fixed, 1000)], t_north_resolver
+    )
+    let .Err(e3) = unknown_type else { assert false; return }
+    assert e3 == .TargetDenied
+
+    let bad_link = allocate(
+        total, "north",
+        [t_request("north", "work_order", "bad id", .Fixed, 1000)], t_north_resolver
+    )
+    let .Err(e4) = bad_link else { assert false; return }
+    assert e4 == .InvalidLink
+}
+
+test "cost rollups count each allocation once and exclude unapportioned balances" {
+    let total = t_money(10000, "USD")
+    let plan_request: Vec<AllocationRequest> = [
+        t_request("north", "work_order", "WO-1", .Fixed, 1000),
+        t_request("north", "work_order", "WO-2", .Fixed, 2000),
+        t_request("north", "work_order", "WO-3", .Fixed, 3000)
+    ]
+    let plan_result = allocate(total, "north", plan_request, t_north_resolver)
+    let .Ok(plan) = plan_result else { assert false; return }
+    assert plan.unallocated_minor == 4000
+    let rollup = rollup_plans([plan.clone()])
+    assert rollup.entries.len() == 3
+    assert rollup_currency_total(rollup, "USD") == 6000
+    assert rollup_currency_total(rollup, "EUR") == 0
+    assert rollup_target_total(rollup, CostTarget { tenant_id: "north", target_type: "work_order", target_id: "WO-1", currency: "USD" }) == 1000
+
+    let one = allocate(
+        total, "north",
+        [t_request("north", "work_order", "WO-1", .Fixed, 2500)], t_north_resolver
+    )
+    let .Ok(plan_one) = one else { assert false; return }
+    let two = allocate(
+        total, "north",
+        [t_request("north", "work_order", "WO-1", .Fixed, 1500)], t_north_resolver
+    )
+    let .Ok(plan_two) = two else { assert false; return }
+    let combined = rollup_plans([plan_one, plan_two])
+    assert combined.entries.len() == 1
+    assert combined.entries[0].total_minor == 4000
+    assert combined.entries[0].allocation_count == 2
+    assert rollup_currency_total(combined, "USD") == 4000
+}
+
+test "role permissions enforce self team and finance scopes" {
+    let report = t_draft_report()
+    assert actor_can(t_tech_owner(), .Read, report)
+    assert !actor_can(t_tech_other(), .Read, report)
+    assert actor_can(t_reviewer(), .Read, report)
+    assert !actor_can(t_reviewer_other_team(), .Read, report)
+    assert actor_can(t_finance(), .Read, report)
+    assert !actor_can(t_finance_south(), .Read, report)
+
+    assert permitted(.Technician, .Write) && permitted(.Technician, .Submit)
+    assert !permitted(.Technician, .Review) && !permitted(.Technician, .Export)
+    assert permitted(.Reviewer, .Review) && !permitted(.Reviewer, .Export)
+    assert permitted(.Finance, .Export) && permitted(.Finance, .Reconcile)
+    assert permitted(.Finance, .Override)
+
+    assert actor_can(t_tech_owner(), .Write, report)
+    assert !actor_can(t_tech_other(), .Write, report)
+    assert !actor_can(t_reviewer_self(), .Review, report)
+    assert actor_can(t_reviewer(), .Review, report)
+    assert !actor_can(t_reviewer_other_team(), .Review, report)
+    assert actor_can(t_finance(), .Override, report)
+
+    let denied = authorize(t_tech_other(), .Review, report)
+    let .Err(e1) = denied else { assert false; return }
+    assert e1 == .Unauthorized
+    let cross = authorize(t_finance_south(), .Export, report)
+    let .Err(e2) = cross else { assert false; return }
+    assert e2 == .CrossTenantDenied
+    let allowed = authorize(t_tech_owner(), .Submit, report)
+    assert allowed.is_ok()
+}
+
+test "manual submit requires no AI and is idempotent while history stays immutable" {
+    let s0 = t_draft_state()
+    let missing_key = submit(s0, t_tech_owner(), "", "2026-03-01T10:00:00Z")
+    let .Err(e0) = missing_key else { assert false; return }
+    assert e0 == .IdempotencyKeyRequired
+
+    let wrong_actor = submit(s0, t_tech_other(), "submit-x", "2026-03-01T10:00:00Z")
+    let .Err(e1) = wrong_actor else { assert false; return }
+    assert e1 == .Unauthorized
+
+    let submitted = submit(s0, t_tech_owner(), "submit-1", "2026-03-01T10:00:00Z")
+    let .Ok(s1) = submitted else { assert false; return }
+    assert s0.report.status == .Draft && s0.history.is_empty()
+    assert s1.report.status == .Submitted
+    assert s1.history.len() == 1 && s1.idempotency.len() == 1
+    assert s1.history[0].seq == 1 && s1.history[0].action == "submit"
+    assert s1.history[0].from == .Draft && s1.history[0].to == .Submitted
+    assert s1.history[0].actor_id == "tech-1"
+    assert s1.history[0].occurred_at == "2026-03-01T10:00:00Z"
+    assert history_valid(s1)
+
+    let replay = submit(s1, t_tech_owner(), "submit-1", "2026-03-01T10:05:00Z")
+    let .Ok(s1b) = replay else { assert false; return }
+    assert s1b.report.status == .Submitted
+    assert s1b.history.len() == 1 && s1b.idempotency.len() == 1
+    assert s1b.report.updated_at == "2026-03-01T10:00:00Z"
+
+    let conflict_actor = submit(s1, t_tech_other(), "submit-1", "2026-03-01T10:05:00Z")
+    let .Err(e2) = conflict_actor else { assert false; return }
+    assert e2 == .IdempotencyConflict
+
+    let reused_for_approve = approve(s1, t_reviewer(), "submit-1", "2026-03-02T10:00:00Z")
+    let .Err(e3) = reused_for_approve else { assert false; return }
+    assert e3 == .IdempotencyConflict
+
+    let duplicate_new_key = submit(s1, t_tech_owner(), "submit-2", "2026-03-01T10:06:00Z")
+    let .Err(e4) = duplicate_new_key else { assert false; return }
+    assert e4 == .InvalidTransition
+}
+
+test "approval transitions reject invalid moves self-approval and unauthorized actors" {
+    let draft = t_draft_state()
+    let approve_draft = approve(draft, t_reviewer(), "approve-draft", "2026-03-01T11:00:00Z")
+    let .Err(e1) = approve_draft else { assert false; return }
+    assert e1 == .InvalidTransition
+
+    let submitted = t_submitted()
+    let self_approve = approve(submitted, t_reviewer_self(), "approve-self", "2026-03-02T10:00:00Z")
+    let .Err(e2) = self_approve else { assert false; return }
+    assert e2 == .Unauthorized
+
+    let other_team = approve(submitted, t_reviewer_other_team(), "approve-other", "2026-03-02T10:00:00Z")
+    let .Err(e3) = other_team else { assert false; return }
+    assert e3 == .Unauthorized
+
+    let approval = approve(submitted, t_reviewer(), "approve-1", "2026-03-02T10:00:00Z")
+    let .Ok(approved) = approval else { assert false; return }
+    assert approved.report.status == .Approved && approved.history.len() == 2
+    assert approved.history[1].action == "approve" && approved.history[1].seq == 2
+    assert approved.history[1].from == .Submitted && approved.history[1].to == .Approved
+    assert submitted.report.status == .Submitted && submitted.history.len() == 1
+    assert history_valid(approved)
+
+    let replay = approve(approved, t_reviewer(), "approve-1", "2026-03-02T10:05:00Z")
+    let .Ok(approved_again) = replay else { assert false; return }
+    assert approved_again.history.len() == 2 && approved_again.report.status == .Approved
+
+    let reject_approved = reject(approved, t_reviewer(), "too late", "2026-03-02T10:06:00Z")
+    let .Err(e4) = reject_approved else { assert false; return }
+    assert e4 == .InvalidTransition
+
+    let export_reviewer = export_report(approved, t_reviewer(), "2026-03-03T10:00:00Z")
+    let .Err(e5) = export_reviewer else { assert false; return }
+    assert e5 == .Unauthorized
+
+    let exported_result = export_report(approved, t_finance(), "2026-03-03T10:00:00Z")
+    let .Ok(exported) = exported_result else { assert false; return }
+    assert exported.report.status == .Exported && exported.history.len() == 3
+    let reconciled_result = reconcile_report(exported, t_finance(), "2026-03-04T10:00:00Z")
+    let .Ok(reconciled) = reconciled_result else { assert false; return }
+    assert reconciled.report.status == .Reconciled && reconciled.history.len() == 4
+    assert reconciled.history[3].action == "reconcile"
+    assert history_valid(reconciled)
+
+    let export_again = export_report(reconciled, t_finance(), "2026-03-05T10:00:00Z")
+    let .Err(e6) = export_again else { assert false; return }
+    assert e6 == .InvalidTransition
+    let resubmit = submit(reconciled, t_tech_owner(), "submit-late", "2026-03-05T10:00:00Z")
+    let .Err(e7) = resubmit else { assert false; return }
+    assert e7 == .InvalidTransition
+}
+
+test "reject return-for-correction and finance override require reasons and authority" {
+    let submitted = t_submitted()
+    let reject_no_reason = reject(submitted, t_reviewer(), "", "2026-03-02T10:00:00Z")
+    let .Err(e0) = reject_no_reason else { assert false; return }
+    assert e0 == .ReasonRequired
+    let reject_by_tech = reject(submitted, t_tech_owner(), "no", "2026-03-02T10:00:00Z")
+    let .Err(e1) = reject_by_tech else { assert false; return }
+    assert e1 == .Unauthorized
+
+    let rejected_result = reject(submitted, t_reviewer(), "missing receipt", "2026-03-02T10:00:00Z")
+    let .Ok(rejected) = rejected_result else { assert false; return }
+    assert rejected.report.status == .Rejected && rejected.history.len() == 2
+    assert rejected.history[1].action == "reject"
+    assert history_valid(rejected)
+
+    let return_by_tech = return_for_correction(
+        submitted, t_tech_owner(), "fix", "2026-03-02T10:01:00Z"
+    )
+    let .Err(e2) = return_by_tech else { assert false; return }
+    assert e2 == .Unauthorized
+    let returned_result = return_for_correction(
+        submitted, t_reviewer(), "clarify merchant", "2026-03-02T10:02:00Z"
+    )
+    let .Ok(returned) = returned_result else { assert false; return }
+    assert returned.report.status == .Draft && returned.history.len() == 2
+    assert returned.history[1].action == "return_for_correction"
+    assert returned.history[1].reason.is_some()
+    assert history_valid(returned)
+
+    let owner_correct = return_for_correction(
+        rejected, t_tech_owner(), "receipt attached", "2026-03-02T10:03:00Z"
+    )
+    let .Ok(corrected) = owner_correct else { assert false; return }
+    assert corrected.report.status == .Draft && corrected.history.len() == 3
+    assert history_valid(corrected)
+
+    let reviewer_override = finance_override(
+        rejected, t_reviewer(), .Approved, "policy exception", "2026-03-02T10:04:00Z"
+    )
+    let .Err(e3) = reviewer_override else { assert false; return }
+    assert e3 == .Unauthorized
+    let missing_reason = finance_override(
+        rejected, t_finance(), .Approved, "  ", "2026-03-02T10:04:00Z"
+    )
+    let .Err(e4) = missing_reason else { assert false; return }
+    assert e4 == .FinanceReasonRequired
+    let south_finance = finance_override(
+        rejected, t_finance_south(), .Approved, "other tenant", "2026-03-02T10:04:00Z"
+    )
+    let .Err(e5) = south_finance else { assert false; return }
+    assert e5 == .CrossTenantDenied
+
+    let override_result = finance_override(
+        rejected, t_finance(), .Approved, "policy exception approved", "2026-03-02T10:04:00Z"
+    )
+    let .Ok(overridden) = override_result else { assert false; return }
+    assert overridden.report.status == .Approved && overridden.history.len() == 3
+    assert overridden.history[2].action == "finance_override"
+    assert overridden.history[2].reason.is_some()
+    assert history_valid(overridden)
+
+    let same_status = finance_override(
+        overridden, t_finance(), .Approved, "no change", "2026-03-02T10:05:00Z"
+    )
+    let .Err(e6) = same_status else { assert false; return }
+    assert e6 == .InvalidTransition
+
+    let skip_to_reconciled = finance_override(
+        overridden, t_finance(), .Reconciled, "emergency close", "2026-03-02T10:06:00Z"
+    )
+    let .Ok(closed) = skip_to_reconciled else { assert false; return }
+    assert closed.report.status == .Reconciled && history_valid(closed)
+    let reopen = finance_override(
+        closed, t_finance(), .Approved, "reopen", "2026-03-02T10:07:00Z"
+    )
+    let .Err(e7) = reopen else { assert false; return }
+    assert e7 == .InvalidTransition
+}
+
+test "receipt evidence stores only SHA-256 hash metadata with bounded uploads" {
+    let valid = receipt_evidence(t_upload("application/pdf", t_bytes("synthetic receipt bytes")), "2026-03-01T10:00:00Z")
+    let .Ok(evidence) = valid else { assert false; return }
+    assert evidence.sha256 == "4113fa63b9f6a80f2f1b5f1d9458f3e1e04eede1888bbf8d126555fb4f542cab"
+    assert evidence.byte_size == 23
+    assert evidence.extraction_status == .NotRequested
+    assert evidence.provenance == "manual_upload"
+    assert receipt_valid(evidence)
+    assert hash_hex_valid(evidence.sha256)
+    assert !hash_hex_valid("abc")
+
+    let different = receipt_evidence(t_upload("application/pdf", t_bytes("different synthetic bytes")), "2026-03-01T10:00:00Z")
+    let .Ok(other) = different else { assert false; return }
+    assert other.sha256 != evidence.sha256
+
+    let empty: Vec<u8> = []
+    let empty_result = receipt_evidence(t_upload("application/pdf", empty), "2026-03-01T10:00:00Z")
+    let .Err(e1) = empty_result else { assert false; return }
+    assert e1 == .ReceiptEmpty
+
+    let big: Vec<u8> = []
+    for _ in 0..17 { big.push(65) }
+    let oversized = receipt_evidence_limited(
+        t_upload("application/pdf", big), "2026-03-01T10:00:00Z", 16
+    )
+    let .Err(e2) = oversized else { assert false; return }
+    assert e2 == .ReceiptTooLarge
+
+    let bad_limit_zero = receipt_evidence_limited(
+        t_upload("application/pdf", t_bytes("abc")), "2026-03-01T10:00:00Z", 0
+    )
+    let .Err(e3) = bad_limit_zero else { assert false; return }
+    assert e3 == .ReceiptLimitInvalid
+    let bad_limit_high = receipt_evidence_limited(
+        t_upload("application/pdf", t_bytes("abc")), "2026-03-01T10:00:00Z", HARD_MAX_RECEIPT_BYTES + 1
+    )
+    let .Err(e4) = bad_limit_high else { assert false; return }
+    assert e4 == .ReceiptLimitInvalid
+
+    let unsupported = receipt_evidence(
+        t_upload("text/plain", t_bytes("synthetic receipt bytes")), "2026-03-01T10:00:00Z"
+    )
+    let .Err(e5) = unsupported else { assert false; return }
+    assert e5 == .UnsupportedReceiptType
+
+    let bad_upload = t_upload("application/pdf", t_bytes("abc"))
+    bad_upload.document_reference = "doc://receipts/bad reference"
+    let bad_ref = receipt_evidence(bad_upload, "2026-03-01T10:00:00Z")
+    let .Err(e6) = bad_ref else { assert false; return }
+    assert e6 == .InvalidReceipt
+
+    let bad_time = receipt_evidence(t_upload("application/pdf", t_bytes("abc")), "not-a-time")
+    let .Err(e7) = bad_time else { assert false; return }
+    assert e7 == .InvalidTimestamp
+
+    assert error_code(e2) == "receipt_too_large"
+    assert error_code(e2) == error_code(.ReceiptTooLarge)
+    assert error_code(e2).len() <= 32
+    assert !error_code(e2).contains("17") && !error_code(e2).contains("PDF")
+}
+
+test "optional extraction suggestions never auto-approve or alter confirmed data" {
+    let valid = receipt_evidence(t_upload("application/pdf", t_bytes("synthetic receipt bytes")), "2026-03-01T10:00:00Z")
+    let .Ok(evidence) = valid else { assert false; return }
+    let suggested = record_extraction_result(evidence, true)
+    assert suggested.extraction_status == .Suggested
+    let confirmed = confirm_extraction(suggested)
+    assert confirmed.extraction_status == .Confirmed
+    let late_failure = record_extraction_result(confirmed, false)
+    assert late_failure.extraction_status == .Confirmed
+    assert late_failure.sha256 == confirmed.sha256
+
+    let suggestion = ExtractionSuggestion {
+        receipt_id: "R1",
+        category: .Some(.Meals),
+        amount: .Some(t_money(2500, "USD")),
+        merchant: .Some("North Cafe"),
+        confidence_basis_points: 9100,
+        provenance: "ocr.synthetic"
+    }
+    assert suggestion_valid(suggestion)
+    let line = t_line()
+    let declined = apply_extraction_suggestion(line, suggestion, false, t_tech_owner())
+    let .Ok(unchanged) = declined else { assert false; return }
+    assert unchanged.merchant == "North Lodge" && unchanged.status == .Draft
+    assert unchanged.amount.amount_minor == 18450
+
+    let accepted = apply_extraction_suggestion(line, suggestion, true, t_tech_owner())
+    let .Ok(updated) = accepted else { assert false; return }
+    assert updated.category == .Meals
+    assert updated.amount.amount_minor == 2500 && updated.amount.currency == "USD"
+    assert updated.merchant == "North Cafe"
+    assert updated.status == .Draft
+    assert updated.updated_at == line.updated_at
+    assert line.merchant == "North Lodge"
+
+    let submitted = t_line()
+    submitted.status = .Submitted
+    let blocked = apply_extraction_suggestion(submitted, suggestion, true, t_tech_owner())
+    let .Err(e1) = blocked else { assert false; return }
+    assert e1 == .LineNotEditable
+    let ignored = apply_extraction_suggestion(submitted, suggestion, false, t_tech_owner())
+    let .Ok(still_submitted) = ignored else { assert false; return }
+    assert still_submitted.status == .Submitted
+
+    let other_actor = apply_extraction_suggestion(t_line(), suggestion, true, t_tech_other())
+    let .Err(e2) = other_actor else { assert false; return }
+    assert e2 == .Unauthorized
+
+    let south_actor = Actor {
+        id: "tech-1", tenant_id: "south", team_id: "field-1", role: .Technician
+    }
+    let cross = apply_extraction_suggestion(t_line(), suggestion, true, south_actor)
+    let .Err(e3) = cross else { assert false; return }
+    assert e3 == .CrossTenantDenied
+
+    let low_confidence = ExtractionSuggestion {
+        receipt_id: "R1",
+        category: .Some(.Meals),
+        amount: .None,
+        merchant: .None,
+        confidence_basis_points: 10001,
+        provenance: "ocr.synthetic"
+    }
+    let invalid = apply_extraction_suggestion(t_line(), low_confidence, true, t_tech_owner())
+    let .Err(e4) = invalid else { assert false; return }
+    assert e4 == .InvalidExtraction
+
+    let no_fields = ExtractionSuggestion {
+        receipt_id: "R1",
+        category: .None,
+        amount: .None,
+        merchant: .None,
+        confidence_basis_points: 5000,
+        provenance: "ocr.synthetic"
+    }
+    let empty_suggestion = apply_extraction_suggestion(t_line(), no_fields, true, t_tech_owner())
+    let .Err(e5) = empty_suggestion else { assert false; return }
+    assert e5 == .InvalidExtraction
+
+    let bad_merchant = ExtractionSuggestion {
+        receipt_id: "R1",
+        category: .None,
+        amount: .None,
+        merchant: .Some(" bad "),
+        confidence_basis_points: 5000,
+        provenance: "ocr.synthetic"
+    }
+    let invalid_merchant = apply_extraction_suggestion(t_line(), bad_merchant, true, t_tech_owner())
+    let .Err(e6) = invalid_merchant else { assert false; return }
+    assert e6 == .InvalidExtraction
+}
+
+test "binding matches manifest shape and passes SDK telemetry conformance" {
+    let b = binding()
+    assert b.expected.id == "sip-expenses"
+    assert b.expected.version == "0.1.0" && b.expected.sip_version == "0.1.0"
+    assert b.expected.plugin_type == "functional"
+    assert !b.expected.enabled_by_default
+    assert b.expected.permissions.len() == 1 && b.expected.permissions[0] == "expense:read"
+    assert b.expected.capabilities.len() == 1 && b.expected.capabilities[0] == "sip_expenses_get"
+    assert b.expected.dependencies.is_empty()
+    let report = sdk.check_conformance(b)
+    assert report.failed.is_empty()
+    assert report.passed.contains("descriptor") && report.passed.contains("telemetry_interface")
+    assert report.passed.contains("health") && report.passed.contains("audit")
+
+    let lookup = b.lookup
+    let north = lookup("north", "E1")
+    let .Some(north_text) = north else { assert false; return }
+    let decoded = try std.json.decode<Detail>(north_text)
+    let .Ok(north_detail) = decoded else { assert false; return }
+    assert north_detail.data.id == "E1" && north_detail.data.report_id == "ER1"
+    assert north_detail.data.category == "lodging"
+    assert north_detail.data.amount_minor == 18450
+    assert north_detail.data.currency == "USD"
+    assert north_detail.data.payment_source == "employee_paid"
+    assert north_detail.data.reimbursable && north_detail.data.billable
+    assert north_detail.data.status == "submitted"
+    assert north_detail.data.linked_refs.len() == 2
+    assert north_detail.data.linked_refs[0].target_type == "work_order"
+    assert north_detail.data.linked_refs[0].target_id == "W1"
+    assert north_text.len() < 4096
+    assert !north_text.contains("receipt") && !north_text.contains("rate")
+
+    let south = lookup("south", "E1")
+    let .Some(south_text) = south else { assert false; return }
+    let south_decoded = try std.json.decode<Detail>(south_text)
+    let .Ok(south_detail) = south_decoded else { assert false; return }
+    assert south_detail.data.id == "E1" && south_detail.data.report_id == "ER1"
+    assert south_detail.data.merchant != north_detail.data.merchant
+    assert south_detail.data.currency == "AUD"
+    assert south_detail.data.status == "draft"
+    assert lookup("north", "E2").is_none()
+    assert lookup("west", "E1").is_none()
+}
+
+test "error codes are stable bounded and contain no raw financial detail" {
+    let all: Vec<ExpenseError> = [
+        .InvalidMoney, .InvalidCurrency, .AmountNotPositive, .AmountOutOfRange,
+        .InvalidDecimal, .InvalidRate, .MissingRateProvenance, .RateCurrencyMismatch,
+        .InvalidMerchant, .InvalidIdentifier, .InvalidTimestamp, .InvalidLink,
+        .LineNotEditable, .InvalidReport, .InvalidTransition, .Unauthorized,
+        .CrossTenantDenied, .ReasonRequired, .FinanceReasonRequired,
+        .IdempotencyKeyRequired, .IdempotencyConflict, .EmptyAllocations,
+        .TooManyAllocations, .InvalidPercentage, .OverAllocated, .DuplicateTarget,
+        .TargetDenied, .CrossTenantTarget, .InvalidReceipt, .ReceiptEmpty,
+        .ReceiptTooLarge, .ReceiptLimitInvalid, .UnsupportedReceiptType,
+        .InvalidExtraction
+    ]
+    let seen: Vec<str> = []
+    for item in all {
+        let code = error_code(item)
+        assert !code.is_empty() && code.len() <= 32
+        assert !seen.contains(code)
+        assert !code.contains(" ") && !code.contains("18450") && !code.contains("North")
+        seen.push(code.clone())
+    }
+    assert seen.len() == 34
+}
