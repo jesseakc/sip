@@ -1,0 +1,1620 @@
+namespace outbox
+
+// Durable local transactional outbox with versioned envelopes, bounded queues,
+// lease-based claims, retry/backoff, dead-letter quarantine, subscriber
+// deduplication and per-delivery authorization rechecks. This is a replaceable
+// local reference adapter: the kernel never imports it and no concrete plugin
+// or storage dependency appears here. The adapter never emits events of its own.
+
+priv const OUTBOX_SCHEMA_VERSION: u64 = 1
+priv const STATE_FILE: str = "outbox-state.json"
+priv const MAX_STATE_BYTES: u64 = 4194304
+priv const MAX_SUBSCRIBER_ID_BYTES: u64 = 128
+priv const MAX_ERROR_CODE_BYTES: u64 = 64
+
+@derive(Eq)
+pub struct Config {
+    pub max_events: u64,
+    pub max_bytes: u64,
+    pub max_event_bytes: u64,
+    pub max_events_per_tenant: u64
+    pub max_bytes_per_tenant: u64
+    pub max_tenants: u64
+    pub max_subscribers: u64
+    pub max_subscribers_per_tenant: u64
+    pub max_dedup_entries: u64
+    pub max_dead_letters: u64
+    pub max_attempts: u64
+    pub base_backoff_ns: u64
+    pub max_backoff_ns: u64
+    pub lease_ns: u64
+    pub max_batch: u64
+}
+
+pub fn default_config() -> Config {
+    Config {
+        max_events: 1024,
+        max_bytes: 1048576,
+        max_event_bytes: 16384,
+        max_events_per_tenant: 256,
+        max_bytes_per_tenant: 262144,
+        max_tenants: 64,
+        max_subscribers: 128,
+        max_subscribers_per_tenant: 32,
+        max_dedup_entries: 1024,
+        max_dead_letters: 64,
+        max_attempts: 3,
+        base_backoff_ns: 1000,
+        max_backoff_ns: 60000,
+        lease_ns: 30000,
+        max_batch: 16
+    }
+}
+
+pub fn config_valid(config: Config) -> bool {
+    if config.max_events == 0 || config.max_bytes == 0 ||
+        config.max_event_bytes == 0 || config.max_tenants == 0 { return false }
+    if config.max_events_per_tenant == 0 ||
+        config.max_events_per_tenant > config.max_events { return false }
+    if config.max_bytes_per_tenant == 0 ||
+        config.max_bytes_per_tenant > config.max_bytes { return false }
+    if config.max_event_bytes > config.max_bytes ||
+        config.max_event_bytes > config.max_bytes_per_tenant { return false }
+    if config.max_subscribers == 0 || config.max_subscribers_per_tenant == 0 ||
+        config.max_subscribers_per_tenant > config.max_subscribers { return false }
+    if config.max_dedup_entries == 0 || config.max_dead_letters == 0 { return false }
+    if config.max_attempts == 0 { return false }
+    if config.base_backoff_ns > config.max_backoff_ns { return false }
+    if config.lease_ns == 0 { return false }
+    if config.max_batch == 0 || config.max_batch > config.max_events { return false }
+    true
+}
+
+@derive(Eq, std.Json)
+pub struct Subscription {
+    pub tenant_ref: u64
+    pub subscriber_id: str
+    pub event_types: Vec<str>
+    pub permission: str
+    pub ordered: bool
+    pub active: bool
+}
+
+pub fn subscription_valid(sub: Subscription) -> bool {
+    if sub.tenant_ref == 0 { return false }
+    if !reference_valid(sub.subscriber_id, MAX_SUBSCRIBER_ID_BYTES) { return false }
+    if !sdk.stable_code_valid(sub.permission) { return false }
+    let seen: Vec<str> = []
+    for kind in sub.event_types {
+        if !sdk.stable_code_valid(kind) || seen.contains(kind) { return false }
+        seen.push(kind.clone())
+    }
+    true
+}
+
+@derive(Eq, std.Json)
+pub struct Stats {
+    pub enqueued: u64
+    pub duplicates: u64
+    pub conflicts: u64
+    pub rejected: u64
+    pub denied: u64
+    pub claimed: u64
+    pub delivered: u64
+    pub failed: u64
+    pub dead_lettered: u64
+    pub expired_leases: u64
+    pub recovered_pending: u64
+    pub replayed: u64
+}
+
+priv fn empty_stats() -> Stats {
+    Stats {
+        enqueued: 0, duplicates: 0, conflicts: 0, rejected: 0, denied: 0,
+        claimed: 0, delivered: 0, failed: 0, dead_lettered: 0,
+        expired_leases: 0, recovered_pending: 0, replayed: 0
+    }
+}
+
+@derive(Eq, std.Json)
+priv struct EventRecord {
+    pub sequence: u64
+    pub tenant_ref: u64
+    pub event_type: str
+    pub event_id: str
+    pub encoded: str
+    pub bytes: u64
+}
+
+@derive(Eq, std.Json)
+priv struct DeliveryRecord {
+    pub tenant_ref: u64
+    pub subscriber_id: str
+    pub event_id: str
+    pub sequence: u64
+    pub status: str
+    pub attempts: u64
+    pub lease_id: str
+    pub lease_until_ns: u64
+    pub next_attempt_ns: u64
+    pub last_error: str
+}
+
+@derive(Eq, std.Json)
+priv struct SubscriberDedup {
+    pub tenant_ref: u64
+    pub subscriber_id: str
+    pub event_ids: Vec<str>
+}
+
+@derive(Eq, std.Json)
+priv struct SeenRecord {
+    pub tenant_ref: u64
+    pub event_id: str
+    pub encoded_digest: str
+}
+
+@derive(Eq, std.Json)
+priv struct DeadLetter {
+    pub tenant_ref: u64
+    pub subscriber_id: str
+    pub event_id: str
+    pub sequence: u64
+    pub attempts: u64
+    pub error: str
+    pub dead_at_ns: u64
+    pub encoded: str
+}
+
+@derive(Eq, std.Json)
+priv struct PendingTx {
+    pub tx_id: u64
+    pub tenant_ref: u64
+    pub event_id: str
+    pub event_type: str
+    pub encoded: str
+    pub bytes: u64
+    pub sequence: u64
+}
+
+@derive(Eq, std.Json)
+priv struct State {
+    pub schema_version: u64
+    pub next_sequence: u64
+    pub tx_serial: u64
+    pub events: Vec<EventRecord>
+    pub subscriptions: Vec<Subscription>
+    pub deliveries: Vec<DeliveryRecord>
+    pub dedup: Vec<SubscriberDedup>
+    pub seen: Vec<SeenRecord>
+    pub dead_letters: Vec<DeadLetter>
+    pub pending: Option<PendingTx>
+    pub stats: Stats
+}
+
+priv fn empty_state() -> State {
+    State {
+        schema_version: OUTBOX_SCHEMA_VERSION,
+        next_sequence: 1,
+        tx_serial: 0,
+        events: [],
+        subscriptions: [],
+        deliveries: [],
+        dedup: [],
+        seen: [],
+        dead_letters: [],
+        pending: .None,
+        stats: empty_stats()
+    }
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn backoff_for(config: Config, attempt: u64) -> u64 {
+    if config.base_backoff_ns == 0 { return 0 }
+    let shift = if attempt <= 1 { 0 } else { attempt - 1 }
+    if shift >= 64 { return config.max_backoff_ns }
+    let factor: u64 = 1 << shift
+    if config.base_backoff_ns > config.max_backoff_ns / factor {
+        return config.max_backoff_ns
+    }
+    let value = config.base_backoff_ns * factor
+    if value > config.max_backoff_ns { config.max_backoff_ns } else { value }
+}
+
+priv fn encoded_digest(encoded: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(encoded))
+    std.enc.hex_32(digest)
+}
+
+priv fn path_exists(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let result = try std.sys.Fs.exists(path)
+    let .Ok(value) = result else { return .None }
+    .Some(value)
+}
+
+priv fn read_text_bounded(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read_regular_bounded(path, MAX_STATE_BYTES)
+    let .Ok(bytes) = read else { return .None }
+    let converted = try bytes.to_str()
+    let .Ok(text) = converted else { return .None }
+    .Some(text)
+}
+
+pub fn state_path(base_dir: str) -> str {
+    "$base_dir/$STATE_FILE"
+}
+
+priv fn persist(base_dir: str, state: State) -> bool needs { std.sys.Fs } {
+    let made = try std.sys.Fs.make_dir_all(base_dir)
+    let .Ok(()) = made else { return false }
+    let encoded = std.json.encode(state)
+    if encoded.len() > MAX_STATE_BYTES { return false }
+    let written = try std.sys.Fs.write_durable(
+        state_path(base_dir), std.bytes.of_str(encoded), .Stable
+    )
+    let .Ok(()) = written else { return false }
+    true
+}
+
+priv fn subscription_valid_list(subs: Vec<Subscription>) -> bool {
+    let seen_keys: Vec<str> = []
+    for sub in subs {
+        if !subscription_valid(sub) { return false }
+        let key = "${sub.tenant_ref}:${sub.subscriber_id}"
+        if seen_keys.contains(key) { return false }
+        seen_keys.push(key)
+    }
+    true
+}
+
+priv fn state_tenant_count(state: State) -> u64 {
+    let tenants: Vec<u64> = []
+    for event in state.events {
+        if !tenants.contains(event.tenant_ref) { tenants.push(event.tenant_ref) }
+    }
+    tenants.len()
+}
+
+priv fn state_event_bytes(state: State) -> u64 {
+    let total: u64 = 0
+    for event in state.events { total += event.bytes }
+    total
+}
+
+priv fn state_event_bytes_for(state: State, tenant_ref: u64) -> u64 {
+    let total: u64 = 0
+    for event in state.events {
+        if event.tenant_ref == tenant_ref { total += event.bytes }
+    }
+    total
+}
+
+priv fn state_event_count_for(state: State, tenant_ref: u64) -> u64 {
+    let count: u64 = 0
+    for event in state.events {
+        if event.tenant_ref == tenant_ref { count += 1 }
+    }
+    count
+}
+
+// Structural validation on open. Corrupt, oversized or inconsistent state is
+// rejected rather than treated as an empty queue, so recovery fails closed.
+priv fn state_valid(state: State, config: Config) -> bool {
+    if state.schema_version != OUTBOX_SCHEMA_VERSION { return false }
+    if state.next_sequence == 0 { return false }
+    if !subscription_valid_list(state.subscriptions) { return false }
+    if state.subscriptions.len() > config.max_subscribers { return false }
+    let sub_tenants: Vec<u64> = []
+    for sub in state.subscriptions {
+        if !sub_tenants.contains(sub.tenant_ref) { sub_tenants.push(sub.tenant_ref) }
+    }
+    for tenant in sub_tenants {
+        let count: u64 = 0
+        for sub in state.subscriptions {
+            if sub.tenant_ref == tenant { count += 1 }
+        }
+        if count > config.max_subscribers_per_tenant { return false }
+    }
+    if state.events.len() > config.max_events { return false }
+    if state_event_bytes(state) > config.max_bytes { return false }
+    if state_tenant_count(state) > config.max_tenants { return false }
+    let event_tenants: Vec<u64> = []
+    for event in state.events {
+        if !event_tenants.contains(event.tenant_ref) { event_tenants.push(event.tenant_ref) }
+    }
+    for tenant in event_tenants {
+        if state_event_count_for(state, tenant) > config.max_events_per_tenant {
+            return false
+        }
+        if state_event_bytes_for(state, tenant) > config.max_bytes_per_tenant {
+            return false
+        }
+    }
+    let last_seq: u64 = 0
+    let event_ids: Vec<str> = []
+    for event in state.events {
+        if event.sequence == 0 || event.sequence >= state.next_sequence { return false }
+        if event.sequence <= last_seq { return false }
+        last_seq = event.sequence
+        if event.bytes != event.encoded.len() { return false }
+        if event.bytes > config.max_event_bytes { return false }
+        if !validate_envelope(event.encoded) { return false }
+        let decoded = try std.json.decode<Envelope>(event.encoded)
+        let .Ok(envelope) = decoded else { return false }
+        if envelope.tenant_ref != event.tenant_ref ||
+            envelope.event_type != event.event_type ||
+            envelope.event_id != event.event_id { return false }
+        let key = "${event.tenant_ref}:${event.event_id}"
+        if event_ids.contains(key) { return false }
+        event_ids.push(key)
+    }
+    let delivery_keys: Vec<str> = []
+    for delivery in state.deliveries {
+        if delivery.status != "leased" && delivery.status != "retry" &&
+            delivery.status != "dead" { return false }
+        if delivery.status == "leased" {
+            if delivery.lease_id.is_empty() || delivery.lease_until_ns == 0 { return false }
+        }
+        if delivery.attempts == 0 { return false }
+        let key = "${delivery.tenant_ref}:${delivery.subscriber_id}:${delivery.event_id}"
+        if delivery_keys.contains(key) { return false }
+        delivery_keys.push(key)
+        let .Some(sub_idx) = subscription_index(state, delivery.tenant_ref, delivery.subscriber_id) else {
+            return false
+        }
+        let _ = sub_idx
+        let .Some(event_idx) = event_index(state, delivery.tenant_ref, delivery.event_id) else {
+            return false
+        }
+        if state.events[event_idx].sequence != delivery.sequence { return false }
+    }
+    let dedup_keys: Vec<str> = []
+    for entry in state.dedup {
+        let key = "${entry.tenant_ref}:${entry.subscriber_id}"
+        if dedup_keys.contains(key) { return false }
+        dedup_keys.push(key)
+        if !subscription_valid_placeholder(entry.tenant_ref, entry.subscriber_id) { return false }
+        if entry.event_ids.len() > config.max_dedup_entries { return false }
+        let ids: Vec<str> = []
+        for id in entry.event_ids {
+            if ids.contains(id) { return false }
+            ids.push(id.clone())
+        }
+    }
+    let seen_keys: Vec<str> = []
+    let seen_tenants: Vec<u64> = []
+    for record in state.seen {
+        let key = "${record.tenant_ref}:${record.event_id}"
+        if seen_keys.contains(key) { return false }
+        seen_keys.push(key)
+        if record.tenant_ref == 0 || !reference_valid(record.event_id, MAX_EVENT_ID_BYTES) {
+            return false
+        }
+        if !digest_hex_valid(record.encoded_digest) { return false }
+        if !seen_tenants.contains(record.tenant_ref) { seen_tenants.push(record.tenant_ref) }
+    }
+    for tenant in seen_tenants {
+        let count: u64 = 0
+        for record in state.seen {
+            if record.tenant_ref == tenant { count += 1 }
+        }
+        if count > config.max_dedup_entries { return false }
+    }
+    if state.dead_letters.len() > config.max_dead_letters { return false }
+    for letter in state.dead_letters {
+        if letter.tenant_ref == 0 || letter.attempts == 0 { return false }
+        if !validate_envelope(letter.encoded) { return false }
+        let decoded = try std.json.decode<Envelope>(letter.encoded)
+        let .Ok(envelope) = decoded else { return false }
+        if envelope.tenant_ref != letter.tenant_ref ||
+            envelope.event_id != letter.event_id { return false }
+        if !sdk.stable_code_valid(letter.error) { return false }
+    }
+    match state.pending {
+        .Some(pending) => {
+            if pending.tx_id == 0 || pending.sequence == 0 { return false }
+            if pending.bytes != pending.encoded.len() { return false }
+            if !validate_envelope(pending.encoded) { return false }
+            let decoded = try std.json.decode<Envelope>(pending.encoded)
+            let .Ok(envelope) = decoded else { return false }
+            if envelope.tenant_ref != pending.tenant_ref ||
+                envelope.event_type != pending.event_type ||
+                envelope.event_id != pending.event_id { return false }
+            true
+        }
+        .None => true
+    }
+}
+
+priv fn subscription_valid_placeholder(tenant_ref: u64, subscriber_id: str) -> bool {
+    tenant_ref > 0 && reference_valid(subscriber_id, MAX_SUBSCRIBER_ID_BYTES)
+}
+
+priv fn subscription_index(state: State, tenant_ref: u64, subscriber_id: str) -> Option<u64> {
+    for i in 0..state.subscriptions.len() {
+        if state.subscriptions[i].tenant_ref == tenant_ref &&
+            state.subscriptions[i].subscriber_id == subscriber_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn event_index(state: State, tenant_ref: u64, event_id: str) -> Option<u64> {
+    for i in 0..state.events.len() {
+        if state.events[i].tenant_ref == tenant_ref &&
+            state.events[i].event_id == event_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn seen_index(state: State, tenant_ref: u64, event_id: str) -> Option<u64> {
+    for i in 0..state.seen.len() {
+        if state.seen[i].tenant_ref == tenant_ref &&
+            state.seen[i].event_id == event_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn delivery_index(state: State, tenant_ref: u64, subscriber_id: str, event_id: str) -> Option<u64> {
+    for i in 0..state.deliveries.len() {
+        let d = state.deliveries[i]
+        if d.tenant_ref == tenant_ref && d.subscriber_id == subscriber_id &&
+            d.event_id == event_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dedup_index(state: State, tenant_ref: u64, subscriber_id: str) -> Option<u64> {
+    for i in 0..state.dedup.len() {
+        if state.dedup[i].tenant_ref == tenant_ref &&
+            state.dedup[i].subscriber_id == subscriber_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn subscriber_event_matches(sub: Subscription, event_type: str) -> bool {
+    if sub.event_types.is_empty() { return true }
+    sub.event_types.contains(event_type)
+}
+
+priv fn delivered_to(state: State, tenant_ref: u64, subscriber_id: str, event_id: str) -> bool {
+    let .Some(i) = dedup_index(state, tenant_ref, subscriber_id) else { return false }
+    state.dedup[i].event_ids.contains(event_id)
+}
+
+pub struct Outbox {
+    base_dir: str
+    config: Config
+    state: State
+}
+
+// Open or create the durable local queue. Missing state starts empty; corrupt,
+// invalid or over-limit state fails closed. A leftover write-ahead pending
+// transaction from an interrupted commit is rolled back before serving.
+pub fn Outbox.open(base_dir: str, config: Config) -> Option<Outbox> needs { std.sys.Fs } {
+    if !config_valid(config) { return .None }
+    let path = state_path(base_dir)
+    let .Some(present) = path_exists(path) else { return .None }
+    if !present {
+        return .Some(Outbox {
+            base_dir: base_dir.clone(), config: config.clone(), state: empty_state()
+        })
+    }
+    let .Some(text) = read_text_bounded(path) else { return .None }
+    if text.is_empty() { return .None }
+    let decoded = try std.json.decode<State>(text)
+    let .Ok(loaded) = decoded else { return .None }
+    if !state_valid(loaded.clone(), config.clone()) { return .None }
+    let recovered = match loaded.pending {
+        .Some(_) => true,
+        .None => false
+    }
+    let state = if recovered {
+        let mut_loaded = loaded.clone()
+        mut_loaded.pending = .None
+        mut_loaded.stats.recovered_pending += 1
+        if !persist(base_dir, mut_loaded) { return .None }
+        mut_loaded
+    } else {
+        loaded
+    }
+    .Some(Outbox {
+        base_dir: base_dir.clone(), config: config.clone(), state
+    })
+}
+
+pub fn Outbox.path(o: Outbox) -> str {
+    state_path(o.base_dir)
+}
+
+pub fn Outbox.stats(o: Outbox) -> Stats {
+    o.state.stats.clone()
+}
+
+pub fn Outbox.queued_events(o: Outbox) -> u64 {
+    o.state.events.len()
+}
+
+pub fn Outbox.queued_bytes(o: Outbox) -> u64 {
+    state_event_bytes(o.state)
+}
+
+pub fn Outbox.subscription_count(o: Outbox) -> u64 {
+    o.state.subscriptions.len()
+}
+
+pub fn Outbox.dead_letter_count(o: Outbox) -> u64 {
+    o.state.dead_letters.len()
+}
+
+pub fn Outbox.dead_letter(o: Outbox, index: u64) -> Option<DeadLetterView> {
+    let .Some(letter) = o.state.dead_letters.get_cloned(index) else { return .None }
+    .Some(dead_letter_view(letter))
+}
+
+@derive(Eq, std.Json)
+pub struct DeadLetterView {
+    pub tenant_ref: u64
+    pub subscriber_id: str
+    pub event_id: str
+    pub sequence: u64
+    pub attempts: u64
+    pub error: str
+    pub dead_at_ns: u64
+}
+
+priv fn dead_letter_view(letter: DeadLetter) -> DeadLetterView {
+    DeadLetterView {
+        tenant_ref: letter.tenant_ref,
+        subscriber_id: letter.subscriber_id.clone(),
+        event_id: letter.event_id.clone(),
+        sequence: letter.sequence,
+        attempts: letter.attempts,
+        error: letter.error.clone(),
+        dead_at_ns: letter.dead_at_ns
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RegisterOutcome { Registered, Updated, Invalid, LimitReached, PersistFailed }
+
+pub fn Outbox.register_subscriber(mut o: Outbox, sub: Subscription) -> RegisterOutcome needs { std.sys.Fs } {
+    if !subscription_valid(sub) { return .Invalid }
+    let before = o.state.clone()
+    match subscription_index(o.state, sub.tenant_ref, sub.subscriber_id) {
+        .Some(i) => {
+            o.state.subscriptions[i] = sub.clone()
+            if !persist(o.base_dir, o.state) {
+                o.state = before
+                return .PersistFailed
+            }
+            .Updated
+        }
+        .None => {
+            if o.state.subscriptions.len() >= o.config.max_subscribers {
+                return .LimitReached
+            }
+            let count: u64 = 0
+            for existing in o.state.subscriptions {
+                if existing.tenant_ref == sub.tenant_ref { count += 1 }
+            }
+            if count >= o.config.max_subscribers_per_tenant {
+                return .LimitReached
+            }
+            o.state.subscriptions.push(sub.clone())
+            if !persist(o.base_dir, o.state) {
+                o.state = before
+                return .PersistFailed
+            }
+            .Registered
+        }
+    }
+}
+
+pub fn Outbox.set_subscription_active(
+    mut o: Outbox,
+    tenant_ref: u64,
+    subscriber_id: str,
+    active: bool
+) -> bool needs { std.sys.Fs } {
+    let .Some(i) = subscription_index(o.state, tenant_ref, subscriber_id) else {
+        return false
+    }
+    let before = o.state.clone()
+    o.state.subscriptions[i].active = active
+    if !persist(o.base_dir, o.state) {
+        o.state = before
+        return false
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum EnqueueOutcome {
+    Accepted,
+    Duplicate,
+    Conflict,
+    Invalid,
+    Oversized,
+    QueueFull,
+    BytesFull,
+    TenantLimit,
+    TenantQueueFull,
+    TenantBytesFull,
+    CommitFailed,
+    PersistFailed
+}
+
+@derive(Copy, Eq)
+pub struct EnqueueResult {
+    pub outcome: EnqueueOutcome
+    pub sequence: u64
+}
+
+priv struct Prepared {
+    pub outcome: EnqueueOutcome
+    pub encoded: str
+    pub bytes: u64
+}
+
+priv fn prepared_result(outcome: EnqueueOutcome) -> Prepared {
+    Prepared { outcome, encoded: "", bytes: 0 }
+}
+
+priv fn check_event(o: Outbox, event: Envelope) -> Prepared {
+    if !envelope_valid(event) { return prepared_result(.Invalid) }
+    let .Some(encoded) = encode_envelope(event) else { return prepared_result(.Invalid) }
+    let bytes = encoded.len()
+    // Idempotency is keyed per tenant. Same key and same canonical input is a
+    // duplicate; same key with different input is a conflict, never a silent
+    // overwrite. The active queue and bounded seen set both participate.
+    match event_index(o.state, event.tenant_ref, event.event_id) {
+        .Some(active_idx) => {
+            if o.state.events[active_idx].encoded == encoded {
+                return prepared_result(.Duplicate)
+            }
+            return prepared_result(.Conflict)
+        }
+        .None => {}
+    }
+    match seen_index(o.state, event.tenant_ref, event.event_id) {
+        .Some(seen_idx) => {
+            if o.state.seen[seen_idx].encoded_digest == encoded_digest(encoded) {
+                return prepared_result(.Duplicate)
+            }
+            return prepared_result(.Conflict)
+        }
+        .None => {}
+    }
+    if bytes > o.config.max_event_bytes || bytes > MAX_ENVELOPE_BYTES {
+        return prepared_result(.Oversized)
+    }
+    if !o.state.events.is_empty() &&
+        !contains_event_tenant(o.state, event.tenant_ref) &&
+        state_tenant_count(o.state) >= o.config.max_tenants {
+        return prepared_result(.TenantLimit)
+    }
+    if state_event_count_for(o.state, event.tenant_ref) >= o.config.max_events_per_tenant {
+        return prepared_result(.TenantQueueFull)
+    }
+    if state_event_bytes_for(o.state, event.tenant_ref) + bytes > o.config.max_bytes_per_tenant {
+        return prepared_result(.TenantBytesFull)
+    }
+    if o.state.events.len() >= o.config.max_events {
+        return prepared_result(.QueueFull)
+    }
+    if state_event_bytes(o.state) + bytes > o.config.max_bytes {
+        return prepared_result(.BytesFull)
+    }
+    Prepared { outcome: .Accepted, encoded, bytes }
+}
+
+priv fn contains_event_tenant(state: State, tenant_ref: u64) -> bool {
+    for event in state.events {
+        if event.tenant_ref == tenant_ref { return true }
+    }
+    false
+}
+
+priv fn apply_ready(mut o: Outbox, event: Envelope, encoded: str, bytes: u64) -> u64 {
+    let sequence = o.state.next_sequence
+    o.state.next_sequence += 1
+    o.state.events.push(EventRecord {
+        sequence,
+        tenant_ref: event.tenant_ref,
+        event_type: event.event_type.clone(),
+        event_id: event.event_id.clone(),
+        encoded: encoded.clone(),
+        bytes
+    })
+    o.state.stats.enqueued += 1
+    sequence
+}
+
+priv fn record_non_accept(mut o: Outbox, outcome: EnqueueOutcome) {
+    match outcome {
+        .Duplicate => { o.state.stats.duplicates += 1 }
+        .Conflict => { o.state.stats.conflicts += 1 }
+        .Invalid => { o.state.stats.rejected += 1 }
+        .Oversized => { o.state.stats.rejected += 1 }
+        .QueueFull => { o.state.stats.rejected += 1 }
+        .BytesFull => { o.state.stats.rejected += 1 }
+        .TenantLimit => { o.state.stats.rejected += 1 }
+        .TenantQueueFull => { o.state.stats.rejected += 1 }
+        .TenantBytesFull => { o.state.stats.rejected += 1 }
+        _ => {}
+    }
+}
+
+// Enqueue one validated envelope. Bounds are checked before any mutation and
+// rejected events leave no queue bytes or event side effects behind.
+pub fn Outbox.enqueue(mut o: Outbox, event: Envelope) -> EnqueueResult needs { std.sys.Fs } {
+    let prepared = check_event(o, event)
+    if prepared.outcome == .Accepted {
+        let before = o.state.clone()
+        let sequence = apply_ready(mut o, event, prepared.encoded, prepared.bytes)
+        if !persist(o.base_dir, o.state) {
+            o.state = before
+            return EnqueueResult { outcome: .PersistFailed, sequence: 0 }
+        }
+        return EnqueueResult { outcome: .Accepted, sequence }
+    }
+    let outcome = prepared.outcome
+    let before = o.state.clone()
+    record_non_accept(mut o, outcome)
+    if !persist(o.base_dir, o.state) {
+        o.state = before
+        return EnqueueResult { outcome: .PersistFailed, sequence: 0 }
+    }
+    EnqueueResult { outcome, sequence: 0 }
+}
+
+pub fn Outbox.enqueue_encoded(mut o: Outbox, encoded: str) -> EnqueueResult needs { std.sys.Fs } {
+    let .Some(event) = decode_envelope(encoded) else {
+        let before = o.state.clone()
+        o.state.stats.rejected += 1
+        if !persist(o.base_dir, o.state) { o.state = before }
+        return EnqueueResult { outcome: .Invalid, sequence: 0 }
+    }
+    o.enqueue(event)
+}
+
+// Transactional enqueue: the event is staged in a durable pending journal, the
+// caller-supplied commit hook runs, and only a successful hook finalizes the
+// event. A false hook rolls the staged state back; an interrupted pending
+// journal is rolled back when the store is reopened. The hook is never called
+// for invalid, duplicate, conflicting, oversized or bound-rejected events.
+pub fn Outbox.enqueue_with_commit(
+    mut o: Outbox,
+    event: Envelope,
+    commit: () -> bool from { commit }
+) -> EnqueueResult needs { std.sys.Fs } {
+    let prepared = check_event(o.clone(), event)
+    if prepared.outcome != .Accepted {
+        let outcome = prepared.outcome
+        let before = o.state.clone()
+        record_non_accept(mut o, outcome)
+        if !persist(o.base_dir.clone(), o.state.clone()) {
+            o.state = before
+            return EnqueueResult { outcome: .PersistFailed, sequence: 0 }
+        }
+        return EnqueueResult { outcome, sequence: 0 }
+    }
+    let encoded = prepared.encoded.clone()
+    let bytes = prepared.bytes
+    let before = o.state.clone()
+    let sequence = o.state.next_sequence
+    let tx = PendingTx {
+        tx_id: o.state.tx_serial + 1,
+        tenant_ref: event.tenant_ref,
+        event_id: event.event_id.clone(),
+        event_type: event.event_type.clone(),
+        encoded: encoded.clone(),
+        bytes,
+        sequence
+    }
+    o.state.pending = .Some(tx)
+    o.state.tx_serial += 1
+    if !persist(o.base_dir.clone(), o.state.clone()) {
+        o.state = before
+        return EnqueueResult { outcome: .PersistFailed, sequence: 0 }
+    }
+    if !commit() {
+        o.state = before
+        if !persist(o.base_dir.clone(), o.state.clone()) {
+            return EnqueueResult { outcome: .PersistFailed, sequence: 0 }
+        }
+        return EnqueueResult { outcome: .CommitFailed, sequence: 0 }
+    }
+    let final_state = before.clone()
+    final_state.pending = .None
+    final_state.tx_serial = o.state.tx_serial
+    let real_seq = final_state.next_sequence
+    final_state.next_sequence += 1
+    final_state.events.push(EventRecord {
+        sequence: real_seq,
+        tenant_ref: event.tenant_ref,
+        event_type: event.event_type.clone(),
+        event_id: event.event_id.clone(),
+        encoded: encoded.clone(),
+        bytes
+    })
+    final_state.stats.enqueued += 1
+    o.state = final_state
+    if !persist(o.base_dir.clone(), o.state.clone()) {
+        o.state = before
+        return EnqueueResult { outcome: .PersistFailed, sequence: 0 }
+    }
+    EnqueueResult { outcome: .Accepted, sequence: real_seq }
+}
+
+@derive(Eq)
+pub struct Delivery {
+    pub tenant_ref: u64
+    pub subscriber_id: str
+    pub event_id: str
+    pub sequence: u64
+    pub encoded: str
+    pub attempts: u64
+    pub lease_id: str
+    pub lease_until_ns: u64
+}
+
+@derive(Copy, Eq)
+pub enum ClaimOutcome {
+    Claimed,
+    Idle,
+    Backoff,
+    Denied,
+    UnknownSubscriber,
+    Inactive,
+    PersistFailed
+}
+
+@derive(Eq)
+pub struct ClaimResult {
+    pub outcome: ClaimOutcome
+    pub deliveries: Vec<Delivery>
+}
+
+priv fn idle_claim(outcome: ClaimOutcome) -> ClaimResult {
+    ClaimResult { outcome, deliveries: [] }
+}
+
+// Stale, revoked, wrong-purpose, wrong-organization and foreign-tenant
+// sessions are refused before any subscriber lookup or state mutation.
+priv fn session_scope_ok(policy: kernel.Policy, session: kernel.Session, tenant_ref: u64) -> bool {
+    if !session.active || !session.membership_active || session.revoked { return false }
+    if session.purpose != "access" { return false }
+    if session.epoch != session.current_epoch { return false }
+    if session.actor.trim().is_empty() || session.organization.trim().is_empty() { return false }
+    if session.organization != policy.organization { return false }
+    if tenant_ref == 0 || session.tenant_ref == 0 || session.tenant_ref != tenant_ref { return false }
+    true
+}
+
+pub fn Outbox.claim_kernel(
+    mut o: Outbox,
+    policy: kernel.Policy,
+    session: kernel.Session,
+    tenant_ref: u64,
+    subscriber_id: str,
+    max_count: u64,
+    now_ns: u64
+) -> ClaimResult needs { std.sys.Fs } {
+    if !session_scope_ok(policy, session, tenant_ref) {
+        return idle_claim(.Denied)
+    }
+    let .Some(idx) = subscription_index(o.state, tenant_ref, subscriber_id) else {
+        return idle_claim(.UnknownSubscriber)
+    }
+    let permission = o.state.subscriptions[idx].permission.clone()
+    if !kernel.tenant_access_allowed(
+        policy, session, permission, tenant_ref, session.tenant_ref
+    ) {
+        let before = o.state.clone()
+        o.state.stats.denied += 1
+        if !persist(o.base_dir, o.state) { o.state = before }
+        return idle_claim(.Denied)
+    }
+    o.claim_inner(idx, max_count, now_ns)
+}
+
+pub fn Outbox.claim_callback(
+    mut o: Outbox,
+    authorize: (u64, str, str) -> bool from { authorize },
+    tenant_ref: u64,
+    subscriber_id: str,
+    max_count: u64,
+    now_ns: u64
+) -> ClaimResult needs { std.sys.Fs } {
+    let idx_opt = subscription_index(o.state, tenant_ref, subscriber_id)
+    let .Some(idx) = idx_opt else {
+        if !authorize(tenant_ref, subscriber_id.clone(), "outbox.receive") {
+            let before = o.state.clone()
+            o.state.stats.denied += 1
+            if !persist(o.base_dir, o.state) { o.state = before }
+            return idle_claim(.Denied)
+        }
+        return idle_claim(.UnknownSubscriber)
+    }
+    let permission = o.state.subscriptions[idx].permission.clone()
+    if !authorize(tenant_ref, subscriber_id, permission) {
+        let before = o.state.clone()
+        o.state.stats.denied += 1
+        if !persist(o.base_dir, o.state) { o.state = before }
+        return idle_claim(.Denied)
+    }
+    o.claim_inner(idx, max_count, now_ns)
+}
+
+priv fn Outbox.claim_inner(mut o: Outbox, idx: u64, max_count: u64, now_ns: u64) -> ClaimResult needs { std.sys.Fs } {
+    let sub = o.state.subscriptions[idx].clone()
+    if !sub.active { return idle_claim(.Inactive) }
+    let tenant_ref = sub.tenant_ref
+    let subscriber_id = sub.subscriber_id.clone()
+    let limit = if max_count < o.config.max_batch { max_count } else { o.config.max_batch }
+    if limit == 0 { return idle_claim(.Idle) }
+    let before = o.state.clone()
+    // Expired leases are recovered before selecting work: a crashed worker's
+    // lease either becomes retryable or is dead-lettered when attempts are spent.
+    let expired_keys: Vec<Vec<str>> = []
+    for d in o.state.deliveries {
+        if d.tenant_ref == tenant_ref && d.subscriber_id == subscriber_id &&
+            d.status == "leased" && d.lease_until_ns <= now_ns {
+            expired_keys.push([d.event_id.clone()])
+        }
+    }
+    for keys in expired_keys {
+        let event_id = keys[0].clone()
+        let .Some(di) = delivery_index(o.state, tenant_ref, subscriber_id, event_id) else {
+            continue
+        }
+        if o.state.deliveries[di].status != "leased" ||
+            o.state.deliveries[di].lease_until_ns > now_ns { continue }
+        o.state.stats.expired_leases += 1
+        if o.state.deliveries[di].attempts >= o.config.max_attempts {
+            o.mark_dead_letter(tenant_ref, subscriber_id, event_id, now_ns, "lease_expired")
+        } else {
+            o.state.deliveries[di].status = "retry"
+            o.state.deliveries[di].lease_id = ""
+            o.state.deliveries[di].lease_until_ns = 0
+            o.state.deliveries[di].next_attempt_ns = now_ns
+            o.state.deliveries[di].last_error = "lease_expired"
+        }
+    }
+    let deliveries: Vec<Delivery> = []
+    let blocked = false
+    for ei in 0..o.state.events.len() {
+        if deliveries.len() >= limit { break }
+        let event = o.state.events[ei].clone()
+        if event.tenant_ref != tenant_ref { continue }
+        if !subscriber_event_matches(sub, event.event_type) { continue }
+        if delivered_to(o.state, tenant_ref, subscriber_id, event.event_id) {
+            continue
+        }
+        let existing = delivery_index(o.state, tenant_ref, subscriber_id, event.event_id)
+        let blocked_here = false
+        let dead_here = false
+        match existing {
+            .Some(di) => {
+                let d = o.state.deliveries[di].clone()
+                if d.status == "dead" { dead_here = true }
+                else if d.status == "leased" && d.lease_until_ns > now_ns { blocked_here = true }
+                else if d.status == "retry" && d.next_attempt_ns > now_ns { blocked_here = true }
+            }
+            .None => {}
+        }
+        if dead_here { continue }
+        if blocked_here {
+            blocked = true
+            if sub.ordered { break }
+            continue
+        }
+        let attempts = match existing {
+            .Some(di) => o.state.deliveries[di].attempts + 1,
+            .None => 1
+        }
+        let lease_id = "lease:$tenant_ref:$subscriber_id:${event.event_id}:$attempts"
+        let lease_until = saturating_add(now_ns, o.config.lease_ns)
+        match existing {
+            .Some(di) => {
+                o.state.deliveries[di].status = "leased"
+                o.state.deliveries[di].attempts = attempts
+                o.state.deliveries[di].lease_id = lease_id.clone()
+                o.state.deliveries[di].lease_until_ns = lease_until
+                o.state.deliveries[di].next_attempt_ns = 0
+                o.state.deliveries[di].last_error = ""
+            }
+            .None => {
+                o.state.deliveries.push(DeliveryRecord {
+                    tenant_ref,
+                    subscriber_id: subscriber_id.clone(),
+                    event_id: event.event_id.clone(),
+                    sequence: event.sequence,
+                    status: "leased",
+                    attempts,
+                    lease_id: lease_id.clone(),
+                    lease_until_ns: lease_until,
+                    next_attempt_ns: 0,
+                    last_error: ""
+                })
+            }
+        }
+        o.state.stats.claimed += 1
+        deliveries.push(Delivery {
+            tenant_ref,
+            subscriber_id: subscriber_id.clone(),
+            event_id: event.event_id.clone(),
+            sequence: event.sequence,
+            encoded: event.encoded.clone(),
+            attempts,
+            lease_id,
+            lease_until_ns: lease_until
+        })
+        if sub.ordered { break }
+    }
+    let changed = o.state != before
+    if changed {
+        if !persist(o.base_dir, o.state) {
+            o.state = before
+            return idle_claim(.PersistFailed)
+        }
+    }
+    if !deliveries.is_empty() {
+        ClaimResult { outcome: .Claimed, deliveries }
+    } else if blocked {
+        idle_claim(.Backoff)
+    } else {
+        idle_claim(.Idle)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AckOutcome { Acked, Duplicate, LeaseLost, PersistFailed }
+
+// Acknowledge a held lease. Duplicate acknowledgements are idempotent and
+// never advance delivery counters or schedule duplicate side effects.
+pub fn Outbox.ack(mut o: Outbox, lease: Delivery) -> AckOutcome needs { std.sys.Fs } {
+    let idx_opt = delivery_index(
+        o.state, lease.tenant_ref, lease.subscriber_id, lease.event_id
+    )
+    let before = o.state.clone()
+    match idx_opt {
+        .Some(di) => {
+            let d = o.state.deliveries[di].clone()
+            if d.status != "leased" || d.lease_id != lease.lease_id {
+                if delivered_to(
+                    o.state, lease.tenant_ref, lease.subscriber_id, lease.event_id
+                ) {
+                    return .Duplicate
+                }
+                return .LeaseLost
+            }
+            o.state.deliveries = remove_delivery_record(o.state.deliveries, di)
+            o.add_dedup(lease.tenant_ref, lease.subscriber_id, lease.event_id)
+            o.state.stats.delivered += 1
+            o.finish_event_if_done(lease.tenant_ref, lease.event_id)
+        }
+        .None => {
+            if delivered_to(
+                o.state, lease.tenant_ref, lease.subscriber_id, lease.event_id
+            ) {
+                return .Duplicate
+            }
+            return .LeaseLost
+        }
+    }
+    if !persist(o.base_dir, o.state) {
+        o.state = before
+        return .PersistFailed
+    }
+    .Acked
+}
+
+priv fn remove_delivery_record(records: Vec<DeliveryRecord>, index: u64) -> Vec<DeliveryRecord> {
+    let kept: Vec<DeliveryRecord> = []
+    for i in 0..records.len() {
+        if i != index { kept.push(records[i].clone()) }
+    }
+    kept
+}
+
+priv fn remove_event_record(records: Vec<EventRecord>, index: u64) -> Vec<EventRecord> {
+    let kept: Vec<EventRecord> = []
+    for i in 0..records.len() {
+        if i != index { kept.push(records[i].clone()) }
+    }
+    kept
+}
+
+priv fn Outbox.add_dedup(mut o: Outbox, tenant_ref: u64, subscriber_id: str, event_id: str) {
+    let idx = match dedup_index(o.state, tenant_ref, subscriber_id) {
+        .Some(i) => i,
+        .None => {
+            o.state.dedup.push(SubscriberDedup {
+                tenant_ref, subscriber_id: subscriber_id.clone(), event_ids: []
+            })
+            o.state.dedup.len() - 1
+        }
+    }
+    if !o.state.dedup[idx].event_ids.contains(event_id.clone()) {
+        o.state.dedup[idx].event_ids.push(event_id.clone())
+    }
+    let dedup_len = o.state.dedup[idx].event_ids.len()
+    if dedup_len > o.config.max_dedup_entries {
+        let start = dedup_len - o.config.max_dedup_entries
+        let trimmed = o.state.dedup[idx].event_ids.slice(start, dedup_len)
+        o.state.dedup[idx].event_ids = trimmed
+    }
+}
+
+priv fn Outbox.add_seen(mut o: Outbox, tenant_ref: u64, event_id: str, digest: str) {
+    let existing = match seen_index(o.state, tenant_ref, event_id) {
+        .Some(i) => i,
+        .None => {
+            o.state.seen.push(SeenRecord {
+                tenant_ref, event_id: event_id.clone(), encoded_digest: digest.clone()
+            })
+            o.state.seen.len() - 1
+        }
+    }
+    o.state.seen[existing].encoded_digest = digest.clone()
+    loop {
+        let count: u64 = 0
+        let first: Option<u64> = .None
+        for i in 0..o.state.seen.len() {
+            if o.state.seen[i].tenant_ref == tenant_ref {
+                count += 1
+                if first.is_none() { first = .Some(i) }
+            }
+        }
+        if count <= o.config.max_dedup_entries { break }
+        let .Some(fi) = first else { break }
+        let kept: Vec<SeenRecord> = []
+        for i in 0..o.state.seen.len() {
+            if i != fi { kept.push(o.state.seen[i].clone()) }
+        }
+        o.state.seen = kept
+        continue
+    }
+}
+
+// Remove an event only when every active matching subscription has either
+// acknowledged it or quarantined it in dead-letter state. Active subscriptions
+// registered before delivery still get a chance; zero matching subscriptions
+// keeps the delivery obligation queued.
+priv fn Outbox.finish_event_if_done(mut o: Outbox, tenant_ref: u64, event_id: str) {
+    let .Some(ei) = event_index(o.state, tenant_ref, event_id) else { return }
+    let event = o.state.events[ei].clone()
+    let matching: Vec<Subscription> = []
+    for sub in o.state.subscriptions {
+        if sub.active && sub.tenant_ref == tenant_ref &&
+            subscriber_event_matches(sub, event.event_type) {
+            matching.push(sub.clone())
+        }
+    }
+    if matching.is_empty() { return }
+    for sub in matching {
+        if delivered_to(o.state, tenant_ref, sub.subscriber_id, event_id) {
+            continue
+        }
+        let .Some(di) = delivery_index(
+            o.state, tenant_ref, sub.subscriber_id, event_id
+        ) else { return }
+        if o.state.deliveries[di].status != "dead" { return }
+    }
+    let digest = encoded_digest(event.encoded)
+    o.state.events = remove_event_record(o.state.events, ei)
+    let kept: Vec<DeliveryRecord> = []
+    for d in o.state.deliveries {
+        if !(d.tenant_ref == tenant_ref && d.event_id == event_id) { kept.push(d.clone()) }
+    }
+    o.state.deliveries = kept
+    o.add_seen(tenant_ref, event_id, digest)
+}
+
+priv fn Outbox.mark_dead_letter(
+    mut o: Outbox,
+    tenant_ref: u64,
+    subscriber_id: str,
+    event_id: str,
+    now_ns: u64,
+    error_code: str
+) -> bool {
+    let .Some(di) = delivery_index(o.state, tenant_ref, subscriber_id, event_id) else {
+        return false
+    }
+    let d = o.state.deliveries[di].clone()
+    let .Some(ei) = event_index(o.state, tenant_ref, event_id) else { return false }
+    let event = o.state.events[ei].clone()
+    o.state.deliveries[di].status = "dead"
+    o.state.deliveries[di].lease_id = ""
+    o.state.deliveries[di].lease_until_ns = 0
+    o.state.deliveries[di].next_attempt_ns = 0
+    o.state.deliveries[di].last_error = error_code.clone()
+    o.state.dead_letters.push(DeadLetter {
+        tenant_ref,
+        subscriber_id: subscriber_id.clone(),
+        event_id: event_id.clone(),
+        sequence: event.sequence,
+        attempts: d.attempts,
+        error: error_code.clone(),
+        dead_at_ns: now_ns,
+        encoded: event.encoded.clone()
+    })
+    let dead_len = o.state.dead_letters.len()
+    if dead_len > o.config.max_dead_letters {
+        let start = dead_len - o.config.max_dead_letters
+        let trimmed = o.state.dead_letters.slice(start, dead_len)
+        o.state.dead_letters = trimmed
+    }
+    o.state.stats.dead_lettered += 1
+    o.finish_event_if_done(tenant_ref, event_id)
+    true
+}
+
+@derive(Copy, Eq)
+pub enum FailOutcome {
+    RetryScheduled,
+    DeadLettered,
+    LeaseLost,
+    AlreadyDelivered,
+    Invalid,
+    PersistFailed
+}
+
+pub fn Outbox.fail(mut o: Outbox, lease: Delivery, now_ns: u64, error_code: str) -> FailOutcome needs { std.sys.Fs } {
+    if !sdk.stable_code_valid(error_code) || error_code.len() > MAX_ERROR_CODE_BYTES {
+        return .Invalid
+    }
+    let idx_opt = delivery_index(
+        o.state, lease.tenant_ref, lease.subscriber_id, lease.event_id
+    )
+    let before = o.state.clone()
+    let .Some(di) = idx_opt else {
+        if delivered_to(
+            o.state, lease.tenant_ref, lease.subscriber_id, lease.event_id
+        ) { return .AlreadyDelivered }
+        return .LeaseLost
+    }
+    let d = o.state.deliveries[di].clone()
+    if d.status != "leased" || d.lease_id != lease.lease_id {
+        if delivered_to(
+            o.state, lease.tenant_ref, lease.subscriber_id, lease.event_id
+        ) { return .AlreadyDelivered }
+        return .LeaseLost
+    }
+    if d.attempts >= o.config.max_attempts {
+        let _ = o.mark_dead_letter(
+            lease.tenant_ref, lease.subscriber_id, lease.event_id,
+            now_ns, error_code
+        )
+        if !persist(o.base_dir, o.state) {
+            o.state = before
+            return .PersistFailed
+        }
+        return .DeadLettered
+    }
+    o.state.deliveries[di].status = "retry"
+    o.state.deliveries[di].lease_id = ""
+    o.state.deliveries[di].lease_until_ns = 0
+    o.state.deliveries[di].next_attempt_ns = saturating_add(
+        now_ns, backoff_for(o.config.clone(), d.attempts)
+    )
+    o.state.deliveries[di].last_error = error_code.clone()
+    o.state.stats.failed += 1
+    if !persist(o.base_dir, o.state) {
+        o.state = before
+        return .PersistFailed
+    }
+    .RetryScheduled
+}
+
+// Immediate quarantine for an explicit permanent adapter rejection.
+pub fn Outbox.reject(mut o: Outbox, lease: Delivery, now_ns: u64, error_code: str) -> FailOutcome needs { std.sys.Fs } {
+    if !sdk.stable_code_valid(error_code) || error_code.len() > MAX_ERROR_CODE_BYTES {
+        return .Invalid
+    }
+    let .Some(di) = delivery_index(
+        o.state, lease.tenant_ref, lease.subscriber_id, lease.event_id
+    ) else {
+        if delivered_to(
+            o.state, lease.tenant_ref, lease.subscriber_id, lease.event_id
+        ) { return .AlreadyDelivered }
+        return .LeaseLost
+    }
+    let d = o.state.deliveries[di].clone()
+    if d.status != "leased" || d.lease_id != lease.lease_id { return .LeaseLost }
+    let before = o.state.clone()
+    let _ = o.mark_dead_letter(
+        lease.tenant_ref, lease.subscriber_id, lease.event_id, now_ns, error_code
+    )
+    if !persist(o.base_dir, o.state) {
+        o.state = before
+        return .PersistFailed
+    }
+    .DeadLettered
+}
+
+@derive(Copy, Eq)
+pub enum ReplayOutcome {
+    AlreadyDelivered,
+    Requeued,
+    Pending,
+    NotFound,
+    Denied,
+    UnknownSubscriber,
+    Inactive,
+    PersistFailed
+}
+
+pub fn Outbox.replay_kernel(
+    mut o: Outbox,
+    policy: kernel.Policy,
+    session: kernel.Session,
+    tenant_ref: u64,
+    subscriber_id: str,
+    event_id: str,
+    now_ns: u64
+) -> ReplayOutcome needs { std.sys.Fs } {
+    if !session_scope_ok(policy, session, tenant_ref) {
+        let before = o.state.clone()
+        o.state.stats.denied += 1
+        if !persist(o.base_dir, o.state) { o.state = before }
+        return .Denied
+    }
+    let .Some(idx) = subscription_index(o.state, tenant_ref, subscriber_id) else {
+        return .UnknownSubscriber
+    }
+    let sub = o.state.subscriptions[idx].clone()
+    let permission = sub.permission.clone()
+    if !kernel.tenant_access_allowed(
+        policy, session, permission, tenant_ref, session.tenant_ref
+    ) {
+        let before = o.state.clone()
+        o.state.stats.denied += 1
+        if !persist(o.base_dir, o.state) { o.state = before }
+        return .Denied
+    }
+    if !sub.active { return .Inactive }
+    if delivered_to(o.state, tenant_ref, subscriber_id, event_id) {
+        let before = o.state.clone()
+        o.state.stats.replayed += 1
+        if !persist(o.base_dir, o.state) { o.state = before }
+        return .AlreadyDelivered
+    }
+    let .Some(ei) = event_index(o.state, tenant_ref, event_id) else {
+        return .NotFound
+    }
+    if !subscriber_event_matches(sub, o.state.events[ei].event_type.clone()) {
+        return .NotFound
+    }
+    let .Some(di) = delivery_index(
+        o.state, tenant_ref, subscriber_id, event_id
+    ) else {
+        return .Pending
+    }
+    if o.state.deliveries[di].status != "dead" { return .Pending }
+    let before = o.state.clone()
+    o.state.deliveries[di].status = "retry"
+    o.state.deliveries[di].attempts = 0
+    o.state.deliveries[di].lease_id = ""
+    o.state.deliveries[di].lease_until_ns = 0
+    o.state.deliveries[di].next_attempt_ns = now_ns
+    o.state.deliveries[di].last_error = ""
+    if !persist(o.base_dir, o.state) {
+        o.state = before
+        return .PersistFailed
+    }
+    .Requeued
+}
+
+// Explicit replay attempt against a subscriber using a callback authorizer.
+// Already delivered events are refused without side effects.
+pub fn Outbox.replay_callback(
+    mut o: Outbox,
+    authorize: (u64, str, str) -> bool from { authorize },
+    tenant_ref: u64,
+    subscriber_id: str,
+    event_id: str,
+    now_ns: u64
+) -> ReplayOutcome needs { std.sys.Fs } {
+    let .Some(idx) = subscription_index(o.state, tenant_ref, subscriber_id) else {
+        if !authorize(tenant_ref, subscriber_id.clone(), "outbox.receive") {
+            let before = o.state.clone()
+            o.state.stats.denied += 1
+            if !persist(o.base_dir, o.state) { o.state = before }
+            return .Denied
+        }
+        return .UnknownSubscriber
+    }
+    let sub = o.state.subscriptions[idx].clone()
+    if !sub.active { return .Inactive }
+    if !authorize(tenant_ref, subscriber_id.clone(), sub.permission.clone()) {
+        let before = o.state.clone()
+        o.state.stats.denied += 1
+        if !persist(o.base_dir, o.state) { o.state = before }
+        return .Denied
+    }
+    // Delegate to the durable state transition without re-running kernel auth.
+    if delivered_to(o.state, tenant_ref, subscriber_id, event_id) {
+        let before = o.state.clone()
+        o.state.stats.replayed += 1
+        if !persist(o.base_dir, o.state) { o.state = before }
+        return .AlreadyDelivered
+    }
+    let .Some(ei) = event_index(o.state, tenant_ref, event_id) else {
+        return .NotFound
+    }
+    if !subscriber_event_matches(sub, o.state.events[ei].event_type.clone()) {
+        return .NotFound
+    }
+    let .Some(di) = delivery_index(o.state, tenant_ref, subscriber_id, event_id) else {
+        return .Pending
+    }
+    if o.state.deliveries[di].status != "dead" { return .Pending }
+    let before = o.state.clone()
+    o.state.deliveries[di].status = "retry"
+    o.state.deliveries[di].attempts = 0
+    o.state.deliveries[di].lease_id = ""
+    o.state.deliveries[di].lease_until_ns = 0
+    o.state.deliveries[di].next_attempt_ns = now_ns
+    o.state.deliveries[di].last_error = ""
+    if !persist(o.base_dir, o.state) {
+        o.state = before
+        return .PersistFailed
+    }
+    .Requeued
+}
+
+// Sweep expired leases across all subscriptions without claiming new work.
+// Returns how many leases were recovered or dead-lettered.
+pub fn Outbox.recover_expired(mut o: Outbox, now_ns: u64) -> u64 needs { std.sys.Fs } {
+    let before = o.state.clone()
+    let keys: Vec<Vec<str>> = []
+    for d in o.state.deliveries {
+        if d.status == "leased" && d.lease_until_ns <= now_ns {
+            keys.push(["${d.tenant_ref}", d.subscriber_id.clone(), d.event_id.clone()])
+        }
+    }
+    let recovered: u64 = 0
+    for key in keys {
+        let tenant_ref = std.num.parse_u64(key[0]) ?? 0
+        let subscriber_id = key[1].clone()
+        let event_id = key[2].clone()
+        let .Some(di) = delivery_index(o.state, tenant_ref, subscriber_id, event_id) else {
+            continue
+        }
+        if o.state.deliveries[di].status != "leased" ||
+            o.state.deliveries[di].lease_until_ns > now_ns { continue }
+        recovered += 1
+        o.state.stats.expired_leases += 1
+        if o.state.deliveries[di].attempts >= o.config.max_attempts {
+            let _ = o.mark_dead_letter(tenant_ref, subscriber_id, event_id, now_ns, "lease_expired")
+        } else {
+            o.state.deliveries[di].status = "retry"
+            o.state.deliveries[di].lease_id = ""
+            o.state.deliveries[di].lease_until_ns = 0
+            o.state.deliveries[di].next_attempt_ns = now_ns
+            o.state.deliveries[di].last_error = "lease_expired"
+        }
+    }
+    if recovered > 0 && !persist(o.base_dir, o.state) {
+        o.state = before
+        return 0
+    }
+    recovered
+}
+
+@derive(Copy, Eq)
+pub enum AdapterOutcome { Delivered, Retry, DeadLetter }
+
+pub struct Adapter {
+    pub name: str
+    pub deliver: fn(Delivery) -> AdapterOutcome
+}
+
+@derive(Copy, Eq)
+pub enum SyntheticMode { AcceptAll, FailFirst, FailUntilThird, AlwaysRetry, RejectPermanent }
+
+priv fn synthetic_accept(_delivery: Delivery) -> AdapterOutcome { .Delivered }
+priv fn synthetic_fail_first(delivery: Delivery) -> AdapterOutcome {
+    if delivery.attempts <= 1 { .Retry } else { .Delivered }
+}
+priv fn synthetic_fail_until_third(delivery: Delivery) -> AdapterOutcome {
+    if delivery.attempts < 3 { .Retry } else { .Delivered }
+}
+priv fn synthetic_always_retry(_delivery: Delivery) -> AdapterOutcome { .Retry }
+priv fn synthetic_reject(_delivery: Delivery) -> AdapterOutcome { .DeadLetter }
+
+pub fn synthetic_adapter(mode: SyntheticMode) -> Adapter {
+    match mode {
+        .AcceptAll => Adapter { name: "synthetic-accept", deliver: synthetic_accept },
+        .FailFirst => Adapter { name: "synthetic-fail-first", deliver: synthetic_fail_first },
+        .FailUntilThird => Adapter { name: "synthetic-fail-until-third", deliver: synthetic_fail_until_third },
+        .AlwaysRetry => Adapter { name: "synthetic-always-retry", deliver: synthetic_always_retry },
+        .RejectPermanent => Adapter { name: "synthetic-reject", deliver: synthetic_reject }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DispatchOutcome {
+    Processed,
+    Idle,
+    Backoff,
+    Denied,
+    UnknownSubscriber,
+    Inactive,
+    PersistFailed
+}
+
+@derive(Copy, Eq)
+pub struct DispatchResult {
+    pub outcome: DispatchOutcome
+    pub delivered: u64
+    pub retried: u64
+    pub dead_lettered: u64
+}
+
+// Replaceable delivery adapter driver: claims under the kernel authorizer,
+// invokes the adapter once per lease, and records ack/retry/quarantine through
+// the same durable paths. Adapter failure cannot enqueue new outbox events.
+pub fn Outbox.dispatch_kernel(
+    mut o: Outbox,
+    policy: kernel.Policy,
+    session: kernel.Session,
+    tenant_ref: u64,
+    subscriber_id: str,
+    adapter: Adapter,
+    max_count: u64,
+    now_ns: u64
+) -> DispatchResult needs { std.sys.Fs } {
+    let claimed = o.claim_kernel(
+        policy, session, tenant_ref, subscriber_id, max_count, now_ns
+    )
+    match claimed.outcome {
+        .Claimed => {}
+        .Idle => return DispatchResult { outcome: .Idle, delivered: 0, retried: 0, dead_lettered: 0 },
+        .Backoff => return DispatchResult { outcome: .Backoff, delivered: 0, retried: 0, dead_lettered: 0 },
+        .Denied => return DispatchResult { outcome: .Denied, delivered: 0, retried: 0, dead_lettered: 0 },
+        .UnknownSubscriber => return DispatchResult { outcome: .UnknownSubscriber, delivered: 0, retried: 0, dead_lettered: 0 },
+        .Inactive => return DispatchResult { outcome: .Inactive, delivered: 0, retried: 0, dead_lettered: 0 },
+        .PersistFailed => return DispatchResult { outcome: .PersistFailed, delivered: 0, retried: 0, dead_lettered: 0 }
+    }
+    let delivered: u64 = 0
+    let retried: u64 = 0
+    let dead_lettered: u64 = 0
+    let deliver = adapter.deliver
+    for lease in claimed.deliveries {
+        let outcome = deliver(lease.clone())
+        match outcome {
+            .Delivered => match o.ack(lease) {
+                .Acked => { delivered += 1 }
+                _ => {}
+            },
+            .Retry => match o.fail(lease, now_ns, "adapter_retry") {
+                .RetryScheduled => { retried += 1 }
+                .DeadLettered => { dead_lettered += 1 }
+                .PersistFailed => {
+                    return DispatchResult {
+                        outcome: .PersistFailed, delivered, retried, dead_lettered
+                    }
+                }
+                _ => {}
+            },
+            .DeadLetter => match o.reject(lease, now_ns, "adapter_rejected") {
+                .DeadLettered => { dead_lettered += 1 }
+                .PersistFailed => {
+                    return DispatchResult {
+                        outcome: .PersistFailed, delivered, retried, dead_lettered
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    DispatchResult { outcome: .Processed, delivered, retried, dead_lettered }
+}
