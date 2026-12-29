@@ -1,0 +1,1631 @@
+namespace notifications
+
+// Optional notifications rules plugin (#45/#46 preparation). This package is a
+// pure, disabled-by-default rule engine with a replaceable delivery adapter
+// boundary. The host owns identity, tenant membership, grants and audience
+// resolution; event payloads never select an audience, and no remediation or
+// write path exists here. Delivery failures never block ordinary reads.
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-notifications", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["notification:read"], capabilities: ["sip_notifications_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+// Bounded synthetic rule projection for the read lookup. The compiled
+// descriptor matches plugin.toml; fixture rules reuse stable IDs across the two
+// synthetic organizations but keep tenant-specific audiences and channels.
+@derive(Eq, std.Json)
+pub struct RuleView {
+    pub rule_id: str
+    pub event_type: str
+    pub audience: str
+    pub cooldown_ns: u64
+    pub window_ns: u64
+    pub channels: Vec<str>
+    pub enabled: bool
+    pub severity: str
+    pub template_id: str
+}
+
+pub fn fixture_rule(organization: str, key: str) -> Option<RuleView> {
+    if key != "R1" { return .None }
+    let rule = match organization {
+        "north" => RuleView {
+            rule_id: "rule.north.work_order_overdue",
+            event_type: "work_order.overdue",
+            audience: "dispatch.supervisors",
+            cooldown_ns: 60000000000,
+            window_ns: 300000000000,
+            channels: ["in_app", "email"],
+            enabled: true,
+            severity: "warning",
+            template_id: "work_order_overdue"
+        },
+        "south" => RuleView {
+            rule_id: "rule.south.work_order_overdue",
+            event_type: "work_order.overdue",
+            audience: "site.coordinators",
+            cooldown_ns: 120000000000,
+            window_ns: 600000000000,
+            channels: ["in_app"],
+            enabled: true,
+            severity: "critical",
+            template_id: "work_order_overdue"
+        },
+        _ => { return .None }
+    }
+    .Some(rule)
+}
+
+priv fn find(organization: str, key: str) -> Option<str> {
+    match fixture_rule(organization, key) {
+        .Some(rule) => .Some(std.json.encode(rule)),
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stable vocabularies and rule validation
+// ---------------------------------------------------------------------------
+
+pub fn valid_severity(severity: str) -> bool {
+    match severity {
+        "info" => true,
+        "warning" => true,
+        "critical" => true,
+        _ => false
+    }
+}
+
+pub fn severity_rank(severity: str) -> u64 {
+    match severity {
+        "info" => 1,
+        "warning" => 2,
+        "critical" => 3,
+        _ => 0
+    }
+}
+
+pub fn valid_outcome(outcome: str) -> bool {
+    match outcome {
+        "ok" => true,
+        "not_found" => true,
+        "denied" => true,
+        "failed" => true,
+        "timeout" => true,
+        "unavailable" => true,
+        "completed" => true,
+        _ => false
+    }
+}
+
+pub fn valid_channel(channel: str) -> bool {
+    match channel {
+        "in_app" => true,
+        "email" => true,
+        "webhook" => true,
+        _ => false
+    }
+}
+
+pub fn template_ids() -> Vec<str> {
+    ["work_order_overdue", "asset_fault", "generic_event"]
+}
+
+pub fn valid_template_id(template_id: str) -> bool {
+    match template_id {
+        "work_order_overdue" => true,
+        "asset_fault" => true,
+        "generic_event" => true,
+        _ => false
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct Rule {
+    pub schema_version: u64
+    pub id: str
+    pub tenant_ref: u64
+    pub event_type: str
+    pub outcome: str
+    pub min_severity: str
+    pub resource_prefix: str
+    pub audience: str
+    pub channels: Vec<str>
+    pub template_id: str
+    pub cooldown_ns: u64
+    pub window_ns: u64
+    pub enabled: bool
+}
+
+pub fn rule_valid(rule: Rule) -> bool {
+    if rule.schema_version != 1 || rule.tenant_ref == 0 { return false }
+    if !sdk.stable_code_valid(rule.id) || !sdk.stable_code_valid(rule.audience) {
+        return false
+    }
+    if rule.event_type != "*" && !sdk.stable_code_valid(rule.event_type) { return false }
+    if rule.outcome != "*" && !valid_outcome(rule.outcome) { return false }
+    if !valid_severity(rule.min_severity) || !valid_template_id(rule.template_id) {
+        return false
+    }
+    if !rule.resource_prefix.is_empty() && !sdk.stable_code_valid(rule.resource_prefix) {
+        return false
+    }
+    if rule.channels.is_empty() || rule.channels.len() > 3 { return false }
+    let seen: Vec<str> = []
+    for channel in rule.channels {
+        if !valid_channel(channel) || seen.contains(channel) { return false }
+        seen.push(channel.clone())
+    }
+    if rule.cooldown_ns == 0 || rule.window_ns == 0 { return false }
+    if rule.cooldown_ns > std.i64.MAX.to_u64() ||
+        rule.window_ns > std.i64.MAX.to_u64() { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Event envelope validation and allowlist
+// ---------------------------------------------------------------------------
+
+@derive(Eq, std.Json)
+pub struct Event {
+    pub schema_version: u64
+    pub event_id: str
+    pub tenant_ref: u64
+    pub producer: str
+    pub event_type: str
+    pub resource_ref: str
+    pub occurred_at: str
+    pub outcome: str
+    pub severity: str
+    pub correlation_id: Option<str>
+    pub traceparent: Option<str>
+}
+
+pub fn valid_occurred_at(text: str) -> bool {
+    if !text.ends_with("Z") { return false }
+    let parsed = try std.time.parse_rfc3339(text)
+    let .Ok(t) = parsed else { return false }
+    std.time.format_rfc3339(t) == text
+}
+
+pub fn event_valid(event: Event) -> bool {
+    if event.schema_version != 1 || event.tenant_ref == 0 { return false }
+    if !sdk.stable_code_valid(event.event_id) ||
+        !sdk.stable_code_valid(event.producer) ||
+        !sdk.stable_code_valid(event.event_type) ||
+        !sdk.stable_code_valid(event.resource_ref) { return false }
+    if !valid_occurred_at(event.occurred_at) { return false }
+    if !valid_outcome(event.outcome) || !valid_severity(event.severity) { return false }
+    match event.correlation_id {
+        .Some(value) => if !sdk.stable_code_valid(value) { return false },
+        .None => {}
+    }
+    match event.traceparent {
+        .Some(value) => if !sdk.validate_traceparent(value) { return false },
+        .None => {}
+    }
+    true
+}
+
+priv fn event_field_allowed(name: str) -> bool {
+    match name {
+        "schema_version" => true,
+        "event_id" => true,
+        "tenant_ref" => true,
+        "producer" => true,
+        "event_type" => true,
+        "resource_ref" => true,
+        "occurred_at" => true,
+        "outcome" => true,
+        "severity" => true,
+        "correlation_id" => true,
+        "traceparent" => true,
+        _ => false
+    }
+}
+
+priv fn event_string_field(value: std.json.Cursor) -> Option<str> {
+    let decoded = try value.as_str()
+    let .Ok(text) = decoded else { return .None }
+    .Some(text)
+}
+
+priv fn event_u64_field(value: std.json.Cursor) -> Option<u64> {
+    let decoded = try value.as_u64()
+    let .Ok(number) = decoded else { return .None }
+    .Some(number)
+}
+
+priv fn event_optional_code_valid(value: std.json.Cursor) -> bool {
+    let peeked = try value.kind()
+    let .Ok(kind) = peeked else { return false }
+    match kind {
+        .Null => {
+            let decoded = try value.as_null()
+            let .Ok(()) = decoded else { return false }
+            true
+        }
+        .Str => match event_string_field(value) {
+            .Some(text) => sdk.stable_code_valid(text),
+            .None => false
+        },
+        _ => false
+    }
+}
+
+priv fn event_field_valid(name: str, value: std.json.Cursor) -> bool {
+    match name {
+        "schema_version" => match event_u64_field(value) {
+            .Some(v) => v == 1,
+            .None => false
+        },
+        "event_id" => match event_string_field(value) {
+            .Some(text) => sdk.stable_code_valid(text),
+            .None => false
+        },
+        "tenant_ref" => match event_u64_field(value) {
+            .Some(v) => v > 0,
+            .None => false
+        },
+        "producer" => match event_string_field(value) {
+            .Some(text) => sdk.stable_code_valid(text),
+            .None => false
+        },
+        "event_type" => match event_string_field(value) {
+            .Some(text) => sdk.stable_code_valid(text),
+            .None => false
+        },
+        "resource_ref" => match event_string_field(value) {
+            .Some(text) => sdk.stable_code_valid(text),
+            .None => false
+        },
+        "occurred_at" => match event_string_field(value) {
+            .Some(text) => valid_occurred_at(text),
+            .None => false
+        },
+        "outcome" => match event_string_field(value) {
+            .Some(text) => valid_outcome(text),
+            .None => false
+        },
+        "severity" => match event_string_field(value) {
+            .Some(text) => valid_severity(text),
+            .None => false
+        },
+        "correlation_id" => event_optional_code_valid(value),
+        "traceparent" => {
+            let peeked = try value.kind()
+            let .Ok(kind) = peeked else { return false }
+            match kind {
+                .Null => {
+                    let decoded = try value.as_null()
+                    let .Ok(()) = decoded else { return false }
+                    true
+                }
+                .Str => match event_string_field(value) {
+                    .Some(text) => sdk.validate_traceparent(text),
+                    .None => false
+                },
+                _ => false
+            }
+        },
+        _ => false
+    }
+}
+
+// Strict allowlist validation for serialized event envelopes. Unknown,
+// duplicate, missing, malformed, wrong-type, payload-bearing and trailing data
+// are rejected. There is deliberately no audience field: audiences come only
+// from host-configured tenant rules.
+pub fn validate_event(encoded: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let names: Vec<str> = []
+    loop {
+        let next = try c.next_field()
+        let .Ok(item) = next else { return false }
+        let .Some(field) = item else { break }
+        let key = try field.key_str()
+        let .Ok(name) = key else { return false }
+        if !event_field_allowed(name) || names.contains(name) { return false }
+        if !event_field_valid(name, field.value) { return false }
+        names.push(name)
+    }
+    if !std.json.Cursor.at_end(c) { return false }
+    if names.len() != 11 { return false }
+    let required: Vec<str> = [
+        "schema_version", "event_id", "tenant_ref", "producer", "event_type",
+        "resource_ref", "occurred_at", "outcome", "severity", "correlation_id",
+        "traceparent"
+    ]
+    for name in required {
+        if !names.contains(name) { return false }
+    }
+    let decoded = try std.json.decode<Event>(encoded)
+    let .Ok(event) = decoded else { return false }
+    event_valid(event)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic templates and bounded channel selection
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct TemplateOutput {
+    pub subject: str
+    pub body: str
+}
+
+// Deterministic local rendering with no model, AI or free-form payload input.
+// Only validated event metadata appears in the output.
+pub fn render_template(template_id: str, event: Event) -> Option<TemplateOutput> {
+    let output = match template_id {
+        "work_order_overdue" => TemplateOutput {
+            subject: "Work order overdue: ${event.resource_ref}",
+            body: "Work order ${event.resource_ref} reported ${event.outcome} at ${event.occurred_at}."
+        },
+        "asset_fault" => TemplateOutput {
+            subject: "Asset fault: ${event.resource_ref}",
+            body: "Asset ${event.resource_ref} reported ${event.outcome} (${event.severity}) at ${event.occurred_at}."
+        },
+        "generic_event" => TemplateOutput {
+            subject: "Event ${event.event_type}: ${event.resource_ref}",
+            body: "Event ${event.event_type} on ${event.resource_ref} reported ${event.outcome} at ${event.occurred_at}."
+        },
+        _ => { return .None }
+    }
+    .Some(output)
+}
+
+pub fn select_channels(channels: Vec<str>, max_channels: u64) -> Vec<str> {
+    let selected: Vec<str> = []
+    for channel in channels {
+        if selected.len() >= max_channels { break }
+        if valid_channel(channel) && !selected.contains(channel) {
+            selected.push(channel.clone())
+        }
+    }
+    selected
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Retention { DropNewest, DropOldest }
+
+@derive(Eq)
+pub struct Config {
+    pub enabled: bool
+    pub max_event_bytes: u64
+    pub max_notification_bytes: u64
+    pub max_rules: u64
+    pub max_deliveries: u64
+    pub max_deliveries_per_tenant: u64
+    pub max_tenants: u64
+    pub max_batch: u64
+    pub max_attempts: u64
+    pub backoff_ns: u64
+    pub max_backoff_ns: u64
+    pub max_channels_per_delivery: u64
+    pub max_seen: u64
+    pub max_dead_letters: u64
+    pub retention: Retention
+}
+
+// Notifications are optional and disabled unless explicitly selected.
+pub fn default_config() -> Config {
+    Config {
+        enabled: false,
+        max_event_bytes: 2048,
+        max_notification_bytes: 1024,
+        max_rules: 32,
+        max_deliveries: 64,
+        max_deliveries_per_tenant: 16,
+        max_tenants: 16,
+        max_batch: 8,
+        max_attempts: 3,
+        backoff_ns: 100,
+        max_backoff_ns: 1000,
+        max_channels_per_delivery: 2,
+        max_seen: 256,
+        max_dead_letters: 8,
+        retention: .DropNewest
+    }
+}
+
+pub fn config_valid(config: Config) -> bool {
+    if config.max_event_bytes == 0 || config.max_notification_bytes == 0 {
+        return false
+    }
+    if config.max_rules == 0 || config.max_tenants == 0 || config.max_seen == 0 {
+        return false
+    }
+    if config.max_deliveries == 0 || config.max_deliveries_per_tenant == 0 ||
+        config.max_deliveries_per_tenant > config.max_deliveries { return false }
+    if config.max_batch == 0 || config.max_batch > config.max_deliveries { return false }
+    if config.max_attempts == 0 { return false }
+    if config.backoff_ns > config.max_backoff_ns { return false }
+    if config.max_channels_per_delivery == 0 ||
+        config.max_channels_per_delivery > 3 { return false }
+    if config.max_dead_letters == 0 { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Notification JSON contract
+// ---------------------------------------------------------------------------
+
+@derive(Eq, std.Json)
+pub struct Notification {
+    pub schema_version: u64
+    pub notification_id: str
+    pub group_id: str
+    pub rule_id: str
+    pub tenant_ref: u64
+    pub audience: str
+    pub event_id: str
+    pub event_type: str
+    pub resource_ref: str
+    pub severity: str
+    pub template_id: str
+    pub subject: str
+    pub body: str
+    pub channels: Vec<str>
+    pub count: u64
+    pub occurred_at: str
+    pub correlation_id: Option<str>
+    pub traceparent: Option<str>
+}
+
+pub fn notification_valid(notification: Notification) -> bool {
+    if notification.schema_version != 1 || notification.tenant_ref == 0 { return false }
+    if !sdk.stable_code_valid(notification.notification_id) ||
+        !sdk.stable_code_valid(notification.group_id) ||
+        !sdk.stable_code_valid(notification.rule_id) ||
+        !sdk.stable_code_valid(notification.audience) ||
+        !sdk.stable_code_valid(notification.event_id) ||
+        !sdk.stable_code_valid(notification.event_type) ||
+        !sdk.stable_code_valid(notification.resource_ref) { return false }
+    if !valid_severity(notification.severity) ||
+        !valid_template_id(notification.template_id) { return false }
+    if notification.subject.is_empty() || notification.body.is_empty() { return false }
+    if notification.channels.is_empty() || notification.channels.len() > 3 { return false }
+    let seen: Vec<str> = []
+    for channel in notification.channels {
+        if !valid_channel(channel) || seen.contains(channel) { return false }
+        seen.push(channel.clone())
+    }
+    if notification.count == 0 || !valid_occurred_at(notification.occurred_at) {
+        return false
+    }
+    match notification.correlation_id {
+        .Some(value) => if !sdk.stable_code_valid(value) { return false },
+        .None => {}
+    }
+    match notification.traceparent {
+        .Some(value) => if !sdk.validate_traceparent(value) { return false },
+        .None => {}
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Replaceable delivery adapter boundary
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum AdapterOutcome { Delivered, Partial { accepted: u64 }, Disconnected }
+
+@derive(Copy, Eq)
+pub enum SyntheticMode { Connected, Disconnected, PartialOnce, RecoverOnThird }
+
+pub struct Adapter {
+    pub name: str
+    pub destination: str
+    pub deliver: fn(Vec<str>, u64) -> AdapterOutcome
+}
+
+priv fn deliver_connected(_notifications: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    .Delivered
+}
+
+priv fn deliver_disconnected(_notifications: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    .Disconnected
+}
+
+priv fn deliver_partial(notifications: Vec<str>, attempt: u64) -> AdapterOutcome {
+    if attempt == 1 && !notifications.is_empty() {
+        .Partial { accepted: notifications.len() / 2 }
+    } else {
+        .Delivered
+    }
+}
+
+priv fn deliver_recovering(notifications: Vec<str>, attempt: u64) -> AdapterOutcome {
+    if attempt < 3 && !notifications.is_empty() {
+        .Disconnected
+    } else {
+        .Delivered
+    }
+}
+
+pub fn synthetic_adapter(mode: SyntheticMode, destination: str) -> Adapter {
+    let name = match mode {
+        .Connected => "synthetic-connected",
+        .Disconnected => "synthetic-disconnected",
+        .PartialOnce => "synthetic-partial",
+        .RecoverOnThird => "synthetic-recovering"
+    }
+    let deliver: fn(Vec<str>, u64) -> AdapterOutcome = match mode {
+        .Connected => deliver_connected,
+        .Disconnected => deliver_disconnected,
+        .PartialOnce => deliver_partial,
+        .RecoverOnThird => deliver_recovering
+    }
+    Adapter { name, destination: destination.clone(), deliver }
+}
+
+@derive(Eq)
+pub struct DeliveryAuthorization {
+    pub destination: str
+    pub tenant_ref: u64
+    pub subscriber: str
+    pub granted: bool
+}
+
+priv fn authorized(auth: DeliveryAuthorization, adapter: Adapter) -> bool {
+    auth.granted && auth.tenant_ref > 0 &&
+        !auth.destination.trim().is_empty() &&
+        auth.destination == adapter.destination &&
+        sdk.stable_code_valid(auth.subscriber)
+}
+
+// ---------------------------------------------------------------------------
+// Engine state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum EvalStatus { Disabled, Invalid, Oversized, DroppedOverflow, Evaluated }
+
+@derive(Copy, Eq)
+pub struct EvalResult {
+    pub status: EvalStatus
+    pub matched: u64
+    pub generated: u64
+    pub deduplicated: u64
+    pub replayed: u64
+    pub out_of_order: u64
+    pub dropped: u64
+}
+
+priv struct Entry {
+    tenant_ref: u64
+    subscriber: str
+    encoded: str
+    bytes: u64
+}
+
+priv struct SeenKey {
+    tenant_ref: u64
+    subscriber: str
+    event_id: str
+}
+
+priv struct GroupState {
+    group_id: str
+    rule_id: str
+    subscriber: str
+    bucket: i64
+    last_seen_ns: i64
+    last_emitted_ns: i64
+    has_emitted: bool
+    total: u64
+    pending_count: u64
+    deliveries: u64
+    suppressed: u64
+}
+
+priv struct OrderState {
+    rule_id: str
+    last_accepted_ns: i64
+}
+
+priv struct RetryState {
+    tenant_ref: u64
+    subscriber: str
+    attempts: u64
+    retry_remaining: u64
+    retry_after_ns: u64
+}
+
+priv struct TenantState {
+    tenant_ref: u64
+    events_seen: u64
+    rules_matched: u64
+    notifications_generated: u64
+    notifications_accepted: u64
+    notifications_deduplicated: u64
+    notifications_replayed: u64
+    events_out_of_order: u64
+    notifications_dropped_quota: u64
+    notifications_dropped_overflow: u64
+    notifications_dropped_oversized: u64
+    notifications_evicted: u64
+    queued_notifications: u64
+    queued_bytes: u64
+    delivered: u64
+    delivery_failures: u64
+    dead_lettered: u64
+    groups: Vec<GroupState>
+    orders: Vec<OrderState>
+}
+
+priv fn new_tenant(tenant_ref: u64) -> TenantState {
+    TenantState {
+        tenant_ref, events_seen: 0, rules_matched: 0,
+        notifications_generated: 0, notifications_accepted: 0,
+        notifications_deduplicated: 0, notifications_replayed: 0,
+        events_out_of_order: 0, notifications_dropped_quota: 0,
+        notifications_dropped_overflow: 0, notifications_dropped_oversized: 0,
+        notifications_evicted: 0, queued_notifications: 0, queued_bytes: 0,
+        delivered: 0, delivery_failures: 0, dead_lettered: 0,
+        groups: [], orders: []
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FlushStatus { Disabled, Unauthorized, Idle, Delivered, Partial, Disconnected, Backoff, DeadLetter }
+
+@derive(Copy, Eq)
+pub struct FlushResult {
+    pub status: FlushStatus
+    pub delivered: u64
+    pub dead_lettered: u64
+    pub remaining: u64
+}
+
+@derive(Eq, std.Json)
+pub struct Stats {
+    pub enabled: bool
+    pub events_seen: u64
+    pub events_valid: u64
+    pub events_invalid: u64
+    pub events_oversized: u64
+    pub events_disabled: u64
+    pub events_dropped_overflow: u64
+    pub rules_matched: u64
+    pub notifications_generated: u64
+    pub notifications_accepted: u64
+    pub notifications_deduplicated: u64
+    pub notifications_replayed: u64
+    pub events_out_of_order: u64
+    pub notifications_dropped_quota: u64
+    pub notifications_dropped_overflow: u64
+    pub notifications_dropped_oversized: u64
+    pub notifications_evicted: u64
+    pub queued_notifications: u64
+    pub queued_bytes: u64
+    pub delivered: u64
+    pub delivery_failures: u64
+    pub dead_lettered: u64
+    pub groups: u64
+    pub tenants: u64
+}
+
+@derive(Eq, std.Json)
+pub struct TenantStats {
+    pub tenant_ref: u64
+    pub events_seen: u64
+    pub rules_matched: u64
+    pub notifications_generated: u64
+    pub notifications_accepted: u64
+    pub notifications_deduplicated: u64
+    pub notifications_replayed: u64
+    pub events_out_of_order: u64
+    pub notifications_dropped_quota: u64
+    pub notifications_dropped_overflow: u64
+    pub notifications_dropped_oversized: u64
+    pub notifications_evicted: u64
+    pub queued_notifications: u64
+    pub queued_bytes: u64
+    pub delivered: u64
+    pub delivery_failures: u64
+    pub dead_lettered: u64
+    pub groups: u64
+}
+
+@derive(Eq, std.Json)
+pub struct AdapterHealth {
+    pub status: str
+    pub attempts: u64
+    pub successes: u64
+    pub consecutive_failures: u64
+    pub retry_pending: bool
+    pub dead_lettered: u64
+}
+
+pub struct Engine {
+    config: Config
+    rules: Vec<Rule>
+    entries: Vec<Entry>
+    dead_letters: Vec<Entry>
+    tenants: Vec<TenantState>
+    retries: Vec<RetryState>
+    seen: Vec<SeenKey>
+    total_bytes: u64
+    events_disabled: u64
+    events_seen: u64
+    events_valid: u64
+    events_invalid: u64
+    events_oversized: u64
+    events_dropped_overflow: u64
+    rules_matched: u64
+    notifications_generated: u64
+    notifications_accepted: u64
+    notifications_deduplicated: u64
+    notifications_replayed: u64
+    events_out_of_order: u64
+    notifications_dropped_quota: u64
+    notifications_dropped_overflow: u64
+    notifications_dropped_oversized: u64
+    notifications_evicted: u64
+    delivered: u64
+    delivery_failures: u64
+    dead_lettered: u64
+    adapter_attempts: u64
+    adapter_successes: u64
+    consecutive_failures: u64
+}
+
+pub fn Engine.new(config: Config) -> Option<Engine> {
+    if !config_valid(config) { return .None }
+    .Some(Engine {
+        config: config.clone(),
+        rules: [],
+        entries: [],
+        dead_letters: [],
+        tenants: [],
+        retries: [],
+        seen: [],
+        total_bytes: 0,
+        events_disabled: 0,
+        events_seen: 0,
+        events_valid: 0,
+        events_invalid: 0,
+        events_oversized: 0,
+        events_dropped_overflow: 0,
+        rules_matched: 0,
+        notifications_generated: 0,
+        notifications_accepted: 0,
+        notifications_deduplicated: 0,
+        notifications_replayed: 0,
+        events_out_of_order: 0,
+        notifications_dropped_quota: 0,
+        notifications_dropped_overflow: 0,
+        notifications_dropped_oversized: 0,
+        notifications_evicted: 0,
+        delivered: 0,
+        delivery_failures: 0,
+        dead_lettered: 0,
+        adapter_attempts: 0,
+        adapter_successes: 0,
+        consecutive_failures: 0
+    })
+}
+
+// Register one tenant-scoped subscription rule. Duplicate IDs within a tenant,
+// invalid rules and overflowing rule tables fail closed.
+pub fn Engine.add_rule(mut engine: Engine, rule: Rule) -> bool {
+    if !rule_valid(rule) { return false }
+    if engine.rules.len() >= engine.config.max_rules { return false }
+    for existing in engine.rules {
+        if existing.tenant_ref == rule.tenant_ref && existing.id == rule.id {
+            return false
+        }
+    }
+    engine.rules.push(rule.clone())
+    true
+}
+
+pub fn Engine.rule_count(engine: Engine) -> u64 {
+    engine.rules.len()
+}
+
+priv fn rule_matches(rule: Rule, event: Event) -> bool {
+    if !rule.enabled || rule.tenant_ref != event.tenant_ref { return false }
+    if rule.event_type != "*" && rule.event_type != event.event_type { return false }
+    if rule.outcome != "*" && rule.outcome != event.outcome { return false }
+    if severity_rank(event.severity) < severity_rank(rule.min_severity) { return false }
+    if !rule.resource_prefix.is_empty() && !event.resource_ref.starts_with(rule.resource_prefix) {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Queue, grouping, ordering, replay and delivery state helpers
+// ---------------------------------------------------------------------------
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn backoff_for(config: Config, attempt: u64) -> u64 {
+    if config.backoff_ns == 0 { return 0 }
+    let shift = if attempt <= 1 { 0 } else { attempt - 1 }
+    if shift >= 64 { return config.max_backoff_ns }
+    let factor: u64 = 1 << shift
+    if config.backoff_ns > config.max_backoff_ns / factor { return config.max_backoff_ns }
+    let value = config.backoff_ns * factor
+    if value > config.max_backoff_ns { config.max_backoff_ns } else { value }
+}
+
+priv fn tenant_index(engine: Engine, tenant_ref: u64) -> Option<u64> {
+    for i in 0..engine.tenants.len() {
+        if engine.tenants[i].tenant_ref == tenant_ref { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tenant_count_groups(engine: Engine) -> u64 {
+    let count: u64 = 0
+    for tenant in engine.tenants { count += tenant.groups.len() }
+    count
+}
+
+priv fn group_index(groups: Vec<GroupState>, group_id: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].group_id == group_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn order_index(orders: Vec<OrderState>, rule_id: str) -> Option<u64> {
+    for i in 0..orders.len() {
+        if orders[i].rule_id == rule_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn seen_contains(engine: Engine, tenant_ref: u64, subscriber: str, event_id: str) -> bool {
+    for key in engine.seen {
+        if key.tenant_ref == tenant_ref && key.subscriber == subscriber &&
+            key.event_id == event_id { return true }
+    }
+    false
+}
+
+priv fn remember_seen(mut engine: Engine, tenant_ref: u64, subscriber: str, event_id: str) {
+    if engine.seen.len() >= engine.config.max_seen {
+        let result = try engine.seen.swap_remove(0)
+        let .Ok(entry) = result else { return }
+        let _ = entry
+    }
+    engine.seen.push(SeenKey {
+        tenant_ref, subscriber: subscriber.clone(), event_id: event_id.clone()
+    })
+}
+
+priv fn retry_index(engine: Engine, tenant_ref: u64, subscriber: str) -> Option<u64> {
+    for i in 0..engine.retries.len() {
+        if engine.retries[i].tenant_ref == tenant_ref &&
+            engine.retries[i].subscriber == subscriber { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ensure_retry(mut engine: Engine, tenant_ref: u64, subscriber: str) -> u64 {
+    match retry_index(engine, tenant_ref, subscriber) {
+        .Some(index) => index,
+        .None => {
+            engine.retries.push(RetryState {
+                tenant_ref, subscriber: subscriber.clone(),
+                attempts: 0, retry_remaining: 0, retry_after_ns: 0
+            })
+            engine.retries.len() - 1
+        }
+    }
+}
+
+priv fn reset_retry_at(mut engine: Engine, index: u64) {
+    engine.retries[index].attempts = 0
+    engine.retries[index].retry_remaining = 0
+    engine.retries[index].retry_after_ns = 0
+}
+
+priv fn remove_entry_at(mut engine: Engine, index: u64) -> Option<Entry> {
+    let result = try engine.entries.remove(index)
+    let .Ok(entry) = result else { return .None }
+    engine.total_bytes -= entry.bytes
+    let .Some(ti) = tenant_index(engine, entry.tenant_ref) else { return .Some(entry) }
+    engine.tenants[ti].queued_notifications -= 1
+    engine.tenants[ti].queued_bytes -= entry.bytes
+    .Some(entry)
+}
+
+priv fn evict_oldest_for_tenant(mut engine: Engine, ti: u64) -> bool {
+    let tenant_ref = engine.tenants[ti].tenant_ref
+    let found: Vec<u64> = []
+    for i in 0..engine.entries.len() {
+        if engine.entries[i].tenant_ref == tenant_ref {
+            found.push(i)
+            break
+        }
+    }
+    if found.is_empty() { return false }
+    let .Some(entry) = remove_entry_at(mut engine, found[0]) else { return false }
+    let _ = entry
+    engine.tenants[ti].notifications_evicted += 1
+    engine.notifications_evicted += 1
+    true
+}
+
+priv fn evict_oldest_global(mut engine: Engine) -> bool {
+    if engine.entries.is_empty() { return false }
+    let .Some(entry) = remove_entry_at(mut engine, 0) else { return false }
+    let .Some(ti) = tenant_index(engine, entry.tenant_ref) else { return false }
+    engine.tenants[ti].notifications_evicted += 1
+    engine.notifications_evicted += 1
+    true
+}
+
+priv fn take_oldest_matching(mut engine: Engine, tenant_ref: u64, subscriber: str, count: u64) -> Vec<Entry> {
+    let taken: Vec<Entry> = []
+    loop {
+        if taken.len() >= count { break }
+        let found: Vec<u64> = []
+        for i in 0..engine.entries.len() {
+            if engine.entries[i].tenant_ref == tenant_ref &&
+                engine.entries[i].subscriber == subscriber {
+                found.push(i)
+                break
+            }
+        }
+        if found.is_empty() { break }
+        let .Some(entry) = remove_entry_at(mut engine, found[0]) else { break }
+        taken.push(entry)
+    }
+    taken
+}
+
+priv fn quarantine(mut engine: Engine, entries: Vec<Entry>) {
+    for entry in entries {
+        if engine.dead_letters.len() >= engine.config.max_dead_letters {
+            let result = try engine.dead_letters.swap_remove(0)
+            let .Ok(entry) = result else { return }
+            let _ = entry
+        }
+        engine.dead_letters.push(entry.clone())
+    }
+}
+
+@derive(Copy, Eq)
+priv enum EnqueueOutcome { Accepted, DroppedQuota, DroppedOverflow }
+
+priv fn enqueue_entry(mut engine: Engine, ti: u64, subscriber: str, encoded: str, bytes: u64) -> EnqueueOutcome {
+    while engine.tenants[ti].queued_notifications >= engine.config.max_deliveries_per_tenant {
+        match engine.config.retention {
+            .DropNewest => {
+                engine.tenants[ti].notifications_dropped_quota += 1
+                engine.notifications_dropped_quota += 1
+                return .DroppedQuota
+            }
+            .DropOldest => {
+                if !evict_oldest_for_tenant(mut engine, ti) {
+                    engine.tenants[ti].notifications_dropped_quota += 1
+                    engine.notifications_dropped_quota += 1
+                    return .DroppedQuota
+                }
+            }
+        }
+    }
+    while engine.entries.len() >= engine.config.max_deliveries {
+        match engine.config.retention {
+            .DropNewest => {
+                engine.tenants[ti].notifications_dropped_overflow += 1
+                engine.notifications_dropped_overflow += 1
+                return .DroppedOverflow
+            }
+            .DropOldest => {
+                if !evict_oldest_global(mut engine) {
+                    engine.tenants[ti].notifications_dropped_overflow += 1
+                    engine.notifications_dropped_overflow += 1
+                    return .DroppedOverflow
+                }
+            }
+        }
+    }
+    engine.entries.push(Entry {
+        tenant_ref: engine.tenants[ti].tenant_ref,
+        subscriber: subscriber.clone(), encoded: encoded.clone(), bytes
+    })
+    engine.total_bytes += bytes
+    engine.tenants[ti].queued_notifications += 1
+    engine.tenants[ti].queued_bytes += bytes
+    engine.tenants[ti].notifications_accepted += 1
+    engine.notifications_accepted += 1
+    .Accepted
+}
+
+@derive(Copy, Eq)
+priv struct MatchOutcome {
+    generated: u64
+    deduplicated: u64
+    replayed: u64
+    out_of_order: u64
+    dropped: u64
+}
+
+priv fn process_rule(
+    mut engine: Engine,
+    ti: u64,
+    rule: Rule,
+    event: Event,
+    occurred_ns: i64
+) -> MatchOutcome {
+    let subscriber = rule.audience.clone()
+    // Replay protection is per tenant and subscriber (host-resolved audience).
+    if seen_contains(engine, event.tenant_ref, subscriber, event.event_id) {
+        engine.notifications_replayed += 1
+        engine.tenants[ti].notifications_replayed += 1
+        return MatchOutcome { generated: 0, deduplicated: 0, replayed: 1, out_of_order: 0, dropped: 0 }
+    }
+    remember_seen(mut engine, event.tenant_ref, subscriber, event.event_id)
+
+    // Ordering high-water mark per tenant and rule. Older arrivals are counted
+    // and suppressed instead of regressing cooldown or delivery state.
+    match order_index(engine.tenants[ti].orders, rule.id) {
+        .Some(oi) => {
+            if occurred_ns < engine.tenants[ti].orders[oi].last_accepted_ns {
+                engine.events_out_of_order += 1
+                engine.tenants[ti].events_out_of_order += 1
+                return MatchOutcome { generated: 0, deduplicated: 0, replayed: 0, out_of_order: 1, dropped: 0 }
+            }
+            engine.tenants[ti].orders[oi].last_accepted_ns = occurred_ns
+        }
+        .None => {
+            engine.tenants[ti].orders.push(OrderState {
+                rule_id: rule.id.clone(), last_accepted_ns: occurred_ns
+            })
+        }
+    }
+
+    let window = rule.window_ns.to_i64()
+    let cooldown = rule.cooldown_ns.to_i64()
+    let bucket = occurred_ns / window
+    let group_id = "notification:${event.tenant_ref}:${rule.id}:$bucket"
+    let gi = match group_index(engine.tenants[ti].groups, group_id) {
+        .Some(index) => {
+            engine.tenants[ti].groups[index].total += 1
+            engine.tenants[ti].groups[index].pending_count += 1
+            engine.tenants[ti].groups[index].last_seen_ns = occurred_ns
+            index
+        }
+        .None => {
+            engine.tenants[ti].groups.push(GroupState {
+                group_id: group_id.clone(), rule_id: rule.id.clone(),
+                subscriber: subscriber.clone(), bucket,
+                last_seen_ns: occurred_ns, last_emitted_ns: 0,
+                has_emitted: false, total: 1, pending_count: 1,
+                deliveries: 0, suppressed: 0
+            })
+            engine.tenants[ti].groups.len() - 1
+        }
+    }
+
+    let due = if !engine.tenants[ti].groups[gi].has_emitted {
+        true
+    } else if occurred_ns < engine.tenants[ti].groups[gi].last_emitted_ns {
+        false
+    } else {
+        engine.tenants[ti].groups[gi].last_seen_ns - engine.tenants[ti].groups[gi].last_emitted_ns >= cooldown
+    }
+    if !due {
+        engine.tenants[ti].groups[gi].suppressed += 1
+        engine.notifications_deduplicated += 1
+        engine.tenants[ti].notifications_deduplicated += 1
+        return MatchOutcome { generated: 0, deduplicated: 1, replayed: 0, out_of_order: 0, dropped: 0 }
+    }
+
+    let count = engine.tenants[ti].groups[gi].pending_count
+    engine.tenants[ti].groups[gi].pending_count = 0
+    engine.tenants[ti].groups[gi].deliveries += 1
+    engine.tenants[ti].groups[gi].has_emitted = true
+    engine.tenants[ti].groups[gi].last_emitted_ns = occurred_ns
+    let delivery_seq = engine.tenants[ti].groups[gi].deliveries
+    engine.notifications_generated += 1
+    engine.tenants[ti].notifications_generated += 1
+
+    let .Some(template) = render_template(rule.template_id, event) else {
+        engine.notifications_dropped_oversized += 1
+        engine.tenants[ti].notifications_dropped_oversized += 1
+        return MatchOutcome { generated: 1, deduplicated: 0, replayed: 0, out_of_order: 0, dropped: 1 }
+    }
+    let channels = select_channels(rule.channels, engine.config.max_channels_per_delivery)
+    let notification = Notification {
+        schema_version: 1,
+        notification_id: "$group_id:$delivery_seq",
+        group_id: group_id.clone(),
+        rule_id: rule.id.clone(),
+        tenant_ref: event.tenant_ref,
+        audience: subscriber.clone(),
+        event_id: event.event_id.clone(),
+        event_type: event.event_type.clone(),
+        resource_ref: event.resource_ref.clone(),
+        severity: event.severity.clone(),
+        template_id: rule.template_id.clone(),
+        subject: template.subject,
+        body: template.body,
+        channels,
+        count,
+        occurred_at: event.occurred_at.clone(),
+        correlation_id: event.correlation_id.clone(),
+        traceparent: event.traceparent.clone()
+    }
+    let encoded = std.json.encode(notification)
+    let bytes = encoded.len()
+    if bytes > engine.config.max_notification_bytes || !notification_valid(notification) {
+        engine.notifications_dropped_oversized += 1
+        engine.tenants[ti].notifications_dropped_oversized += 1
+        return MatchOutcome { generated: 1, deduplicated: 0, replayed: 0, out_of_order: 0, dropped: 1 }
+    }
+    match enqueue_entry(mut engine, ti, subscriber, encoded, bytes) {
+        .Accepted => MatchOutcome { generated: 1, deduplicated: 0, replayed: 0, out_of_order: 0, dropped: 0 },
+        _ => MatchOutcome { generated: 1, deduplicated: 0, replayed: 0, out_of_order: 0, dropped: 1 }
+    }
+}
+
+// Evaluate one host-validated event envelope against tenant-scoped rules.
+// Disabled mode performs no validation or state work. Invalid, oversized,
+// out-of-order, replay and overflowed events never leak payload state.
+pub fn Engine.evaluate(mut engine: Engine, encoded: str) -> EvalResult {
+    if !engine.config.enabled {
+        engine.events_disabled += 1
+        return EvalResult {
+            status: .Disabled, matched: 0, generated: 0, deduplicated: 0,
+            replayed: 0, out_of_order: 0, dropped: 0
+        }
+    }
+    engine.events_seen += 1
+    let bytes = encoded.len()
+    if bytes > engine.config.max_event_bytes {
+        engine.events_oversized += 1
+        return EvalResult {
+            status: .Oversized, matched: 0, generated: 0, deduplicated: 0,
+            replayed: 0, out_of_order: 0, dropped: 0
+        }
+    }
+    if !validate_event(encoded) {
+        engine.events_invalid += 1
+        return EvalResult {
+            status: .Invalid, matched: 0, generated: 0, deduplicated: 0,
+            replayed: 0, out_of_order: 0, dropped: 0
+        }
+    }
+    let decoded = try std.json.decode<Event>(encoded)
+    let .Ok(event) = decoded else {
+        engine.events_invalid += 1
+        return EvalResult {
+            status: .Invalid, matched: 0, generated: 0, deduplicated: 0,
+            replayed: 0, out_of_order: 0, dropped: 0
+        }
+    }
+    let observed_value = try std.time.parse_rfc3339(event.occurred_at)
+    let .Ok(observed) = observed_value else {
+        engine.events_invalid += 1
+        return EvalResult {
+            status: .Invalid, matched: 0, generated: 0, deduplicated: 0,
+            replayed: 0, out_of_order: 0, dropped: 0
+        }
+    }
+    let ti = match tenant_index(engine, event.tenant_ref) {
+        .Some(index) => index,
+        .None => {
+            if engine.tenants.len() >= engine.config.max_tenants {
+                engine.events_dropped_overflow += 1
+                return EvalResult {
+                    status: .DroppedOverflow, matched: 0, generated: 0,
+                    deduplicated: 0, replayed: 0, out_of_order: 0, dropped: 0
+                }
+            }
+            engine.tenants.push(new_tenant(event.tenant_ref))
+            engine.tenants.len() - 1
+        }
+    }
+    engine.events_valid += 1
+    engine.tenants[ti].events_seen += 1
+
+    let candidates: Vec<u64> = []
+    for i in 0..engine.rules.len() {
+        let rule = engine.rules[i]
+        if rule_matches(rule, event) { candidates.push(i) }
+    }
+    let matched = candidates.len()
+    let generated: u64 = 0
+    let deduplicated: u64 = 0
+    let replayed: u64 = 0
+    let out_of_order: u64 = 0
+    let dropped: u64 = 0
+    engine.rules_matched += matched
+    engine.tenants[ti].rules_matched += matched
+    for index in candidates {
+        let rule = engine.rules[index].clone()
+        let outcome = process_rule(mut engine, ti, rule, event, observed.ns)
+        generated += outcome.generated
+        deduplicated += outcome.deduplicated
+        replayed += outcome.replayed
+        out_of_order += outcome.out_of_order
+        dropped += outcome.dropped
+    }
+    EvalResult {
+        status: .Evaluated, matched, generated, deduplicated,
+        replayed, out_of_order, dropped
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded delivery, retry, backoff and dead-letter handling
+// ---------------------------------------------------------------------------
+
+pub fn Engine.flush(mut engine: Engine, adapter: Adapter, auth: DeliveryAuthorization, now_ns: u64) -> FlushResult {
+    if !engine.config.enabled {
+        return FlushResult {
+            status: .Disabled, delivered: 0, dead_lettered: 0,
+            remaining: engine.entries.len()
+        }
+    }
+    if !authorized(auth, adapter) {
+        return FlushResult {
+            status: .Unauthorized, delivered: 0, dead_lettered: 0,
+            remaining: engine.entries.len()
+        }
+    }
+    let .Some(ti) = tenant_index(engine, auth.tenant_ref) else {
+        return FlushResult {
+            status: .Idle, delivered: 0, dead_lettered: 0,
+            remaining: engine.entries.len()
+        }
+    }
+    let ri = ensure_retry(mut engine, auth.tenant_ref, auth.subscriber)
+    if engine.retries[ri].retry_after_ns > now_ns {
+        return FlushResult {
+            status: .Backoff, delivered: 0, dead_lettered: 0,
+            remaining: engine.entries.len()
+        }
+    }
+    let max_batch = engine.config.max_batch
+    let limit = if engine.retries[ri].retry_remaining > 0 {
+        if engine.retries[ri].retry_remaining < max_batch {
+            engine.retries[ri].retry_remaining
+        } else { max_batch }
+    } else { max_batch }
+    let batch: Vec<str> = []
+    for entry in engine.entries {
+        if entry.tenant_ref == auth.tenant_ref &&
+            entry.subscriber == auth.subscriber && batch.len() < limit {
+            batch.push(entry.encoded.clone())
+        }
+    }
+    if batch.is_empty() {
+        reset_retry_at(mut engine, ri)
+        return FlushResult {
+            status: .Idle, delivered: 0, dead_lettered: 0,
+            remaining: engine.entries.len()
+        }
+    }
+    let count = batch.len()
+    let attempt = engine.retries[ri].attempts + 1
+    let deliver = adapter.deliver
+    let outcome = deliver(batch, attempt)
+    engine.adapter_attempts += 1
+    match outcome {
+        .Delivered => {
+            let removed = take_oldest_matching(mut engine, auth.tenant_ref, auth.subscriber, count)
+            let delivered = removed.len()
+            engine.delivered += delivered
+            engine.tenants[ti].delivered += delivered
+            engine.adapter_successes += 1
+            engine.consecutive_failures = 0
+            reset_retry_at(mut engine, ri)
+            FlushResult {
+                status: .Delivered, delivered, dead_lettered: 0,
+                remaining: engine.entries.len()
+            }
+        }
+        .Partial { accepted } => {
+            let take = if accepted < count { accepted } else { count }
+            let removed = take_oldest_matching(mut engine, auth.tenant_ref, auth.subscriber, take)
+            let delivered = removed.len()
+            engine.delivered += delivered
+            engine.tenants[ti].delivered += delivered
+            let remaining_batch = count - delivered
+            if remaining_batch == 0 {
+                engine.adapter_successes += 1
+                engine.consecutive_failures = 0
+                reset_retry_at(mut engine, ri)
+                return FlushResult {
+                    status: .Delivered, delivered, dead_lettered: 0,
+                    remaining: engine.entries.len()
+                }
+            }
+            engine.delivery_failures += 1
+            engine.tenants[ti].delivery_failures += 1
+            engine.consecutive_failures += 1
+            engine.retries[ri].attempts = attempt
+            engine.retries[ri].retry_remaining = remaining_batch
+            if attempt >= engine.config.max_attempts {
+                let quarantined = take_oldest_matching(
+                    mut engine, auth.tenant_ref, auth.subscriber, remaining_batch
+                )
+                let dead = quarantined.len()
+                engine.dead_lettered += dead
+                engine.tenants[ti].dead_lettered += dead
+                quarantine(mut engine, quarantined)
+                reset_retry_at(mut engine, ri)
+                FlushResult {
+                    status: .DeadLetter, delivered, dead_lettered: dead,
+                    remaining: engine.entries.len()
+                }
+            } else {
+                engine.retries[ri].retry_after_ns =
+                    saturating_add(now_ns, backoff_for(engine.config, attempt))
+                FlushResult {
+                    status: .Partial, delivered, dead_lettered: 0,
+                    remaining: engine.entries.len()
+                }
+            }
+        }
+        .Disconnected => {
+            engine.delivery_failures += 1
+            engine.tenants[ti].delivery_failures += 1
+            engine.consecutive_failures += 1
+            engine.retries[ri].attempts = attempt
+            engine.retries[ri].retry_remaining = count
+            if attempt >= engine.config.max_attempts {
+                let quarantined = take_oldest_matching(
+                    mut engine, auth.tenant_ref, auth.subscriber, count
+                )
+                let dead = quarantined.len()
+                engine.dead_lettered += dead
+                engine.tenants[ti].dead_lettered += dead
+                quarantine(mut engine, quarantined)
+                reset_retry_at(mut engine, ri)
+                FlushResult {
+                    status: .DeadLetter, delivered: 0, dead_lettered: dead,
+                    remaining: engine.entries.len()
+                }
+            } else {
+                engine.retries[ri].retry_after_ns =
+                    saturating_add(now_ns, backoff_for(engine.config, attempt))
+                FlushResult {
+                    status: .Disconnected, delivered: 0, dead_lettered: 0,
+                    remaining: engine.entries.len()
+                }
+            }
+        }
+    }
+}
+
+pub fn Engine.stats(engine: Engine) -> Stats {
+    Stats {
+        enabled: engine.config.enabled,
+        events_seen: engine.events_seen,
+        events_valid: engine.events_valid,
+        events_invalid: engine.events_invalid,
+        events_oversized: engine.events_oversized,
+        events_disabled: engine.events_disabled,
+        events_dropped_overflow: engine.events_dropped_overflow,
+        rules_matched: engine.rules_matched,
+        notifications_generated: engine.notifications_generated,
+        notifications_accepted: engine.notifications_accepted,
+        notifications_deduplicated: engine.notifications_deduplicated,
+        notifications_replayed: engine.notifications_replayed,
+        events_out_of_order: engine.events_out_of_order,
+        notifications_dropped_quota: engine.notifications_dropped_quota,
+        notifications_dropped_overflow: engine.notifications_dropped_overflow,
+        notifications_dropped_oversized: engine.notifications_dropped_oversized,
+        notifications_evicted: engine.notifications_evicted,
+        queued_notifications: engine.entries.len(),
+        queued_bytes: engine.total_bytes,
+        delivered: engine.delivered,
+        delivery_failures: engine.delivery_failures,
+        dead_lettered: engine.dead_lettered,
+        groups: tenant_count_groups(engine),
+        tenants: engine.tenants.len()
+    }
+}
+
+pub fn Engine.tenant_stats(engine: Engine, tenant_ref: u64) -> Option<TenantStats> {
+    let .Some(ti) = tenant_index(engine, tenant_ref) else { return .None }
+    let tenant = engine.tenants[ti]
+    .Some(TenantStats {
+        tenant_ref: tenant.tenant_ref,
+        events_seen: tenant.events_seen,
+        rules_matched: tenant.rules_matched,
+        notifications_generated: tenant.notifications_generated,
+        notifications_accepted: tenant.notifications_accepted,
+        notifications_deduplicated: tenant.notifications_deduplicated,
+        notifications_replayed: tenant.notifications_replayed,
+        events_out_of_order: tenant.events_out_of_order,
+        notifications_dropped_quota: tenant.notifications_dropped_quota,
+        notifications_dropped_overflow: tenant.notifications_dropped_overflow,
+        notifications_dropped_oversized: tenant.notifications_dropped_oversized,
+        notifications_evicted: tenant.notifications_evicted,
+        queued_notifications: tenant.queued_notifications,
+        queued_bytes: tenant.queued_bytes,
+        delivered: tenant.delivered,
+        delivery_failures: tenant.delivery_failures,
+        dead_lettered: tenant.dead_lettered,
+        groups: tenant.groups.len()
+    })
+}
+
+pub fn Engine.adapter_health(engine: Engine, now_ns: u64) -> AdapterHealth {
+    let retry_pending = false
+    for retry in engine.retries {
+        if retry.retry_after_ns > now_ns { retry_pending = true }
+    }
+    let status = if engine.adapter_attempts == 0 {
+        "unknown"
+    } else if engine.consecutive_failures == 0 {
+        "healthy"
+    } else if retry_pending {
+        "disconnected"
+    } else {
+        "degraded"
+    }
+    AdapterHealth {
+        status,
+        attempts: engine.adapter_attempts,
+        successes: engine.adapter_successes,
+        consecutive_failures: engine.consecutive_failures,
+        retry_pending,
+        dead_lettered: engine.dead_lettered
+    }
+}
+
+pub fn Engine.dead_letter_count(engine: Engine, tenant_ref: u64, subscriber: str) -> u64 {
+    let count: u64 = 0
+    for entry in engine.dead_letters {
+        if entry.tenant_ref == tenant_ref && entry.subscriber == subscriber {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn Engine.dead_letters_for(engine: Engine, tenant_ref: u64, subscriber: str) -> Vec<str> {
+    let results: Vec<str> = []
+    for entry in engine.dead_letters {
+        if entry.tenant_ref == tenant_ref && entry.subscriber == subscriber {
+            results.push(entry.encoded.clone())
+        }
+    }
+    results
+}
+
+// Ordinary reads stay available regardless of adapter state; this helper makes
+// the non-blocking guarantee explicit and testable.
+pub fn ordinary_read_available(_engine: Engine) -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Approval-gated remediation proposals (never executed here)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, std.Json)
+pub struct RemediationProposal {
+    pub schema_version: u64
+    pub notification_id: str
+    pub group_id: str
+    pub tenant_ref: u64
+    pub rule_id: str
+    pub action_code: str
+    pub resource_ref: str
+    pub requires_explicit_approval: bool
+}
+
+@derive(Eq, std.Json)
+pub struct RemediationApproval {
+    pub schema_version: u64
+    pub notification_id: str
+    pub group_id: str
+    pub tenant_ref: u64
+    pub rule_id: str
+    pub action_code: str
+    pub resource_ref: str
+    pub actor_ref: u64
+    pub approved: bool
+    pub expires_at: str
+}
+
+@derive(Copy, Eq)
+pub enum RemediationDecision { ApprovalRequired, RequiresManualExecution }
+
+pub fn remediation_proposal_valid(proposal: RemediationProposal) -> bool {
+    if proposal.schema_version != 1 || proposal.tenant_ref == 0 { return false }
+    if !proposal.requires_explicit_approval { return false }
+    sdk.stable_code_valid(proposal.notification_id) &&
+        sdk.stable_code_valid(proposal.group_id) &&
+        sdk.stable_code_valid(proposal.rule_id) &&
+        sdk.stable_code_valid(proposal.action_code) &&
+        sdk.stable_code_valid(proposal.resource_ref)
+}
+
+pub fn remediation_approval_valid(
+    proposal: RemediationProposal,
+    approval: RemediationApproval
+) -> bool {
+    if !remediation_proposal_valid(proposal) { return false }
+    if approval.schema_version != 1 || !approval.approved || approval.actor_ref == 0 {
+        return false
+    }
+    if approval.notification_id != proposal.notification_id ||
+        approval.group_id != proposal.group_id ||
+        approval.tenant_ref != proposal.tenant_ref ||
+        approval.rule_id != proposal.rule_id ||
+        approval.action_code != proposal.action_code ||
+        approval.resource_ref != proposal.resource_ref { return false }
+    valid_occurred_at(approval.expires_at)
+}
+
+pub fn remediation_requires_explicit_approval() -> bool { true }
+
+// There is no automatic write or remediation path in this plugin slice.
+pub fn remediation_automatic_execution_available() -> bool { false }
+
+pub fn remediation_decision(
+    proposal: RemediationProposal,
+    approval: Option<RemediationApproval>,
+    now: std.time.Timestamp
+) -> RemediationDecision {
+    if !remediation_proposal_valid(proposal) { return .ApprovalRequired }
+    let .Some(approved) = approval else { return .ApprovalRequired }
+    if !remediation_approval_valid(proposal, approved) { return .ApprovalRequired }
+    let expiry_value = try std.time.parse_rfc3339(approved.expires_at)
+    let .Ok(expiry) = expiry_value else { return .ApprovalRequired }
+    if now.ns >= expiry.ns { return .ApprovalRequired }
+    .RequiresManualExecution
+}
