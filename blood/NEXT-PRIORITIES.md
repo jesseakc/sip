@@ -153,6 +153,11 @@ mandatory and never presented as plugins to toggle. See PR #111 for the catalog/
 proposal and the `installer` package work.
 
 ### Core
+0. **Plugin catalog, marketplace and installer (PR #111):** authoritative catalog for
+   every first-party plugin with `implemented`/`in_development`/`planned` status,
+   mandatory core components, default-but-toggleable business plugins, optional plugins,
+   profile-based installer with plain-language trades-first UX and explicit optional AI
+   configuration. Blood implementation in `blood/installer` (in progress).
 1. `storage` — tenant-scoped transactional storage contract, local durable
    adapter, record versions, migration checksum/registry and isolation tests.
 2. `outbox` — durable transactional outbox/event envelope, idempotency,

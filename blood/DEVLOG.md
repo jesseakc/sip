@@ -2,6 +2,21 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 28 December 2026 · Integrated core packages and plugin wave
+
+Merged the core conversion packages (`storage`, `outbox`, `transport`, `mcp_gateway`,
+host-enforced mutations, identity boundaries and provider configuration) with the first
+removable plugin wave (`schedules`, `inspections`, `inventory`, `expenses`,
+`notifications`) plus the existing service plugins. Manifest verification and recovery
+rehearsal are selection-aware so optional plugins are validated without being forced into
+the demo composition. Full verification passes with **262 native tests**, 34 contract
+tests, three binaries, negative gates, build identity and recovery rehearsal.
+
+Documentation now includes the expanded root README (features, audiences, complete PR
+index), the conversion priority plan, trades-first plain-language UX principles and open
+proposals for field-service scheduling/calendar (#109), dispatch board (#110) and plugin
+catalog/marketplace + installer (#111).
+
 ## 28 December 2026 · Build verification and local-state recovery rehearsal
 
 Implemented roadmap section 2 build verification ([#57](https://github.com/jesseakc/sip/pull/57)) and the feasible Blood/prototype pieces of the deployment/recovery proposals ([#29](https://github.com/jesseakc/sip/pull/29), [#40](https://github.com/jesseakc/sip/pull/40), [#41](https://github.com/jesseakc/sip/pull/41)). This is build and operational tooling around the existing prototype; no Blood host contract or stored audit format changed, so compatibility and rollback are the existing CLI/kernel behavior.

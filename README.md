@@ -96,6 +96,8 @@ The Blood workspace is the active next-generation SIPcore effort. The integrated
 
 Some new core packages and plugins are currently foundations with synthetic fixtures and native domain tests; the full write/UI/provider workflows are being built in the priority plan ([blood/NEXT-PRIORITIES.md](blood/NEXT-PRIORITIES.md)) and the proposals below.
 
+**Next wave in progress:** unified API engine and AI provider registry/router; removable plugin foundations for knowledge/SIPmem, field service scheduling, dispatch board, asset relationships/components, contracts/coverage, billing/invoices, logistics and service activity; plus the plugin catalog/installer engine with trades-first plain-language profiles.
+
 ### Existing web application (`main`)
 
 The Rust API, Next.js frontend and PostgreSQL schema remain the working browser reference for assets, work orders, locations, parts, inspections, schedules, documents, AI chat and Migration Studio. See the [web quick start](QUICKSTART.md) and [architecture guide](docs/architecture.md).
@@ -106,6 +108,7 @@ The Rust API, Next.js frontend and PostgreSQL schema remain the working browser 
 | --- | --- | --- |
 | **[PR #109](https://github.com/jesseakc/sip/pull/109)** | Field-service scheduling, recurring maintenance plans, disposables/due-soon recommendations, technician briefings, customer confirmation/email coordination and Outlook/Google/CalDAV calendar integration | Open draft |
 | **[PR #110](https://github.com/jesseakc/sip/pull/110)** | Dispatch board and technician availability plugin for receptionists/dispatchers: at-a-glance availability, quick assignment, conflict prevention and customer handoff | Open draft |
+| **[PR #111](https://github.com/jesseakc/sip/pull/111)** | Plugin catalog/marketplace library and installer: mandatory core, toggleable default business plugins, optional/planned listings, profiles by trade/business and plain-language trades-first setup | Open draft |
 | **[PR #108](https://github.com/jesseakc/sip/pull/108)** | Inventory, logistics and expenses/service-cost plugin specifications | Merged planning docs; implementation foundations started |
 | **[PRs #72–#81](https://github.com/jesseakc/sip/pull/72)** | Observability: events/tracing, SDK conformance, collector, audit, bundles, diagnostics, assistant, alerts and viewer | Implemented in Blood prototype |
 | **[PRs #5–#18](https://github.com/jesseakc/sip/pull/5)** | Shared MCP gateway and individual agent-client integration proposals | Open drafts; MCP gateway core started |
@@ -154,7 +157,7 @@ Fresh installations start empty, with AI disabled by default. See [QUICKSTART.md
 
 ## Pull request roadmap and index
 
-The repository has **108 pull requests** across planning, implementation and agent proposals: **6 merged, 5 closed and 97 open drafts**. Many open drafts are specifications and should be treated as requirements until an implementation PR lands; see the [migration register](blood/MIGRATION.md) for the review notes and disposition of the original 106-PR set.
+The repository has **109 pull requests** across planning, implementation and agent proposals: **6 merged, 5 closed and 98 open drafts**. Many open drafts are specifications and should be treated as requirements until an implementation PR lands; see the [migration register](blood/MIGRATION.md) for the review notes and disposition of the original 106-PR set.
 
 ### Key PR themes
 
@@ -170,6 +173,7 @@ The repository has **108 pull requests** across planning, implementation and age
 - **#90–#96** — service agreements, coverage decisions, work-order financial ledger, invoices, contract extraction, accounting and analytics.
 - **#97–#103** — agent readiness, golden intent benchmarks, tool contracts, capability discovery, workflows, directory readiness and metrics.
 - **#109–#110** — field-service scheduling/customer coordination/calendar integration and the dispatch board/availability plugin.
+- **#111** — plugin catalog, marketplace library and complete installer with mandatory core, toggleable default plugins, optional plugins and trades-first plain-language UX.
 
 <details>
 <summary><strong>Complete pull request index</strong></summary>
@@ -325,6 +329,8 @@ The repository has **108 pull requests** across planning, implementation and age
 | [#108](https://github.com/jesseakc/sip/pull/108) | Merged | Document proposed inventory, logistics and expense plugins |
 | [#109](https://github.com/jesseakc/sip/pull/109) | Open draft | Proposal: Field service scheduling, customer coordination and calendar integration |
 | [#110](https://github.com/jesseakc/sip/pull/110) | Open draft | Proposal: Dispatch board and technician availability plugin |
+| [#111](https://github.com/jesseakc/sip/pull/111) | Open draft | Proposal: Plugin catalog, marketplace library and complete installer |
+
 </details>
 
 ## License

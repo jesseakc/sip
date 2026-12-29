@@ -5,18 +5,25 @@ knowledge. Start with the guide for what you want to do.
 
 ## Blood prototype
 
-The [Blood CLI](../blood/README.md) runs a read-only demonstration with synthetic data. Use the following guides on the `blood/plugin-foundation` branch.
+The [Blood prototype](../blood/README.md) is the active next-generation SIPcore implementation. The integrated `blood/integrated-conversions` branch contains the host/SDK, storage, outbox/jobs, identity boundaries, provider configuration, audit/observability, transport, MCP gateway and removable plugin foundations for assets, locations, parts, work orders, schedules, inspections, inventory, expenses, notifications and more. Use these guides:
 
-- [Build and run on Linux](../blood/README.md#build-on-linux)
+- [Build and verify on Linux](../blood/README.md#build-on-linux)
 - [How the host and plugins work today](architecture.md#blood-runtime)
 - [SIPcore architecture decision](../blood/SIPCORE.md)
 - [Plugin execution models and conformance](../blood/PLUGIN-CONTRACT.md)
+- [Host lifecycle and durable selections](../blood/LIFECYCLE.md)
+- [Storage, outbox, transport and MCP guides](../blood/README.md)
 - [Detailed implementation milestones](../blood/ROADMAP.md)
+- [Conversion review and priority plan](../blood/NEXT-PRIORITIES.md)
+- [Trades-first product README](../README.md)
 - [Placement rule and PR Worker checklist](../blood/AGENTS.md)
 - [Add a read plugin](../blood/README.md#add-a-trusted-read-plugin)
 - [Development log and measurements](../blood/DEVLOG.md)
 - [Progress and next checks](PROGRESS.md#blood-prototype)
 - [Migration review and PR register](../blood/MIGRATION.md)
+- [Field-service scheduling, customer coordination and calendar proposal](https://github.com/jesseakc/sip/pull/109)
+- [Dispatch board and technician availability proposal](https://github.com/jesseakc/sip/pull/110)
+- [Plugin catalog, marketplace library and complete installer proposal](https://github.com/jesseakc/sip/pull/111)
 
 ## Get started with the web application
 
