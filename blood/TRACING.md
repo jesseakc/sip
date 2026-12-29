@@ -92,6 +92,13 @@ wall reading bracketed by monotonic local readings to
 in this prototype and no measured synchronization claim is made; clock health
 remains optional and never blocks or authorizes an operation.
 
+## Trace explorer
+
+The opt-in OBS-007 diagnostics API documented in [DIAGNOSTICS.md](DIAGNOSTICS.md)
+groups local event and audit records by trace ID and span ID for authorized
+same-tenant sessions. It reuses the canonical traceparent contract above and
+does not infer parent span IDs that the version-1 envelope does not carry.
+
 ## Acceptance evidence
 
 From `blood/`, `./verify.sh` runs native and Python checks covering:

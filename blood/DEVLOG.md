@@ -2,6 +2,57 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 26 December 2026 · OBS-007 scoped diagnostics and trace explorer
+
+Added the explicit, opt-in [diagnostics package](diagnostics/lib.blood) and
+[CLI demo](app/main.blood) for tenant-scoped timeline and trace queries over
+local validated events and verified audit records. It is disabled by default
+in `diagnostics.Config`, wired only to `./out/sip diagnostics-demo DIR`, and
+not connected to core plugin dispatch or startup. The kernel does not depend
+on it; storage remains the replaceable `audit_store` chain plus a bounded
+per-tenant local event JSONL reader.
+
+The package reuses `kernel.Event`, `kernel.validate`,
+`kernel.audit_read_allowed`, the SDK traceparent contract and `audit_store`
+tenant verification. Authorization requires an active non-stale session,
+matching host policy organization, `diagnostics:read`, and a host-resolved
+current tenant equal to the target; audit records require `audit:read`
+separately. Timeline ordering is deterministic (UTC instant, kind, sequence,
+event ID), trace trees link records by trace ID and span ID under a trace root,
+and cursor tokens are length/format/digest bounded and bound to tenant, filter
+and page limits. Refusals, invalid requests and foreign-tenant targets return
+the same empty unavailable structure with no total counts; authorized foreign
+and unknown trace queries are also indistinguishable. Invalid event logs,
+truncated tails and tampered audit chains fail closed without echoing marker
+payloads.
+
+### What we tested
+
+Tested revision: working tree based on `79cefa6` on
+`blood/obs-007-diagnostics-api`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+./out/sip diagnostics-demo /tmp/sip-diagnostics-demo
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 60 passed (53 prior plus 7 diagnostics tests covering disabled defaults/config bounds, permit/deny/stale/foreign/tenant-target refusal, ordered bounded pagination and token tampering, cross-tenant count/existence non-disclosure, deterministic trace tree linking and pagination, fail-closed malformed/tamper markers, scan truncation and allowlisted fields) |
+| [Contract tests](tests/contracts.py) | 20 passed, including deterministic `diagnostics-demo` output, fixed timeline order, cross-tenant hiding, trace linking/counts and package capability/dependency isolation |
+| `blood build app.main -o out/sip` | succeeded |
+| `./out/sip diagnostics-demo /tmp/sip-diagnostics-demo` | `status: ok`, 3 timeline pages / 5 items, all permit-deny, non-disclosure, pagination, trace-link/pagination/isolation and audit-separation checks true |
+
+Limitations: local file-backed reference read API only, with no HTTP transport,
+database query adapter, automatic event ingestion, retention/export bundles,
+alerts, diagnostics assistant or offline bundle viewer. Version-1 events and
+audit records carry only their own span context, so trace trees link by trace
+ID and span ID without inventing parent span IDs. No SQL migration or stored
+schema change is involved; rollback removes the package, demo command and
+synthetic local files.
+
 ## 26 December 2026 · OBS-005 durable security audit
 
 Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable

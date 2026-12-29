@@ -49,6 +49,29 @@ priv struct CollectorStressResult {
     remaining_events: u64
 }
 
+
+@derive(std.Json)
+priv struct DiagnosticsDemoResult {
+    schema_version: u64
+    status: str
+    timeline_pages: u64
+    timeline_items: u64
+    timeline_order: Vec<str>
+    denied_unavailable: bool
+    stale_unavailable: bool
+    foreign_unavailable: bool
+    cross_tenant_indistinguishable: bool
+    other_tenant_hidden: bool
+    pagination_bounded: bool
+    trace_linked: bool
+    trace_spans: u64
+    trace_records: u64
+    trace_paginated: bool
+    trace_isolated: bool
+    audit_separated: bool
+    no_payload_fields: bool
+}
+
 // The composition root is the only package that knows concrete implementations.
 priv fn install(binding: sdk.Binding, path: str) -> kernel.Installation needs { std.sys.Fs } {
     let source = std.sys.Fs.read_text(path) ?? ""
@@ -273,6 +296,322 @@ priv fn collector_stress() -> Vec<CollectorStressResult> needs { std.sys.Clock }
     results
 }
 
+
+priv fn demo_tp(trace: str, span: str) -> str {
+    "00-$trace-$span-01"
+}
+
+priv fn demo_event(
+    tenant: u64,
+    observed: str,
+    traceparent: Option<str>,
+    code: str,
+    actor: u64
+) -> kernel.Event {
+    kernel.Event {
+        schema_version: 1, traceparent: traceparent.clone(),
+        observed_at: observed.clone(), duration_ns: 42,
+        tenant_ref: tenant, actor_ref: actor,
+        operation: "plugin.lookup", code: code.clone()
+    }
+}
+
+priv struct DemoAuditSpec {
+    action: str
+    resource: str
+    outcome: str
+    observed: str
+    traceparent: Option<str>
+}
+
+priv fn demo_draft(tenant: u64, actor: u64, spec: DemoAuditSpec) -> kernel.AuditDraft {
+    kernel.AuditDraft {
+        schema_version: 1, tenant_ref: tenant, actor_ref: actor,
+        action: spec.action.clone(), resource_ref: spec.resource.clone(),
+        outcome: spec.outcome.clone(), observed_at: spec.observed.clone(),
+        traceparent: spec.traceparent.clone()
+    }
+}
+
+priv fn demo_write_events(
+    base: str,
+    tenant_ref: u64,
+    events: Vec<kernel.Event>
+) -> bool needs { std.sys.Fs } {
+    let made = try std.sys.Fs.make_dir_all(base)
+    let .Ok(()) = made else { return false }
+    let lines: Vec<str> = []
+    for event in events { lines.push(std.json.encode(event)) }
+    let joined = std.text.join(lines, "\n")
+    let text = if joined.is_empty() { "" } else { "${joined}\n" }
+    let path = "$base/events-tenant-$tenant_ref.jsonl"
+    let written = try std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable)
+    let .Ok(()) = written else { return false }
+    true
+}
+
+priv fn demo_write_audit(
+    base: str,
+    tenant_ref: u64,
+    drafts: Vec<kernel.AuditDraft>
+) -> bool needs { std.sys.Fs } {
+    let made = try std.sys.Fs.make_dir_all(base)
+    let .Ok(()) = made else { return false }
+    let lines: Vec<str> = []
+    let prev = "0000000000000000000000000000000000000000000000000000000000000000"
+    let sequence: u64 = 0
+    for draft in drafts {
+        sequence += 1
+        let .Some(record) = kernel.build_audit_record(draft, sequence, prev) else {
+            return false
+        }
+        prev = record.record_hash.clone()
+        lines.push(std.json.encode(record))
+    }
+    let joined = std.text.join(lines, "\n")
+    let text = if joined.is_empty() { "" } else { "${joined}\n" }
+    let path = "$base/audit-tenant-$tenant_ref.jsonl"
+    let written = try std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable)
+    let .Ok(()) = written else { return false }
+    true
+}
+
+priv fn demo_policy(org: str) -> kernel.Policy {
+    kernel.Policy { organization: org.clone(), enabled: ["sip-diagnostics"] }
+}
+
+priv fn demo_session(org: str, permissions: Vec<str>) -> kernel.Session {
+    kernel.Session {
+        organization: org.clone(), actor: "demo", active: true,
+        epoch: 1, current_epoch: 1, permissions: permissions.clone()
+    }
+}
+
+priv fn demo_unavailable_result() -> DiagnosticsDemoResult {
+    let order: Vec<str> = []
+    DiagnosticsDemoResult {
+        schema_version: 1, status: "unavailable",
+        timeline_pages: 0, timeline_items: 0, timeline_order: order,
+        denied_unavailable: false, stale_unavailable: false,
+        foreign_unavailable: false, cross_tenant_indistinguishable: false,
+        other_tenant_hidden: false, pagination_bounded: false,
+        trace_linked: false, trace_spans: 0, trace_records: 0,
+        trace_paginated: false, trace_isolated: false,
+        audit_separated: false, no_payload_fields: false
+    }
+}
+
+// Deterministic synthetic OBS-007 demonstration. Writes fixture-only local
+// events/audit files for tenants 1 and 2 in DIR and exercises the explicit
+// diagnostics API: permit/deny, pagination bounds, cross-tenant
+// non-disclosure, audit separation and trace tree linking.
+priv fn diagnostics_demo(dir: str) -> DiagnosticsDemoResult needs { std.sys.Fs } {
+    let t1 = "11111111111111111111111111111111"
+    let t2 = "22222222222222222222222222222222"
+    let t3 = "33333333333333333333333333333333"
+    let s1 = "aaaaaaaaaaaaaaaa"
+    let s2 = "bbbbbbbbbbbbbbbb"
+    let s3 = "cccccccccccccccc"
+    let s4 = "dddddddddddddddd"
+    let events_north: Vec<kernel.Event> = [
+        demo_event(1, "2026-12-26T12:00:01Z", .Some(demo_tp(t1, s1)), "ok", 1),
+        demo_event(1, "2026-12-26T12:00:02Z", .Some(demo_tp(t1, s2)), "denied", 1),
+        demo_event(1, "2026-12-26T12:00:03Z", .Some(demo_tp(t2, s3)), "not_found", 1)
+    ]
+    let audit_north: Vec<kernel.AuditDraft> = [
+        demo_draft(1, 1, DemoAuditSpec {
+            action: "work_order.transition", resource: "work_order_1",
+            outcome: "committed", observed: "2026-12-26T12:00:01Z",
+            traceparent: .Some(demo_tp(t1, s1))
+        }),
+        demo_draft(1, 1, DemoAuditSpec {
+            action: "work_order.transition", resource: "work_order_2",
+            outcome: "allowed", observed: "2026-12-26T12:00:04Z",
+            traceparent: .None
+        })
+    ]
+    let events_south: Vec<kernel.Event> = [
+        demo_event(2, "2026-12-26T12:00:05Z", .Some(demo_tp(t3, s4)), "ok", 2)
+    ]
+    let audit_south: Vec<kernel.AuditDraft> = [
+        demo_draft(2, 2, DemoAuditSpec {
+            action: "work_order.transition", resource: "work_order_9",
+            outcome: "committed", observed: "2026-12-26T12:00:06Z",
+            traceparent: .Some(demo_tp(t3, s4))
+        })
+    ]
+    if !demo_write_events(dir, 1, events_north) ||
+        !demo_write_audit(dir, 1, audit_north) ||
+        !demo_write_events(dir, 2, events_south) ||
+        !demo_write_audit(dir, 2, audit_south) {
+        return demo_unavailable_result()
+    }
+
+    let config = diagnostics.default_config()
+    config.enabled = true
+    config.max_page_size = 5
+    config.max_records = 100
+    let north = demo_policy("north")
+    let north_session = demo_session("north", ["diagnostics:read", "audit:read"])
+    let empty = diagnostics.empty_filter()
+
+    // Bounded cursor pagination across the merged event/audit timeline.
+    let cursor: Option<str> = .None
+    let pages: u64 = 0
+    let items: u64 = 0
+    let order: Vec<str> = []
+    let timeline_ok = true
+    let first_cursor: Option<str> = .None
+    loop {
+        let request = diagnostics.TimelineRequest {
+            limit: 2, cursor: cursor.clone(), filter: empty.clone()
+        }
+        let page = diagnostics.timeline_query(
+            config, dir, north, north_session, 1, 1, request)
+        if page.status != "ok" { timeline_ok = false; break }
+        pages += 1
+        for item in page.items {
+            order.push(item.event_id.clone())
+            items += 1
+        }
+        if page.has_more {
+            let .Some(next) = page.next_cursor else { timeline_ok = false; break }
+            if next.len() > config.max_cursor_len { timeline_ok = false; break }
+            if pages == 1 { first_cursor = .Some(next.clone()) }
+            cursor = .Some(next.clone())
+            if pages >= 10 { timeline_ok = false; break }
+        } else {
+            break
+        }
+    }
+    let .Some(cursor1) = first_cursor else { return demo_unavailable_result() }
+
+    let tampered = "${cursor1}0"
+    let tampered_page = diagnostics.timeline_query(config, dir, north, north_session, 1, 1,
+        diagnostics.TimelineRequest { limit: 2, cursor: .Some(tampered), filter: empty.clone() })
+    let over_page = diagnostics.timeline_query(config, dir, north, north_session, 1, 1,
+        diagnostics.TimelineRequest { limit: 6, cursor: .None, filter: empty.clone() })
+    let cross_token = diagnostics.timeline_query(config, dir, demo_policy("south"),
+        demo_session("south", ["diagnostics:read", "audit:read"]), 2, 2,
+        diagnostics.TimelineRequest {
+            limit: 2, cursor: .Some(cursor1.clone()), filter: empty.clone()
+        })
+    let pagination_bounded = timeline_ok && pages == 3 && items == 5 &&
+        tampered_page.status == "unavailable" &&
+        over_page.status == "unavailable" &&
+        cross_token.status == "unavailable"
+
+    let denied_session = demo_session("north", ["asset:read"])
+    let denied = diagnostics.timeline_query(config, dir, north, denied_session, 1, 1,
+        diagnostics.TimelineRequest { limit: 2, cursor: .None, filter: empty.clone() })
+    let stale_session = demo_session("north", ["diagnostics:read", "audit:read"])
+    stale_session.current_epoch = 2
+    let stale = diagnostics.timeline_query(config, dir, north, stale_session, 1, 1,
+        diagnostics.TimelineRequest { limit: 2, cursor: .None, filter: empty.clone() })
+    let foreign = diagnostics.timeline_query(config, dir, north,
+        demo_session("south", ["diagnostics:read", "audit:read"]), 1, 1,
+        diagnostics.TimelineRequest { limit: 2, cursor: .None, filter: empty.clone() })
+    let denied_unavailable = denied.status == "unavailable" && denied.items.is_empty()
+    let stale_unavailable = stale.status == "unavailable" && stale.items.is_empty()
+    let foreign_unavailable = foreign.status == "unavailable" && foreign.items.is_empty()
+
+    // A cross-tenant target is indistinguishable whether that tenant has
+    // records or none at all; no total count or foreign identifiers appear.
+    let present_other = diagnostics.timeline_query(config, dir, north, north_session, 2, 1,
+        diagnostics.TimelineRequest { limit: 2, cursor: .None, filter: empty.clone() })
+    let absent_other = diagnostics.timeline_query(config, dir, north, north_session, 99, 1,
+        diagnostics.TimelineRequest { limit: 2, cursor: .None, filter: empty.clone() })
+    let cross_tenant_indistinguishable =
+        std.json.encode(present_other) == std.json.encode(absent_other) &&
+        present_other.status == "unavailable"
+    let own = diagnostics.timeline_query(config, dir, north, north_session, 1, 1,
+        diagnostics.TimelineRequest { limit: 5, cursor: .None, filter: empty.clone() })
+    let own_encoded = std.json.encode(own)
+    let other_tenant_hidden =
+        !own_encoded.contains("event:2:") && !own_encoded.contains("audit:2:") &&
+        !own_encoded.contains("total") && !own_encoded.contains("work_order_9")
+
+    // Trace explorer: event and audit records sharing a span form one node
+    // under the trace root; spans are deterministically paginated.
+    let trace_all = diagnostics.trace_query(config, dir, north, north_session, 1, 1,
+        diagnostics.TraceRequest { trace_id: t1.clone(), limit: 5, cursor: .None, kind: .None })
+    let trace_spans = 0
+    let trace_records = 0
+    let trace_linked = trace_all.status == "ok" && trace_all.tree.is_some()
+    if trace_all.tree.is_some() {
+        let tree = trace_all.tree ?? return demo_unavailable_result()
+        trace_spans = tree.spans.len()
+        for span in tree.spans {
+            trace_records += span.records.len()
+            if span.parent_id != "trace:$t1" { trace_linked = false }
+        }
+        if tree.spans.len() != 2 || tree.spans[0].span_id != s1 ||
+            tree.spans[0].node_id != "span:$t1:$s1" ||
+            tree.spans[0].records.len() != 2 || trace_records != 3 ||
+            tree.spans[1].span_id != s2 || tree.spans[1].records.len() != 1 {
+            trace_linked = false
+        }
+        let repeat = diagnostics.trace_query(config, dir, north, north_session, 1, 1,
+            diagnostics.TraceRequest { trace_id: t1.clone(), limit: 5, cursor: .None, kind: .None })
+        if std.json.encode(trace_all) != std.json.encode(repeat) { trace_linked = false }
+    }
+    let trace_page1 = diagnostics.trace_query(config, dir, north, north_session, 1, 1,
+        diagnostics.TraceRequest { trace_id: t1.clone(), limit: 1, cursor: .None, kind: .None })
+    let trace_paginated = trace_page1.status == "ok" && trace_page1.has_more && trace_page1.tree.is_some()
+    if trace_paginated {
+        let .Some(next) = trace_page1.next_cursor else { return demo_unavailable_result() }
+        let trace_page2 = diagnostics.trace_query(config, dir, north, north_session, 1, 1,
+            diagnostics.TraceRequest { trace_id: t1.clone(), limit: 1, cursor: .Some(next), kind: .None })
+        if trace_page2.status != "ok" || trace_page2.has_more {
+            trace_paginated = false
+        } else {
+            let .Some(tree2) = trace_page2.tree else { return demo_unavailable_result() }
+            if tree2.spans.len() != 1 || tree2.spans[0].span_id != s2 {
+                trace_paginated = false
+            }
+        }
+    }
+    let foreign_trace = diagnostics.trace_query(config, dir, north, north_session, 1, 1,
+        diagnostics.TraceRequest { trace_id: t3.clone(), limit: 5, cursor: .None, kind: .None })
+    let unknown_trace = diagnostics.trace_query(config, dir, north, north_session, 1, 1,
+        diagnostics.TraceRequest { trace_id: "99999999999999999999999999999999",
+            limit: 5, cursor: .None, kind: .None })
+    let trace_isolated = foreign_trace.status == "ok" && foreign_trace.tree.is_none() &&
+        unknown_trace.status == "ok" && unknown_trace.tree.is_none() &&
+        std.json.encode(foreign_trace) == std.json.encode(unknown_trace)
+
+    // Auditing stays separately gated: a diagnostics:read session without
+    // audit:read sees operational events only.
+    let events_only_session = demo_session("north", ["diagnostics:read"])
+    let events_only = diagnostics.trace_query(config, dir, north, events_only_session, 1, 1,
+        diagnostics.TraceRequest { trace_id: t1.clone(), limit: 5, cursor: .None, kind: .None })
+    let audit_separated = events_only.status == "ok"
+    if events_only.tree.is_some() {
+        let tree = events_only.tree ?? return demo_unavailable_result()
+        for span in tree.spans {
+            for record in span.records {
+                if record.kind != "event" { audit_separated = false }
+            }
+        }
+    } else {
+        audit_separated = false
+    }
+
+    let no_payload_fields = !own_encoded.contains("payload") &&
+        !own_encoded.contains("credential") &&
+        !own_encoded.contains("authorization") &&
+        !own_encoded.contains("raw_body")
+
+    DiagnosticsDemoResult {
+        schema_version: 1, status: "ok",
+        timeline_pages: pages, timeline_items: items, timeline_order: order,
+        denied_unavailable, stale_unavailable, foreign_unavailable,
+        cross_tenant_indistinguishable, other_tenant_hidden,
+        pagination_bounded, trace_linked, trace_spans, trace_records,
+        trace_paginated, trace_isolated, audit_separated, no_payload_fields
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 2 && args[0] == "inspect" {
@@ -309,6 +648,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     }
     if args.len() == 2 && args[0] == "audit-demo" {
         print_line(std.json.encode(audit_demo(args[1])))?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "diagnostics-demo" {
+        print_line(std.json.encode(diagnostics_demo(args[1])))?
         return 0
     }
     if args.len() == 1 && args[0] == "conform" {
@@ -353,6 +696,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(data)?
         return 0
     }
-    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | audit-demo DIR | list north|south | get north|south CAPABILITY KEY")
+    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | audit-demo DIR | diagnostics-demo DIR | list north|south | get north|south CAPABILITY KEY")
     2
 }
