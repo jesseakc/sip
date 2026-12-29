@@ -1,0 +1,13 @@
+Package {
+    name: "api_engine"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "sdk", caps: [] }
+        Dep { name: "kernel", caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "orders", caps: [] }
+    ]
+}

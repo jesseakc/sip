@@ -1,0 +1,998 @@
+namespace api_engine
+
+// Unified AI-forward API engine over the kernel dispatcher.
+//
+// The engine never owns policy and never caches authorization. Every discovery
+// and execute call recomputes kernel readiness from the current Host, Policy
+// and Session. Reads call kernel.invoke; mutations call kernel.invoke_mutation
+// with host-enforced hooks for audit and outbox. Public envelopes collapse all
+// refusals into one indistinguishable unavailable response and never echo raw
+// keys, payloads, approval tokens, permissions or detailed policy reasons.
+
+pub const SCHEMA_VERSION: u64 = 1
+pub const TOOL_SCHEMA_VERSION: u64 = 1
+pub const MAX_IDEMPOTENCY_KEY_BYTES: u64 = 128
+pub const MAX_OPERATION_NAME_BYTES: u64 = 64
+pub const MAX_APPROVAL_ID_BYTES: u64 = 128
+pub const MAX_EXPIRES_AT_BYTES: u64 = 64
+
+@derive(Copy, Eq)
+pub struct Config {
+    pub max_request_bytes: u64
+    pub max_operations: u64
+    pub max_metadata_bytes: u64
+    pub max_description_bytes: u64
+    pub max_output_bytes: u64
+    pub max_key_bytes: u64
+    pub max_payload_bytes: u64
+}
+
+pub fn default_config() -> Config {
+    Config {
+        max_request_bytes: 16384,
+        max_operations: 64,
+        max_metadata_bytes: 16384,
+        max_description_bytes: 128,
+        max_output_bytes: 16384,
+        max_key_bytes: 128,
+        max_payload_bytes: sdk.MAX_MUTATION_PAYLOAD_BYTES
+    }
+}
+
+pub fn config_valid(config: Config) -> bool {
+    if config.max_request_bytes < 256 || config.max_request_bytes > 1048576 {
+        return false
+    }
+    if config.max_operations == 0 || config.max_operations > 128 { return false }
+    if config.max_metadata_bytes < 256 || config.max_metadata_bytes > 262144 {
+        return false
+    }
+    if config.max_description_bytes < 16 || config.max_description_bytes > 512 {
+        return false
+    }
+    if config.max_output_bytes < 512 || config.max_output_bytes > 1048576 {
+        return false
+    }
+    if config.max_key_bytes == 0 || config.max_key_bytes > 256 { return false }
+    if config.max_payload_bytes == 0 ||
+        config.max_payload_bytes > sdk.MAX_MUTATION_PAYLOAD_BYTES { return false }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Read, Mutation }
+
+pub fn kind_text(kind: Kind) -> str {
+    match kind {
+        .Read => "read",
+        .Mutation => "mutation"
+    }
+}
+
+@derive(Eq)
+pub struct Operation {
+    pub name: str
+    pub kind: Kind
+    pub description: str
+    pub operation: str
+    pub plugin_id: str
+    pub plugin_version: str
+    pub required_permission: str
+    pub read_only: bool
+    pub max_output_bytes: u64
+}
+
+pub struct Engine {
+    pub host: kernel.Host
+    pub policy: kernel.Policy
+    pub session: kernel.Session
+    pub config: Config
+}
+
+pub fn new(
+    host: kernel.Host,
+    policy: kernel.Policy,
+    session: kernel.Session,
+    config: Config
+) -> Option<Engine> {
+    if !config_valid(config) { return .None }
+    .Some(Engine {
+        host: host.clone(),
+        policy: policy.clone(),
+        session: session.clone(),
+        config
+    })
+}
+
+pub fn Engine.with_session(engine: Engine, session: kernel.Session) -> Engine {
+    Engine {
+        host: engine.host.clone(),
+        policy: engine.policy.clone(),
+        session: session.clone(),
+        config: engine.config
+    }
+}
+
+@derive(Eq)
+pub struct ExecuteRequest {
+    pub kind: Kind
+    pub operation: str
+    pub key: str
+    pub expected_version: u64
+    pub idempotency_key: str
+    pub payload: str
+    pub approval: Option<sdk.ApprovalToken> = .None
+    pub traceparent: Option<str> = .None
+}
+
+// Deterministic JSON helpers. Every value built by this package inserts keys in
+// a fixed order and encodes through std.json without whitespace.
+
+priv fn v_bool(value: bool) -> std.json.Value {
+    std.json.Value.Bool { value }
+}
+
+priv fn v_str(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+priv fn v_u64(value: u64) -> std.json.Value {
+    let text: str = ""
+    text.push_u64(value)
+    std.json.Value.Number { value: std.json.Number { text } }
+}
+
+priv fn v_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items {
+        out.push(item.clone())
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn empty_object() -> std.json.Value {
+    let out = std.json.object()
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != values.len() { return .None }
+            for i in 0..keys.len() {
+                if keys.get(i) == key {
+                    return .Some(values.get(i).clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn object_valid(v: std.json.Value, allowed: Vec<str>) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != values.len() { return false }
+            let seen: Vec<str> = []
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if seen.contains(key) || !allowed.contains(key) { return false }
+                seen.push(key.clone())
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn bounded_text(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let cut = text.floor_char_boundary(limit)
+    let out = std.bytes.Bytes.with_capacity(cut)
+    for i in 0..cut {
+        out.push_byte(text.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn compare_str(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less }
+    else if a.len() > b.len() { .Greater }
+    else { .Equal }
+}
+
+priv fn valid_id(v: std.json.Value) -> bool {
+    match v {
+        .Str { value } => value.len() <= 64,
+        .Number { value } => value.text.len() > 0 && value.text.len() <= 32,
+        _ => false
+    }
+}
+
+priv fn parse_u64_value(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            let decoded = try std.json.decode<u64>(value.text)
+            let .Ok(number) = decoded else { return .None }
+            .Some(number)
+        }
+        _ => .None
+    }
+}
+
+priv fn key_valid(key: str, config: Config) -> bool {
+    if key.is_empty() || key.len() > config.max_key_bytes { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+// Safe metadata derivation: only validated descriptor identity/version and the
+// permission required for the operation enter the descriptor. Raw manifests,
+// dependency lists and provider details never do.
+
+priv fn safe_descriptor(d: sdk.Descriptor) -> bool {
+    sdk.plugin_descriptor_valid(d) &&
+        kernel.token_valid(d.id) &&
+        kernel.token_valid(d.version) &&
+        kernel.token_valid(d.sip_version) &&
+        sdk.stable_code_valid(d.plugin_type) &&
+        !d.permissions.is_empty()
+}
+
+priv fn read_operation_from(
+    host: kernel.Host, capability: str, config: Config
+) -> Option<Operation> {
+    if !sdk.stable_code_valid(capability) ||
+        capability.len() > MAX_OPERATION_NAME_BYTES { return .None }
+    for item in host.installed {
+        let d = item.binding.expected
+        if d.capabilities.len() == 1 && d.capabilities[0] == capability &&
+            safe_descriptor(d) {
+            let raw = "Read-only lookup for $capability from ${d.id} ${d.version}."
+            return Option.Some(Operation {
+                name: capability.clone(),
+                kind: .Read,
+                description: bounded_text(raw, config.max_description_bytes),
+                operation: capability.clone(),
+                plugin_id: d.id.clone(),
+                plugin_version: d.version.clone(),
+                required_permission: d.permissions[0].clone(),
+                read_only: true,
+                max_output_bytes: config.max_output_bytes
+            })
+        }
+    }
+    .None
+}
+
+priv fn mutation_operation_from(
+    host: kernel.Host, capability: str, config: Config
+) -> Option<Operation> {
+    if !sdk.stable_code_valid(capability) ||
+        capability.len() > MAX_OPERATION_NAME_BYTES { return .None }
+    for item in host.installed {
+        if item.binding.mutation is .Some(binding) {
+            if binding.capability == capability &&
+                sdk.mutation_binding_valid(binding) {
+                let d = item.binding.expected
+                if !safe_descriptor(d) { continue }
+                if !sdk.stable_code_valid(binding.operation) ||
+                    binding.operation.len() > MAX_OPERATION_NAME_BYTES { continue }
+                let raw = "Authorized mutation $capability (${binding.operation}) from ${d.id} ${d.version}."
+                return .Some(Operation {
+                    name: capability.clone(),
+                    kind: .Mutation,
+                    description: bounded_text(raw, config.max_description_bytes),
+                    operation: binding.operation.clone(),
+                    plugin_id: d.id.clone(),
+                    plugin_version: d.version.clone(),
+                    required_permission: binding.permission.clone(),
+                    read_only: false,
+                    max_output_bytes: config.max_output_bytes
+                })
+            }
+        }
+    }
+    .None
+}
+
+pub fn read_operations(engine: Engine) -> Vec<Operation> {
+    let out: Vec<Operation> = []
+    let capabilities = kernel.discover(engine.host, engine.policy, engine.session)
+    for capability in capabilities {
+        match read_operation_from(engine.host, capability, engine.config) {
+            .Some(operation) => out.push(operation),
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn mutation_operations(engine: Engine) -> Vec<Operation> {
+    let out: Vec<Operation> = []
+    let capabilities = kernel.discover_mutations(
+        engine.host, engine.policy, engine.session
+    )
+    for capability in capabilities {
+        match mutation_operation_from(engine.host, capability, engine.config) {
+            .Some(operation) => out.push(operation),
+            .None => {}
+        }
+    }
+    out
+}
+
+// Unified deterministic catalog. A name that appears in both the read and
+// mutation catalogs is ambiguous for a tool caller and is excluded from both.
+pub fn operations(engine: Engine) -> Vec<Operation> {
+    let reads = read_operations(engine)
+    let mutations = mutation_operations(engine)
+    let out: Vec<Operation> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < reads.len() || j < mutations.len() {
+        if i >= reads.len() {
+            out.push(mutations[j].clone())
+            j += 1
+        } else if j >= mutations.len() {
+            out.push(reads[i].clone())
+            i += 1
+        } else {
+            let order = compare_str(reads[i].name.clone(), mutations[j].name.clone())
+            if order == .Less {
+                out.push(reads[i].clone())
+                i += 1
+            } else if order == .Greater {
+                out.push(mutations[j].clone())
+                j += 1
+            } else {
+                i += 1
+                j += 1
+            }
+        }
+    }
+    out
+}
+
+pub fn find_operation(engine: Engine, name: str) -> Option<Operation> {
+    for operation in operations(engine) {
+        if operation.name == name { return .Some(operation.clone()) }
+    }
+    .None
+}
+
+pub fn read_count(engine: Engine) -> u64 {
+    read_operations(engine).len()
+}
+
+pub fn mutation_count(engine: Engine) -> u64 {
+    mutation_operations(engine).len()
+}
+
+// Input schemas use only generic request bounds. Mutations always advertise
+// key, expected_version, idempotency_key, payload and the optional approval
+// token fields; reads advertise only the lookup key.
+
+priv fn key_schema(config: Config) -> std.json.Value {
+    let schema = std.json.object()
+    schema.push("type", v_str("string"))
+    schema.push("minLength", v_u64(1))
+    schema.push("maxLength", v_u64(config.max_key_bytes))
+    std.json.ObjectBuilder.finish(move schema)
+}
+
+priv fn approval_schema() -> std.json.Value {
+    let id = std.json.object()
+    id.push("type", v_str("string"))
+    id.push("minLength", v_u64(1))
+    id.push("maxLength", v_u64(MAX_APPROVAL_ID_BYTES))
+    let operation = std.json.object()
+    operation.push("type", v_str("string"))
+    operation.push("minLength", v_u64(1))
+    operation.push("maxLength", v_u64(MAX_OPERATION_NAME_BYTES))
+    let resource_key = std.json.object()
+    resource_key.push("type", v_str("string"))
+    resource_key.push("minLength", v_u64(1))
+    resource_key.push("maxLength", v_u64(128))
+    let proposed_version = std.json.object()
+    proposed_version.push("type", v_str("integer"))
+    proposed_version.push("minimum", v_u64(1))
+    let actor_ref = std.json.object()
+    actor_ref.push("type", v_str("integer"))
+    actor_ref.push("minimum", v_u64(1))
+    let expires_at = std.json.object()
+    expires_at.push("type", v_str("string"))
+    expires_at.push("minLength", v_u64(1))
+    expires_at.push("maxLength", v_u64(MAX_EXPIRES_AT_BYTES))
+
+    let props = std.json.object()
+    props.push("id", std.json.ObjectBuilder.finish(move id))
+    props.push("operation", std.json.ObjectBuilder.finish(move operation))
+    props.push("resource_key", std.json.ObjectBuilder.finish(move resource_key))
+    props.push("proposed_version", std.json.ObjectBuilder.finish(move proposed_version))
+    props.push("actor_ref", std.json.ObjectBuilder.finish(move actor_ref))
+    props.push("expires_at", std.json.ObjectBuilder.finish(move expires_at))
+
+    let required = v_list([
+        v_str("id"), v_str("operation"), v_str("resource_key"),
+        v_str("proposed_version"), v_str("actor_ref"), v_str("expires_at")
+    ])
+    let schema = std.json.object()
+    schema.push("type", v_str("object"))
+    schema.push("properties", std.json.ObjectBuilder.finish(move props))
+    schema.push("required", required)
+    schema.push("additionalProperties", v_bool(false))
+    std.json.ObjectBuilder.finish(move schema)
+}
+
+priv fn read_schema(config: Config) -> std.json.Value {
+    let props = std.json.object()
+    props.push("key", key_schema(config))
+    let schema = std.json.object()
+    schema.push("type", v_str("object"))
+    schema.push("properties", std.json.ObjectBuilder.finish(move props))
+    schema.push("required", v_list([v_str("key")]))
+    schema.push("additionalProperties", v_bool(false))
+    std.json.ObjectBuilder.finish(move schema)
+}
+
+priv fn mutation_schema(config: Config) -> std.json.Value {
+    let expected = std.json.object()
+    expected.push("type", v_str("integer"))
+    expected.push("minimum", v_u64(1))
+    let idem = std.json.object()
+    idem.push("type", v_str("string"))
+    idem.push("minLength", v_u64(1))
+    idem.push("maxLength", v_u64(MAX_IDEMPOTENCY_KEY_BYTES))
+    let payload = std.json.object()
+    payload.push("type", v_str("string"))
+    payload.push("maxLength", v_u64(config.max_payload_bytes))
+
+    let props = std.json.object()
+    props.push("key", key_schema(config))
+    props.push("expected_version", std.json.ObjectBuilder.finish(move expected))
+    props.push("idempotency_key", std.json.ObjectBuilder.finish(move idem))
+    props.push("payload", std.json.ObjectBuilder.finish(move payload))
+    props.push("approval", approval_schema())
+
+    let required = v_list([
+        v_str("key"), v_str("expected_version"),
+        v_str("idempotency_key"), v_str("payload")
+    ])
+    let schema = std.json.object()
+    schema.push("type", v_str("object"))
+    schema.push("properties", std.json.ObjectBuilder.finish(move props))
+    schema.push("required", required)
+    schema.push("additionalProperties", v_bool(false))
+    std.json.ObjectBuilder.finish(move schema)
+}
+
+priv fn schema_value(operation: Operation, config: Config) -> std.json.Value {
+    match operation.kind {
+        .Read => read_schema(config),
+        .Mutation => mutation_schema(config)
+    }
+}
+
+pub fn input_schema_json(operation: Operation, config: Config) -> str {
+    std.json.encode(schema_value(operation, config))
+}
+
+priv fn annotations_value(kind: Kind) -> std.json.Value {
+    let out = std.json.object()
+    match kind {
+        .Read => {
+            out.push("readOnlyHint", v_bool(true))
+            out.push("destructiveHint", v_bool(false))
+            out.push("idempotentHint", v_bool(true))
+        }
+        .Mutation => {
+            out.push("readOnlyHint", v_bool(false))
+            out.push("destructiveHint", v_bool(true))
+            out.push("idempotentHint", v_bool(true))
+        }
+    }
+    out.push("openWorldHint", v_bool(false))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn tool_value(operation: Operation, config: Config) -> std.json.Value {
+    let description = bounded_text(
+        operation.description, config.max_description_bytes
+    )
+    let tool = std.json.object()
+    tool.push("name", v_str(operation.name))
+    tool.push("description", v_str(description))
+    tool.push("inputSchema", schema_value(operation, config))
+    tool.push("requiredPermission", v_str(operation.required_permission))
+    tool.push("readOnly", v_bool(operation.read_only))
+    tool.push("maxOutputBytes", v_u64(operation.max_output_bytes))
+    tool.push("annotations", annotations_value(operation.kind))
+    std.json.ObjectBuilder.finish(move tool)
+}
+
+pub fn tool_metadata_json(operation: Operation, config: Config) -> str {
+    std.json.encode(tool_value(operation, config))
+}
+
+// Bounded metadata catalog: deterministic order, maximum operation count and a
+// hard byte budget that includes the envelope overhead. The total tool count is
+// never exposed.
+pub fn catalog_json(engine: Engine) -> str {
+    let budget = engine.config.max_metadata_bytes
+    let reserved: u64 = 64
+    let tool_budget = if budget > reserved { budget - reserved } else { 0 }
+    let ops = operations(engine)
+    let tools: Vec<std.json.Value> = []
+    let used: u64 = 0
+    for operation in ops {
+        if tools.len() >= engine.config.max_operations { break }
+        let tool = tool_value(operation, engine.config)
+        let encoded_len = std.json.encode(tool.clone()).len()
+        let addition = if tools.is_empty() { encoded_len } else { encoded_len + 1 }
+        if used + addition > tool_budget { break }
+        tools.push(tool)
+        used += addition
+    }
+    let out = std.json.object()
+    out.push("schema_version", v_u64(TOOL_SCHEMA_VERSION))
+    out.push("tools", v_list(tools))
+    out.push("metadata_bytes", v_u64(used))
+    let encoded = std.json.encode(std.json.ObjectBuilder.finish(move out))
+    if encoded.len() <= budget { return encoded }
+    let empty = std.json.object()
+    empty.push("schema_version", v_u64(TOOL_SCHEMA_VERSION))
+    empty.push("tools", v_list([]))
+    empty.push("metadata_bytes", v_u64(0))
+    std.json.encode(std.json.ObjectBuilder.finish(move empty))
+}
+
+// Public execution helpers. Both paths return only one of two stable envelopes:
+// a success envelope with the documented operation data, or the same coarse
+// unavailable envelope for every refusal, missing record, hidden operation,
+// revoked/stale/foreign session and handler failure.
+
+priv fn normalized_trace(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(value) => {
+            if sdk.validate_traceparent(value) { .Some(value.clone()) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn evidence_id(engine: Engine, scope: str) -> str {
+    let material = "api_engine.evidence.v1|${engine.session.tenant_ref}|${engine.session.actor_ref}|${engine.session.epoch}|$scope"
+    "ev:${sha256_hex(material)}"
+}
+
+priv fn meta_value(engine: Engine, scope: str, trace: Option<str>) -> std.json.Value {
+    let meta = std.json.object()
+    meta.push("evidence_id", v_str(evidence_id(engine, scope)))
+    match trace {
+        .Some(value) => {
+            meta.push("traceparent", v_str(value))
+        }
+        .None => {}
+    }
+    std.json.ObjectBuilder.finish(move meta)
+}
+
+priv fn success_envelope(
+    engine: Engine,
+    request: ExecuteRequest,
+    data: std.json.Value,
+    trace: Option<str>
+) -> str {
+    let scope = "ok:${kind_text(request.kind)}:${request.operation}"
+    let out = std.json.object()
+    out.push("schema_version", v_u64(SCHEMA_VERSION))
+    out.push("status", v_str("ok"))
+    out.push("kind", v_str(kind_text(request.kind)))
+    out.push("operation", v_str(request.operation))
+    out.push("read_only", v_bool(request.kind == .Read))
+    out.push("data", data)
+    out.push("meta", meta_value(engine, scope, trace))
+    std.json.encode(std.json.ObjectBuilder.finish(move out))
+}
+
+priv fn unavailable_envelope(engine: Engine, trace: Option<str>) -> str {
+    let error = std.json.object()
+    error.push("code", v_str("not_found"))
+    error.push("message", v_str("not found"))
+    let out = std.json.object()
+    out.push("schema_version", v_u64(SCHEMA_VERSION))
+    out.push("status", v_str("unavailable"))
+    out.push("error", std.json.ObjectBuilder.finish(move error))
+    out.push("meta", meta_value(engine, "unavailable", trace))
+    std.json.encode(std.json.ObjectBuilder.finish(move out))
+}
+
+priv fn bounded_response(encoded: str, engine: Engine, trace: Option<str>) -> str {
+    if encoded.len() > engine.config.max_output_bytes {
+        return unavailable_envelope(engine, trace)
+    }
+    encoded.clone()
+}
+
+pub fn execute_read(engine: Engine, request: ExecuteRequest) -> str {
+    let trace = normalized_trace(request.traceparent)
+    if !config_valid(engine.config) { return unavailable_envelope(engine, trace) }
+    if request.kind != .Read { return unavailable_envelope(engine, trace) }
+    if !key_valid(request.key, engine.config) {
+        return unavailable_envelope(engine, trace)
+    }
+    let reply = kernel.invoke(
+        engine.host, engine.policy, engine.session,
+        request.operation, request.key
+    )
+    if reply.outcome != .Found { return unavailable_envelope(engine, trace) }
+    let .Some(raw) = reply.data else {
+        return unavailable_envelope(engine, trace)
+    }
+    if raw.len() > engine.config.max_output_bytes {
+        return unavailable_envelope(engine, trace)
+    }
+    let parsed = try std.json.Value.parse(raw)
+    let .Ok(value) = parsed else {
+        return unavailable_envelope(engine, trace)
+    }
+    let encoded = success_envelope(engine, request, value, trace)
+    bounded_response(encoded, engine, trace)
+}
+
+// Audit and outbox hook enforcement: a kernel mutation commit is accepted only
+// when the transaction is structurally valid and both durable hooks succeed.
+// The final commit callback runs last, so a failed audit or outbox obligation
+// leaves the business state uncommitted.
+pub fn enforce_commit(
+    transaction: kernel.MutationCommit,
+    append_audit_val: (kernel.AuditDraft) -> bool,
+    enqueue_outbox_val: (sdk.OutboxEntry) -> bool,
+    commit_val: (kernel.MutationCommit) -> bool
+) -> bool {
+    if !kernel.mutation_commit_valid(transaction) { return false }
+    let audit = transaction.audit.clone()
+    if !kernel.audit_draft_valid(audit) { return false }
+    let outbox = transaction.outbox.clone()
+    if !sdk.outbox_entry_valid(outbox) { return false }
+    if !append_audit_val(audit) { return false }
+    if !enqueue_outbox_val(outbox) { return false }
+    commit_val(transaction)
+}
+
+priv fn binding_operation(host: kernel.Host, capability: str) -> Option<str> {
+    for item in host.installed {
+        if item.binding.mutation is .Some(binding) {
+            if binding.capability == capability &&
+                sdk.mutation_binding_valid(binding) {
+                return .Some(binding.operation.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn execute_mutation(
+    engine: Engine,
+    request: ExecuteRequest,
+    now: std.time.Timestamp,
+    load_record: (u64, str, str) -> Option<sdk.MutationRecord>,
+    find_idempotency: (u64, str, str) -> Option<sdk.IdempotencyRecord>,
+    commit: (kernel.MutationCommit) -> bool,
+    append_audit: (kernel.AuditDraft) -> bool,
+    enqueue_outbox: (sdk.OutboxEntry) -> bool
+) -> str {
+    let trace = normalized_trace(request.traceparent)
+    if !config_valid(engine.config) { return unavailable_envelope(engine, trace) }
+    if request.kind != .Mutation { return unavailable_envelope(engine, trace) }
+    if !key_valid(request.key, engine.config) {
+        return unavailable_envelope(engine, trace)
+    }
+    if request.payload.len() > engine.config.max_payload_bytes ||
+        request.payload.len() > sdk.MAX_MUTATION_PAYLOAD_BYTES {
+        return unavailable_envelope(engine, trace)
+    }
+    let operation_name = match binding_operation(engine.host, request.operation) {
+        .Some(value) => value,
+        .None => ""
+    }
+    let payload_digest = sdk.mutation_payload_digest(request.payload)
+    let mutation_request = sdk.MutationRequest {
+        capability: request.operation.clone(),
+        operation: operation_name,
+        resource_key: request.key.clone(),
+        expected_version: request.expected_version,
+        idempotency_key: request.idempotency_key.clone(),
+        payload: request.payload.clone(),
+        payload_digest,
+        approval: request.approval.clone()
+    }
+    let reply = kernel.invoke_mutation(
+        engine.host, engine.policy, engine.session,
+        mutation_request, now,
+        load_record,
+        find_idempotency,
+        { (transaction: kernel.MutationCommit) -> bool =>
+            enforce_commit(transaction, append_audit, enqueue_outbox, commit) }
+    )
+    if reply.outcome != .Found { return unavailable_envelope(engine, trace) }
+    let .Some(raw) = reply.data else {
+        return unavailable_envelope(engine, trace)
+    }
+    if raw.len() > engine.config.max_output_bytes {
+        return unavailable_envelope(engine, trace)
+    }
+    let parsed = try std.json.Value.parse(raw)
+    let .Ok(value) = parsed else {
+        return unavailable_envelope(engine, trace)
+    }
+    let encoded = success_envelope(engine, request, value, trace)
+    bounded_response(encoded, engine, trace)
+}
+
+pub fn execute(
+    engine: Engine,
+    request: ExecuteRequest,
+    now: std.time.Timestamp,
+    load_record: (u64, str, str) -> Option<sdk.MutationRecord>,
+    find_idempotency: (u64, str, str) -> Option<sdk.IdempotencyRecord>,
+    commit: (kernel.MutationCommit) -> bool,
+    append_audit: (kernel.AuditDraft) -> bool,
+    enqueue_outbox: (sdk.OutboxEntry) -> bool
+) -> str {
+    match request.kind {
+        .Read => execute_read(engine, request),
+        .Mutation => execute_mutation(
+            engine, request, now, load_record, find_idempotency,
+            commit, append_audit, enqueue_outbox
+        )
+    }
+}
+
+// Minimal mirrored transport request adapter. It does not perform transport
+// authentication or origin/TLS policy; the trusted transport supplies the
+// host-resolved session to the Engine and passes only the adapted request here.
+@derive(Eq)
+pub struct TransportRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub body: str
+    pub traceparent: Option<str>
+}
+
+priv fn parse_approval_value(value: std.json.Value, config: Config) -> Option<sdk.ApprovalToken> {
+    if !object_valid(value, [
+        "id", "operation", "resource_key", "proposed_version", "actor_ref", "expires_at"
+    ]) { return .None }
+    let .Some(id_value) = field(value, "id") else { return .None }
+    let .Str { value: id } = id_value else { return .None }
+    if id.is_empty() || id.len() > MAX_APPROVAL_ID_BYTES { return .None }
+    let .Some(operation_value) = field(value, "operation") else { return .None }
+    let .Str { value: operation } = operation_value else { return .None }
+    if !sdk.stable_code_valid(operation) || operation.len() > MAX_OPERATION_NAME_BYTES {
+        return .None
+    }
+    let .Some(key_value) = field(value, "resource_key") else { return .None }
+    let .Str { value: resource_key } = key_value else { return .None }
+    if !key_valid(resource_key, config) { return .None }
+    let .Some(proposed_value) = field(value, "proposed_version") else { return .None }
+    let .Some(proposed_version) = parse_u64_value(proposed_value) else { return .None }
+    if proposed_version == 0 { return .None }
+    let .Some(actor_value) = field(value, "actor_ref") else { return .None }
+    let .Some(actor_ref) = parse_u64_value(actor_value) else { return .None }
+    if actor_ref == 0 { return .None }
+    let .Some(expires_value) = field(value, "expires_at") else { return .None }
+    let .Str { value: expires_at } = expires_value else { return .None }
+    if expires_at.is_empty() || expires_at.len() > MAX_EXPIRES_AT_BYTES { return .None }
+    .Some(sdk.ApprovalToken {
+        id: id.clone(),
+        operation: operation.clone(),
+        resource_key: resource_key.clone(),
+        proposed_version,
+        actor_ref,
+        expires_at: expires_at.clone()
+    })
+}
+
+priv fn parse_transport_mutation_body(
+    engine: Engine, body: str, trace: Option<str>
+) -> Option<ExecuteRequest> {
+    if body.is_empty() || body.len() > engine.config.max_request_bytes { return .None }
+    let parsed = try std.json.Value.parse(body)
+    let .Ok(value) = parsed else { return .None }
+    if !object_valid(value.clone(), [
+        "capability", "key", "expected_version", "idempotency_key", "payload", "approval"
+    ]) { return .None }
+    let .Some(cap_value) = field(value.clone(), "capability") else { return .None }
+    let .Str { value: capability } = cap_value else { return .None }
+    if !sdk.stable_code_valid(capability) ||
+        capability.len() > MAX_OPERATION_NAME_BYTES { return .None }
+    let .Some(key_value) = field(value.clone(), "key") else { return .None }
+    let .Str { value: key } = key_value else { return .None }
+    if !key_valid(key, engine.config) { return .None }
+    let .Some(version_value) = field(value.clone(), "expected_version") else { return .None }
+    let .Some(expected_version) = parse_u64_value(version_value) else { return .None }
+    let .Some(idem_value) = field(value.clone(), "idempotency_key") else { return .None }
+    let .Str { value: idempotency_key } = idem_value else { return .None }
+    if idempotency_key.len() > MAX_IDEMPOTENCY_KEY_BYTES { return .None }
+    let .Some(payload_value) = field(value.clone(), "payload") else { return .None }
+    let .Str { value: payload } = payload_value else { return .None }
+    if payload.len() > engine.config.max_payload_bytes { return .None }
+    let approval: Option<sdk.ApprovalToken> = match field(value.clone(), "approval") {
+        .Some(raw) => match parse_approval_value(raw, engine.config) {
+            .Some(token) => .Some(token),
+            .None => { return .None }
+        },
+        .None => .None
+    }
+    .Some(ExecuteRequest {
+        kind: .Mutation,
+        operation: capability.clone(),
+        key: key.clone(),
+        expected_version,
+        idempotency_key: idempotency_key.clone(),
+        payload: payload.clone(),
+        approval,
+        traceparent: trace.clone()
+    })
+}
+
+pub fn adapt_transport_request(
+    engine: Engine, request: TransportRequest
+) -> Option<ExecuteRequest> {
+    let trace = normalized_trace(request.traceparent)
+    if request.method == "GET" && request.path.starts_with("/v1/capabilities/") {
+        if request.body.len() > 0 { return .None }
+        let prefix = "/v1/capabilities/"
+        if request.path.len() <= prefix.len() { return .None }
+        let capability = request.path[prefix.len()..request.path.len()].clone()
+        if capability.contains("/") || !sdk.stable_code_valid(capability) ||
+            capability.len() > MAX_OPERATION_NAME_BYTES { return .None }
+        if !request.query.starts_with("key=") { return .None }
+        let key = request.query[4..request.query.len()].clone()
+        if key.contains("&") || !key_valid(key, engine.config) { return .None }
+        return .Some(ExecuteRequest {
+            kind: .Read,
+            operation: capability,
+            key,
+            expected_version: 0,
+            idempotency_key: "",
+            payload: "",
+            approval: .None,
+            traceparent: trace
+        })
+    }
+    if request.method == "POST" && request.path == "/v1/mutations" {
+        if request.query.len() > 0 { return .None }
+        return parse_transport_mutation_body(engine, request.body, trace)
+    }
+    .None
+}
+
+// Minimal MCP-style JSON-RPC tools/call adapter. It validates the JSON-RPC
+// envelope and tool arguments against the engine's advertised operation kind,
+// rejects authority fields and returns None for malformed input. Unknown or
+// hidden tool names still adapt into a request so execute returns the same
+// indistinguishable unavailable envelope.
+pub fn adapt_mcp_tool_call(engine: Engine, encoded: str) -> Option<ExecuteRequest> {
+    if encoded.len() > engine.config.max_request_bytes { return .None }
+    let parsed = try std.json.Value.parse(encoded)
+    let .Ok(request) = parsed else { return .None }
+    if !object_valid(request.clone(), ["jsonrpc", "id", "method", "params"]) {
+        return .None
+    }
+    let .Some(version_value) = field(request.clone(), "jsonrpc") else { return .None }
+    let .Str { value: version } = version_value else { return .None }
+    if version != "2.0" { return .None }
+    let .Some(id_value) = field(request.clone(), "id") else { return .None }
+    if !valid_id(id_value) { return .None }
+    let .Some(method_value) = field(request.clone(), "method") else { return .None }
+    let .Str { value: method } = method_value else { return .None }
+    if method != "tools/call" { return .None }
+    let params = match field(request.clone(), "params") {
+        .Some(value) => value,
+        .None => empty_object()
+    }
+    if !object_valid(params, ["name", "arguments"]) { return .None }
+    let .Some(name_value) = field(params, "name") else { return .None }
+    let .Str { value: tool } = name_value else { return .None }
+    if !sdk.stable_code_valid(tool) || tool.len() > MAX_OPERATION_NAME_BYTES {
+        return .None
+    }
+    let arguments = match field(params, "arguments") {
+        .Some(value) => value,
+        .None => empty_object()
+    }
+    let known = find_operation(engine, tool)
+    let mutation_args = field(arguments, "expected_version").is_some() ||
+        field(arguments, "idempotency_key").is_some() ||
+        field(arguments, "payload").is_some() ||
+        field(arguments, "approval").is_some()
+    let is_mutation = match known {
+        .Some(operation) => operation.kind == .Mutation,
+        .None => mutation_args
+    }
+    if !is_mutation {
+        if !object_valid(arguments, ["key"]) { return .None }
+        let .Some(key_value) = field(arguments, "key") else { return .None }
+        let .Str { value: key } = key_value else { return .None }
+        if !key_valid(key, engine.config) { return .None }
+        return .Some(ExecuteRequest {
+            kind: .Read,
+            operation: tool.clone(),
+            key: key.clone(),
+            expected_version: 0,
+            idempotency_key: "",
+            payload: "",
+            approval: .None,
+            traceparent: .None
+        })
+    }
+    if !object_valid(arguments, [
+        "key", "expected_version", "idempotency_key", "payload", "approval"
+    ]) { return .None }
+    let .Some(key_value) = field(arguments, "key") else { return .None }
+    let .Str { value: key } = key_value else { return .None }
+    if !key_valid(key, engine.config) { return .None }
+    let expected_version: u64 = match field(arguments, "expected_version") {
+        .Some(value) => match parse_u64_value(value) {
+            .Some(number) => number,
+            .None => { return .None }
+        },
+        .None => 0
+    }
+    let idempotency_key: str = match field(arguments, "idempotency_key") {
+        .Some(value) => match value {
+            .Str { value: text } => {
+                if text.len() > MAX_IDEMPOTENCY_KEY_BYTES { return .None }
+                text.clone()
+            }
+            _ => { return .None }
+        },
+        .None => ""
+    }
+    let payload: str = match field(arguments, "payload") {
+        .Some(value) => match value {
+            .Str { value: text } => {
+                if text.len() > engine.config.max_payload_bytes { return .None }
+                text.clone()
+            }
+            _ => { return .None }
+        },
+        .None => ""
+    }
+    let approval: Option<sdk.ApprovalToken> = match field(arguments, "approval") {
+        .Some(value) => match parse_approval_value(value, engine.config) {
+            .Some(token) => .Some(token),
+            .None => { return .None }
+        },
+        .None => .None
+    }
+    .Some(ExecuteRequest {
+        kind: .Mutation,
+        operation: tool.clone(),
+        key: key.clone(),
+        expected_version,
+        idempotency_key,
+        payload,
+        approval,
+        traceparent: .None
+    })
+}

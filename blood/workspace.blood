@@ -1,4 +1,4 @@
 Workspace {
-    members: ["sdk", "kernel", "manifest", "providers", "collector", "assistant", "identity", "audit_store", "alerts", "bundle", "diagnostics", "viewer", "state_store", "storage", "host", "asset_host", "outbox", "transport", "mcp_gateway", "plugins/*", "app"]
+    members: ["sdk", "kernel", "manifest", "providers", "collector", "assistant", "identity", "audit_store", "alerts", "bundle", "diagnostics", "viewer", "state_store", "storage", "host", "asset_host", "outbox", "transport", "mcp_gateway", "api_engine", "plugins/*", "app"]
     toolchain: "0.0.23"
 }
