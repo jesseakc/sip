@@ -1,0 +1,421 @@
+namespace schedules
+
+// Synthetic native tests for schedule validation, bounded UTC due calculation,
+// deduplicated tick proposals, pause/resume and tenant isolation.
+
+priv fn sched(
+    id: str,
+    asset_id: str,
+    cadence: str,
+    next_due_at: str,
+    enabled: bool
+) -> Schedule {
+    Schedule {
+        id: id.clone(), asset_id: asset_id.clone(),
+        name: "Synthetic pump service", cadence: cadence.clone(), timezone: "UTC",
+        next_due_at: next_due_at.clone(), enabled, last_completed_at: .None,
+        paused_at: .None
+    }
+}
+
+priv fn base() -> Schedule {
+    sched("S1", "A1", "0 8 * * 1", "2026-01-05T08:00:00Z", true)
+}
+
+priv fn rejected(result: Result<(), ScheduleError>, expected: ScheduleError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn decode_detail(raw: str) -> Option<Detail> {
+    let decoded = try std.json.decode<Detail>(raw)
+    let .Ok(detail) = decoded else { return .None }
+    .Some(detail)
+}
+
+priv fn with_cadence(cadence: str) -> Schedule {
+    let s = base()
+    Schedule {
+        id: s.id.clone(), asset_id: s.asset_id.clone(), name: s.name.clone(),
+        cadence: cadence.clone(), timezone: s.timezone.clone(), next_due_at: s.next_due_at.clone(),
+        enabled: s.enabled, last_completed_at: s.last_completed_at.clone(),
+        paused_at: s.paused_at.clone()
+    }
+}
+
+priv fn with_next(schedule: Schedule, next_due_at: str) -> Schedule {
+    Schedule {
+        id: schedule.id.clone(), asset_id: schedule.asset_id.clone(),
+        name: schedule.name.clone(), cadence: schedule.cadence.clone(),
+        timezone: schedule.timezone.clone(), next_due_at: next_due_at.clone(),
+        enabled: schedule.enabled, last_completed_at: schedule.last_completed_at.clone(),
+        paused_at: schedule.paused_at.clone()
+    }
+}
+
+priv fn schedule_error(result: Result<Schedule, ScheduleError>, expected: ScheduleError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn proposal_error(
+    result: Result<Vec<Proposal>, ScheduleError>,
+    expected: ScheduleError
+) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn paused_schedule(schedule: Schedule, at_utc: str) -> Schedule {
+    let .Ok(value) = pause(schedule, at_utc) else {
+        assert false
+        return base()
+    }
+    value
+}
+
+test "schedules binding passes sdk conformance and matches manifest" {
+    let binding = binding()
+    let report = sdk.check_conformance(binding)
+    assert report.failed.is_empty()
+    assert report.passed.len() == 12
+    let expected = binding.expected
+    assert expected.id == "sip-schedules"
+    assert expected.version == "0.1.0"
+    assert expected.sip_version == "0.1.0"
+    assert expected.plugin_type == "functional"
+    assert !expected.enabled_by_default
+    assert expected.permissions == ["schedule:read"]
+    assert expected.capabilities == ["sip_schedules_get"]
+    assert expected.dependencies.is_empty()
+    assert sdk.plugin_descriptor_valid(expected)
+}
+
+test "synthetic fixtures keep tenancy isolated and expose schedule JSON shape" {
+    let lookup = binding().lookup
+    let .Some(north_raw) = lookup("north", "S1") else { assert false; return }
+    assert north_raw.starts_with("{\"data\":{\"id\":\"S1\"")
+    assert north_raw.contains("\"asset_id\":\"A1\"")
+    assert north_raw.contains("\"name\":\"North pump weekly service\"")
+    assert north_raw.contains("\"cadence\":\"0 8 * * 1\"")
+    assert north_raw.contains("\"timezone\":\"UTC\"")
+    assert north_raw.contains("\"next_due_at\":\"2026-01-05T08:00:00Z\"")
+    assert north_raw.contains("\"enabled\":true")
+    assert north_raw.contains("\"last_completed_at\":\"2025-12-29T08:12:00Z\"")
+    assert north_raw.contains("\"paused_at\":null")
+    let .Some(north_detail) = decode_detail(north_raw) else { assert false; return }
+    assert north_detail.data.id == "S1"
+    assert north_detail.data.asset_id == "A1"
+    assert north_detail.data.timezone == "UTC"
+    assert north_detail.data.enabled
+    assert north_detail.data.paused_at.is_none()
+    assert north_detail.data.last_completed_at.is_some()
+
+    let .Some(south_raw) = lookup("south", "S1") else { assert false; return }
+    let .Some(south_detail) = decode_detail(south_raw) else { assert false; return }
+    assert south_detail.data.id == "S1"
+    assert south_detail.data.asset_id == "A1"
+    assert south_detail.data.name == "South fan monthly service"
+    assert south_detail.data.name != north_detail.data.name
+    assert south_detail.data.next_due_at == "2026-02-01T06:00:00Z"
+
+    let .Some(north_disabled) = fixture("north", "S2") else { assert false; return }
+    assert !north_disabled.enabled
+    let .Some(south_paused) = fixture("south", "S2") else { assert false; return }
+    assert south_paused.enabled && south_paused.paused_at.is_some()
+
+    assert lookup("north", "S9").is_none()
+    assert lookup("south", "S9").is_none()
+    assert lookup("north", "").is_none()
+    assert lookup("east", "S1").is_none()
+    assert lookup("unknown", "S1").is_none()
+    assert fixture("north", "S1").is_some()
+    let orgs: Vec<str> = ["north", "south"]
+    let keys: Vec<str> = ["S1", "S2"]
+    for org in orgs {
+        for key in keys {
+            let .Some(value) = fixture(org, key) else { assert false; continue }
+            assert schedule_valid(value)
+        }
+    }
+}
+
+test "schedule validation rejects malformed ids, names, rules, zones and times" {
+    assert schedule_valid(base())
+    assert rejected(validate_schedule(with_cadence("")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("every:0m")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("every:015m")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("every:15x")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("every:15")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("every:999999h")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("every:367d")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("60 * * * *")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("* 24 * * *")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("* * 0 * *")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("* * * 13 *")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("* * * * 8")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("* * * *")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("*/0 * * * *")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("0-60 * * * *")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("5-1 * * * *")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence(" 0 8 * * 1")), .InvalidCadence)
+    assert rejected(validate_schedule(with_cadence("0  8 * * 1")), .InvalidCadence)
+    let long_rule = "0 8 * * 1                                                                  "
+    assert rejected(validate_schedule(with_cadence(long_rule)), .InvalidCadence)
+    let many_items = "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 * * * *"
+    assert rejected(validate_schedule(with_cadence(many_items)), .InvalidCadence)
+
+    let bad_id = sched("", "A1", "every:15m", "2026-01-01T00:00:00Z", true)
+    assert rejected(validate_schedule(bad_id), .InvalidId)
+    let space_id = sched("S 1", "A1", "every:15m", "2026-01-01T00:00:00Z", true)
+    assert rejected(validate_schedule(space_id), .InvalidId)
+    let long_id = sched("SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS",
+        "A1", "every:15m", "2026-01-01T00:00:00Z", true)
+    assert rejected(validate_schedule(long_id), .InvalidId)
+    let bad_asset = sched("S1", "", "every:15m", "2026-01-01T00:00:00Z", true)
+    assert rejected(validate_schedule(bad_asset), .InvalidAssetId)
+
+    let bad_name = base()
+    bad_name.name = ""
+    assert rejected(validate_schedule(bad_name), .InvalidName)
+    let spaced_name = base()
+    spaced_name.name = " padded"
+    assert rejected(validate_schedule(spaced_name), .InvalidName)
+    let newline_name = base()
+    newline_name.name = "line\nbreak"
+    assert rejected(validate_schedule(newline_name), .InvalidName)
+
+    let bad_zone = base()
+    bad_zone.timezone = "America/New_York"
+    assert rejected(validate_schedule(bad_zone), .InvalidTimezone)
+    let bad_due = with_next(base(), "2026-01-05T08:00:00+00:00")
+    assert rejected(validate_schedule(bad_due), .InvalidTimestamp)
+    assert rejected(
+        validate_schedule(with_next(base(), "2026-01-05T08:00:00.000Z")),
+        .InvalidTimestamp)
+    assert rejected(
+        validate_schedule(with_next(base(), "not-a-time")), .InvalidTimestamp)
+    assert rejected(
+        validate_schedule(with_next(base(), "1999-12-31T23:59:59Z")),
+        .InvalidTimestamp)
+    let bad_completed = base()
+    bad_completed.last_completed_at = .Some("bad")
+    assert rejected(validate_schedule(bad_completed), .InvalidTimestamp)
+    let bad_paused = base()
+    bad_paused.paused_at = .Some("2026-01-01T00:00:00+00:00")
+    assert rejected(validate_schedule(bad_paused), .InvalidTimestamp)
+
+    assert error_code(.InvalidCadence) == "invalid_cadence"
+    assert error_code(.InvalidOrganization) == "invalid_organization"
+    assert error_code(.AlreadyPaused) == "already_paused"
+    assert error_code(.NotPaused) == "not_paused"
+}
+
+test "UTC next due computes deterministic interval and calendar rules" {
+    assert next_due("every:15m", "2026-01-01T00:00:00Z") ==
+        .Some("2026-01-01T00:15:00Z")
+    assert next_due("every:15m", "2026-01-01T00:07:30Z") ==
+        .Some("2026-01-01T00:22:30Z")
+    assert next_due("every:6h", "2026-01-01T07:30:00Z") ==
+        .Some("2026-01-01T13:30:00Z")
+    assert next_due("every:2d", "2026-01-01T00:00:00Z") ==
+        .Some("2026-01-03T00:00:00Z")
+    assert next_due("every:90d", "2026-03-01T00:00:00Z") ==
+        .Some("2026-05-30T00:00:00Z")
+    assert next_due("every:30s", "2026-01-01T00:00:29Z") ==
+        .Some("2026-01-01T00:00:59Z")
+    assert next_due("every:15m", "not-a-time").is_none()
+    assert next_due("every:15m", "1999-12-31T23:59:59Z").is_none()
+    assert next_due("every:15m", "2100-01-01T00:00:00Z").is_none()
+
+    assert next_due("0 8 * * 1", "2026-01-01T00:00:00Z") ==
+        .Some("2026-01-05T08:00:00Z")
+    assert next_due("0 8 * * 1", "2026-01-05T08:00:00Z") ==
+        .Some("2026-01-12T08:00:00Z")
+    assert next_due("0 8 * * 1", "2026-01-05T07:59:59Z") ==
+        .Some("2026-01-05T08:00:00Z")
+    assert next_due("0 6 1 * *", "2026-01-15T12:00:00Z") ==
+        .Some("2026-02-01T06:00:00Z")
+    assert next_due("0 0 1 1 *", "2026-01-01T00:00:00Z") ==
+        .Some("2027-01-01T00:00:00Z")
+    assert next_due("0 0 29 2 *", "2026-01-01T00:00:00Z") ==
+        .Some("2028-02-29T00:00:00Z")
+    assert next_due("*/15 9-10 * * 1-5", "2026-01-02T09:50:00Z") ==
+        .Some("2026-01-02T10:00:00Z")
+    assert next_due("*/15 9-10 * * 1-5", "2026-01-02T10:45:00Z") ==
+        .Some("2026-01-05T09:00:00Z")
+    assert next_due("1-5/2 * * * *", "2026-01-01T00:00:00Z") ==
+        .Some("2026-01-01T00:01:00Z")
+    assert next_due("1-5/2 * * * *", "2026-01-01T00:01:00Z") ==
+        .Some("2026-01-01T00:03:00Z")
+    assert next_due("0 0 13 * 5", "2026-01-01T00:00:00Z") ==
+        .Some("2026-01-02T00:00:00Z")
+    assert next_due("0 0 * * 7", "2026-01-01T00:00:00Z") ==
+        .Some("2026-01-04T00:00:00Z")
+    assert next_due("0 0 31 2 *", "2026-01-01T00:00:00Z").is_none()
+    assert next_due("60 * * * *", "2026-01-01T00:00:00Z").is_none()
+    assert next_due("0 8 * *", "2026-01-01T00:00:00Z").is_none()
+}
+
+test "tick emits one proposal per schedule due window and skips disabled or paused" {
+    let now = "2026-01-05T08:00:00Z"
+    let .Ok(first) = tick("north", [base()], now, []) else {
+        assert false
+        return
+    }
+    assert first.len() == 1
+    assert first[0].organization == "north"
+    assert first[0].schedule_id == "S1"
+    assert first[0].asset_id == "A1"
+    assert first[0].due_at == "2026-01-05T08:00:00Z"
+    assert first[0].dedup_key == "north|S1|2026-01-05T08:00:00Z"
+    assert first[0].dedup_key == dedup_key("north", "S1", "2026-01-05T08:00:00Z")
+
+    let .Ok(early) = tick("north", [base()], "2026-01-05T07:59:59Z", []) else {
+        assert false
+        return
+    }
+    assert early.is_empty()
+
+    let existing: Vec<str> = [first[0].dedup_key.clone()]
+    let .Ok(replay) = tick("north", [base()], now, existing) else {
+        assert false
+        return
+    }
+    assert replay.is_empty()
+
+    let .Ok(overlap) = tick("north", [base(), base()], now, []) else {
+        assert false
+        return
+    }
+    assert overlap.len() == 1
+
+    let other = sched("S2", "A1", "every:15m", "2026-01-05T08:00:00Z", true)
+    let .Ok(per_schedule) = tick("north", [base(), other], now, existing) else {
+        assert false
+        return
+    }
+    assert per_schedule.len() == 1
+    assert per_schedule[0].schedule_id == "S2"
+
+    let disabled = sched("S3", "A1", "every:15m", "2026-01-05T08:00:00Z", false)
+    let paused = paused_schedule(
+        sched("S4", "A1", "every:15m", "2026-01-05T08:00:00Z", true),
+        "2026-01-04T00:00:00Z")
+    let .Ok(skipped) = tick("north", [disabled, paused], now, []) else {
+        assert false
+        return
+    }
+    assert skipped.is_empty()
+
+    let .Ok(advanced) = advance(base()) else { assert false; return }
+    assert advanced.next_due_at == "2026-01-12T08:00:00Z"
+    let .Ok(second) = tick("north", [advanced], "2026-01-12T08:00:00Z", existing) else {
+        assert false
+        return
+    }
+    assert second.len() == 1
+    assert second[0].dedup_key == "north|S1|2026-01-12T08:00:00Z"
+    assert second[0].dedup_key != first[0].dedup_key
+}
+
+test "pause and resume are pure, bounded and skip missed windows" {
+    let paused = paused_schedule(base(), "2026-01-02T00:00:00Z")
+    assert paused.paused_at == .Some("2026-01-02T00:00:00Z")
+    assert schedule_error(pause(paused, "2026-01-03T00:00:00Z"), .AlreadyPaused)
+
+    let .Ok(kept) = resume(paused, "2026-01-03T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert kept.paused_at.is_none()
+    assert kept.next_due_at == "2026-01-05T08:00:00Z"
+
+    let interval = sched("S5", "A1", "every:15m", "2026-01-01T00:00:00Z", true)
+    let paused_interval = paused_schedule(interval, "2026-01-01T00:01:00Z")
+    let .Ok(resumed_interval) = resume(paused_interval, "2026-01-01T00:37:00Z") else {
+        assert false
+        return
+    }
+    assert resumed_interval.next_due_at == "2026-01-01T00:45:00Z"
+    assert resumed_interval.paused_at.is_none()
+
+    let paused_cron = paused_schedule(base(), "2026-01-06T00:00:00Z")
+    let .Ok(resumed_cron) = resume(paused_cron, "2026-01-20T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert resumed_cron.next_due_at == "2026-01-26T08:00:00Z"
+
+    let not_paused = resume(base(), "2026-01-02T00:00:00Z")
+    assert schedule_error(not_paused, .NotPaused)
+    let bad_pause = pause(base(), "2026-01-02T00:00:00+00:00")
+    assert schedule_error(bad_pause, .InvalidTimestamp)
+    let bad_resume = resume(paused, "2026-01-02T00:00:00+00:00")
+    assert schedule_error(bad_resume, .InvalidTimestamp)
+}
+
+test "tenant isolation and tick input validation fail closed" {
+    let .Some(north_s1) = fixture("north", "S1") else { assert false; return }
+    let .Some(south_s1) = fixture("south", "S1") else { assert false; return }
+    let due_south = with_next(south_s1, "2026-02-01T06:00:00Z")
+    let now = "2026-02-01T06:00:00Z"
+
+    let .Ok(north_tick) = tick("north", [north_s1.clone()], "2026-01-05T08:00:00Z", []) else {
+        assert false
+        return
+    }
+    let .Ok(south_tick) = tick(
+        "south", [south_s1.clone()], now, [north_tick[0].dedup_key.clone()])
+    else {
+        assert false
+        return
+    }
+    assert north_tick.len() == 1 && south_tick.len() == 1
+    assert north_tick[0].organization == "north"
+    assert south_tick[0].organization == "south"
+    assert north_tick[0].dedup_key != south_tick[0].dedup_key
+    assert north_tick[0].name != south_tick[0].name
+
+    let .Ok(dup_tenant) = tick("south", [south_s1.clone()], "2026-02-01T06:00:00Z",
+        [north_tick[0].dedup_key.clone()]) else {
+        assert false
+        return
+    }
+    assert dup_tenant.len() == 1
+    assert dup_tenant[0].dedup_key == "south|S1|2026-02-01T06:00:00Z"
+    assert proposal_error(tick("east;drop", [north_s1.clone()], now, []),
+        .InvalidOrganization)
+    assert proposal_error(tick("", [north_s1.clone()], now, []), .InvalidOrganization)
+    assert proposal_error(tick("north east", [north_s1.clone()], now, []),
+        .InvalidOrganization)
+
+    assert proposal_error(
+        tick("north", [north_s1.clone()], "2026-01-05T08:00:00+00:00", []),
+        .InvalidTimestamp)
+    assert proposal_error(
+        tick("north", [north_s1.clone()], "1999-12-31T23:59:59Z", []),
+        .InvalidTimestamp)
+    let bad_schedule = sched("S1", "A1", "bad rule", "2026-01-05T08:00:00Z", true)
+    assert proposal_error(
+        tick("north", [bad_schedule], "2026-01-05T08:00:00Z", []), .InvalidCadence)
+
+    let too_many: Vec<Schedule> = []
+    for _ in 0..257 {
+        too_many.push(north_s1.clone())
+    }
+    assert proposal_error(
+        tick("north", too_many, "2026-01-05T08:00:00Z", []), .TooMany)
+    let too_many_keys: Vec<str> = []
+    for _ in 0..1025 {
+        too_many_keys.push(dedup_key("north", "S1", due_south.next_due_at))
+    }
+    assert proposal_error(
+        tick("north", [north_s1], "2026-01-05T08:00:00Z", too_many_keys), .TooMany)
+}
