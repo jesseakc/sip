@@ -1,0 +1,1459 @@
+namespace transport
+
+// Versioned HTTP/JSON transport adapter core over the shared host dispatcher.
+//
+// This package has no network dependency. `Gateway.handle` is a deterministic
+// Request -> Response handler over kernel dispatch and a replaceable identity
+// callback. `Loopback` is a synthetic adapter that turns a wire-shaped request
+// into a Request without opening a socket. See TRANSPORT.md for the contract,
+// refusal semantics and limitations.
+
+priv const MAX_ORIGIN_LEN: u64 = 128
+priv const MAX_TOKEN_LEN: u64 = 512
+priv const MAX_KEY_LEN: u64 = 256
+priv const MAX_CAPABILITY_LEN: u64 = 64
+priv const MAX_REQUEST_ID_LEN: u64 = 64
+priv const MAX_QUERY_VALUE_LEN: u64 = 1024
+priv const MAX_QUERY_PAIRS: u64 = 8
+priv const MAX_ATOM_LEN: u64 = 64
+
+@derive(Copy, Eq)
+pub enum Method { Get, Post, Options }
+
+pub fn method_text(method: Method) -> str {
+    match method {
+        .Get => "GET",
+        .Post => "POST",
+        .Options => "OPTIONS"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Environment { Development, Test, Production }
+
+pub fn environment_text(environment: Environment) -> str {
+    match environment {
+        .Development => "development",
+        .Test => "test",
+        .Production => "production"
+    }
+}
+
+pub struct Config {
+    pub environment: Environment
+    pub require_https: bool
+    pub allowed_origins: Vec<str>
+    pub trusted_proxies: Vec<str>
+    pub bootstrap_mode: bool
+    pub test_mode: bool
+    pub max_body_bytes: u64
+    pub max_header_count: u64
+    pub max_header_bytes: u64
+    pub max_target_bytes: u64
+    pub max_response_bytes: u64
+    pub max_page_size: u64
+    pub max_cursor_len: u64
+    pub rate_limit_window_ms: u64
+    pub rate_limit_actor: u64
+    pub rate_limit_tenant: u64
+    pub max_rate_buckets: u64
+    pub max_log_entries: u64
+}
+
+pub fn default_config() -> Config {
+    Config {
+        environment: .Development,
+        require_https: true,
+        allowed_origins: ["https://console.sip.example"],
+        trusted_proxies: ["10.0.0.9"],
+        bootstrap_mode: false,
+        test_mode: false,
+        max_body_bytes: 65536,
+        max_header_count: 32,
+        max_header_bytes: 8192,
+        max_target_bytes: 2048,
+        max_response_bytes: 65536,
+        max_page_size: 50,
+        max_cursor_len: 64,
+        rate_limit_window_ms: 60000,
+        rate_limit_actor: 60,
+        rate_limit_tenant: 120,
+        max_rate_buckets: 256,
+        max_log_entries: 128
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn safe_atom(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 33 || b > 126 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn origin_valid(origin: str, require_https: bool) -> bool {
+    if origin.is_empty() || origin.len() > MAX_ORIGIN_LEN { return false }
+    if origin.contains("*") { return false }
+    let rest = if origin.starts_with("https://") {
+        origin[8..origin.len()].clone()
+    } else if !require_https && origin.starts_with("http://") {
+        origin[7..origin.len()].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < 33 || b > 126 || b == 127 { return false }
+        if b == 47 || b == 63 || b == 35 || b == 64 || b == 42 || b == 92 || b == 44 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn config_valid(config: Config) -> bool {
+    if config.allowed_origins.is_empty() { return false }
+    let seen_origins: Vec<str> = []
+    for origin in config.allowed_origins {
+        if !origin_valid(origin, config.require_https) { return false }
+        if seen_origins.contains(origin) { return false }
+        seen_origins.push(origin.clone())
+    }
+    let seen_proxies: Vec<str> = []
+    for proxy in config.trusted_proxies {
+        if !safe_atom(proxy, MAX_ATOM_LEN) { return false }
+        if seen_proxies.contains(proxy) { return false }
+        seen_proxies.push(proxy.clone())
+    }
+    if config.environment == .Production {
+        if !config.require_https { return false }
+        if config.bootstrap_mode || config.test_mode { return false }
+        for origin in config.allowed_origins {
+            if !origin.starts_with("https://") { return false }
+        }
+    }
+    config.max_body_bytes >= 1 && config.max_body_bytes <= 1048576 &&
+        config.max_header_count >= 1 && config.max_header_count <= 128 &&
+        config.max_header_bytes >= 16 && config.max_header_bytes <= 65536 &&
+        config.max_target_bytes >= 16 && config.max_target_bytes <= 8192 &&
+        config.max_response_bytes >= 16 && config.max_response_bytes <= 1048576 &&
+        config.max_page_size >= 1 && config.max_page_size <= 100 &&
+        config.max_cursor_len >= 8 && config.max_cursor_len <= 128 &&
+        config.rate_limit_window_ms >= 1 && config.rate_limit_window_ms <= 3600000 &&
+        config.rate_limit_actor >= 1 && config.rate_limit_actor <= 100000 &&
+        config.rate_limit_tenant >= 1 && config.rate_limit_tenant <= 100000 &&
+        config.max_rate_buckets >= 1 && config.max_rate_buckets <= 4096 &&
+        config.max_log_entries >= 1 && config.max_log_entries <= 1024
+}
+
+@derive(Eq)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub struct Request {
+    pub method: Method
+    pub path: str
+    pub query: str
+    pub headers: Vec<Header>
+    pub body: str
+    pub request_id: str
+    pub traceparent: Option<str>
+    pub origin: str
+    // Server-side transport facts. Never populate these from path, query,
+    // body or ordinary caller headers outside the trusted adapter boundary.
+    pub remote: str
+    pub tls: bool
+    pub forwarded_proto: str
+    pub received_at_ms: u64
+}
+
+pub struct Response {
+    pub status: u64
+    pub headers: Vec<Header>
+    pub body: str
+    pub request_id: str
+    pub traceparent: Option<str>
+}
+
+@derive(Eq)
+pub enum Route {
+    Health,
+    Capabilities,
+    Capability { capability: str },
+    Mutation,
+    Invalid,
+    NotFound
+}
+
+@derive(Eq)
+pub struct AuthInput {
+    pub token: str
+    pub origin: str
+    pub remote: str
+    pub tls: bool
+    pub forwarded_proto: str
+    pub request_id: str
+    pub traceparent: Option<str>
+}
+
+pub enum AuthResult {
+    Authenticated { session: kernel.Session },
+    Denied
+}
+
+// Replaceable identity callback boundary. All authentication decisions go
+// through `verify`; the optional directory state is passed to the callback and
+// can be ignored by a deployment-specific authenticator.
+pub struct IdentityBinding {
+    pub directory: identity.Directory
+    pub verify: fn(AuthInput, identity.Directory) -> AuthResult
+}
+
+priv fn identity_verify(input: AuthInput, directory: identity.Directory) -> AuthResult {
+    let request = identity.Request {
+        token: input.token.clone(),
+        origin: input.origin.clone(),
+        peer: input.remote.clone(),
+        forwarded_proto: input.forwarded_proto.clone()
+    }
+    match identity.resolve_access(directory, request) {
+        .Some(session) => .Authenticated { session },
+        .None => .Denied
+    }
+}
+
+pub fn default_identity(directory: identity.Directory) -> IdentityBinding {
+    IdentityBinding { directory: directory.clone(), verify: identity_verify }
+}
+
+pub struct MutationContext {
+    pub session: kernel.Session
+    pub capability: str
+    pub key: str
+    pub expected_version: u64
+    pub idempotency_key: str
+    pub payload: str
+    pub request_id: str
+    pub traceparent: Option<str>
+}
+
+@derive(Copy)
+pub enum MutationOutcome {
+    Applied { revision: u64 },
+    Conflict,
+    InvalidInput,
+    Unavailable
+}
+
+@derive(Copy)
+pub struct MutationBinding {
+    pub apply: fn(MutationContext) -> MutationOutcome
+}
+
+@derive(Eq, std.Json)
+pub struct LogEntry {
+    pub request_id: str
+    pub route: str
+    pub method: str
+    pub status: u64
+    pub code: str
+    pub tenant_ref: u64
+    pub actor_ref: u64
+    pub traceparent: Option<str>
+}
+
+@derive(Copy)
+priv struct RateBucket {
+    tenant_ref: u64
+    actor_ref: u64
+    window_start_ms: u64
+    count: u64
+    last_seen_ms: u64
+}
+
+pub struct Gateway {
+    pub config: Config
+    pub host: kernel.Host
+    pub policies: Vec<kernel.Policy>
+    pub identity: IdentityBinding
+    pub mutation: Option<MutationBinding>
+    logs: Vec<LogEntry>
+    rate_buckets: Vec<RateBucket>
+    request_seq: u64
+}
+
+pub fn new(
+    config: Config,
+    host: kernel.Host,
+    policies: Vec<kernel.Policy>,
+    identity: IdentityBinding,
+    mutation: Option<MutationBinding>
+) -> Option<Gateway> {
+    if !config_valid(config) { return .None }
+    let seen: Vec<str> = []
+    for policy in policies {
+        if policy.organization.trim().is_empty() { return .None }
+        if seen.contains(policy.organization) { return .None }
+        seen.push(policy.organization.clone())
+    }
+    .Some(Gateway {
+        config: config.clone(),
+        host: host.clone(),
+        policies: policies.clone(),
+        identity: identity.clone(),
+        mutation,
+        logs: [],
+        rate_buckets: [],
+        request_seq: 0
+    })
+}
+
+pub fn Gateway.logs(gateway: Gateway) -> Vec<LogEntry> {
+    gateway.logs.clone()
+}
+
+pub fn Gateway.rate_bucket_count(gateway: Gateway) -> u64 {
+    gateway.rate_buckets.len()
+}
+
+pub fn Gateway.revoke_token(mut gateway: Gateway, token: str) -> bool {
+    let ok = gateway.identity.directory.revoke_token(token)
+    ok
+}
+
+pub fn Gateway.logout(mut gateway: Gateway, actor: str) -> bool {
+    let ok = gateway.identity.directory.logout(actor)
+    ok
+}
+
+priv struct Meta {
+    request_id: str
+    route: str
+    method: str
+    origin: str
+    traceparent: Option<str>
+    secure: bool
+    tenant_ref: u64
+    actor_ref: u64
+}
+
+@derive(std.Json)
+priv struct ErrorDetail {
+    code: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    schema_version: u64
+    error: ErrorDetail
+    request_id: str
+}
+
+@derive(std.Json)
+priv struct HealthBody {
+    schema_version: u64
+    status: str
+    ready: bool
+}
+
+@derive(std.Json)
+priv struct CapabilitiesBody {
+    schema_version: u64
+    capabilities: Vec<str>
+    next_cursor: Option<str>
+    has_more: bool
+}
+
+@derive(std.Json)
+priv struct MutationBody {
+    schema_version: u64
+    status: str
+    revision: u64
+}
+
+priv fn error_message(code: str) -> str {
+    match code {
+        "invalid_request" => "invalid request",
+        "unauthorized" => "unauthorized",
+        "forbidden" => "forbidden",
+        "not_found" => "not found",
+        "method_not_allowed" => "method not allowed",
+        "conflict" => "conflict",
+        "payload_too_large" => "payload too large",
+        "uri_too_long" => "uri too long",
+        "unsupported_media_type" => "unsupported media type",
+        "rate_limited" => "rate limited",
+        "headers_too_large" => "headers too large",
+        "internal" => "internal",
+        _ => "unavailable"
+    }
+}
+
+priv fn error_body(code: str, request_id: str) -> str {
+    std.json.encode(ErrorBody {
+        schema_version: 1,
+        error: ErrorDetail { code: code.clone(), message: error_message(code) },
+        request_id: request_id.clone()
+    })
+}
+
+priv fn next_request_id(mut gateway: Gateway) -> str {
+    gateway.request_seq += 1
+    "req-${gateway.request_seq}"
+}
+
+priv fn valid_request_id(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_REQUEST_ID_LEN { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let allowed = is_ascii_alpha(b) || is_ascii_digit(b) ||
+            b == 45 || b == 46 || b == 95
+        if !allowed { return false }
+    }
+    true
+}
+
+priv fn normalize_traceparent(raw: Option<str>) -> Option<str> {
+    let .Some(value) = raw else { return .None }
+    let .Some(context) = sdk.parse_traceparent(value) else { return .None }
+    let normalized = std.log.SpanContext {
+        trace_id: context.trace_id,
+        span_id: context.span_id,
+        flags: context.flags & 1
+    }
+    let text = normalized.to_traceparent()
+    if sdk.validate_traceparent(text) { .Some(text) } else { .None }
+}
+
+fn header_name_char(b: u8) -> bool {
+    if is_ascii_alpha(b) || is_ascii_digit(b) { return true }
+    b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 ||
+        b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 ||
+        b == 96 || b == 124 || b == 126
+}
+
+priv fn valid_header_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        if !header_name_char(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_header_value(value: str) -> bool {
+    if value.len() > 4096 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum HeaderState { Ok, Malformed, TooLarge }
+
+priv fn header_state(headers: Vec<Header>, max_count: u64, max_bytes: u64) -> HeaderState {
+    if headers.len() > max_count { return .TooLarge }
+    let total: u64 = 0
+    let seen: Vec<str> = []
+    for header in headers {
+        if !valid_header_name(header.name) || !valid_header_value(header.value) {
+            return .Malformed
+        }
+        let lower = std.text.ascii_lower_str(header.name)
+        if seen.contains(lower) { return .Malformed }
+        seen.push(lower)
+        total += header.name.len() + header.value.len() + 4
+        if total > max_bytes { return .TooLarge }
+    }
+    .Ok
+}
+
+priv fn header_value(headers: Vec<Header>, wanted: str) -> Option<str> {
+    for header in headers {
+        let lower = std.text.ascii_lower_str(header.name)
+        if lower == wanted { return .Some(header.value.trim().clone()) }
+    }
+    .None
+}
+
+priv fn bearer_token(headers: Vec<Header>) -> Option<str> {
+    let .Some(value) = header_value(headers, "authorization") else { return .None }
+    let trimmed = value.trim()
+    if !trimmed.starts_with("Bearer ") { return .None }
+    let token = trimmed[7..trimmed.len()].clone()
+    if token.is_empty() || token.len() > MAX_TOKEN_LEN { return .None }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= 32 || b >= 127 { return .None }
+    }
+    .Some(token)
+}
+
+priv fn valid_path(raw: str) -> bool {
+    if raw.is_empty() || !raw.starts_with("/") { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 33 || b > 126 || b == 127 { return false }
+        if b == 35 || b == 63 || b == 92 || b == 37 { return false }
+    }
+    true
+}
+
+priv fn capability_valid(capability: str) -> bool {
+    if capability.is_empty() || capability.len() > MAX_CAPABILITY_LEN {
+        return false
+    }
+    if capability.contains("..") { return false }
+    for i in 0..capability.len() {
+        let b = capability.byte(i)
+        let ok = is_ascii_alpha(b) || is_ascii_digit(b) ||
+            b == 95 || b == 45 || b == 46
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn parse_route(path: str) -> Route {
+    if path == "/v1/health" { return .Health }
+    if path == "/v1/capabilities" { return .Capabilities }
+    if path == "/v1/mutations" { return .Mutation }
+    if path.starts_with("/v1/capabilities/") {
+        let capability = path[17..path.len()].clone()
+        if capability_valid(capability) {
+            return .Capability { capability }
+        }
+        return .Invalid
+    }
+    .NotFound
+}
+
+priv struct QueryPair {
+    key: str
+    value: str
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    .None
+}
+
+priv fn valid_query_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97 && b <= 122) || is_ascii_digit(b) || b == 95 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn percent_decode(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > MAX_QUERY_VALUE_LEN { return .None }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 37 {
+            if i + 2 >= raw.len() { return .None }
+            let .Some(hi) = hex_value(raw.byte(i + 1)) else { return .None }
+            let .Some(lo) = hex_value(raw.byte(i + 2)) else { return .None }
+            let decoded = hi * 16 + lo
+            if decoded < 32 || decoded == 127 { return .None }
+            out.push_byte(decoded)
+            i += 3
+        } else if b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else {
+            if b < 33 || b > 126 || b == 127 || b == 35 || b == 38 || b == 61 || b == 63 {
+                return .None
+            }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let decoded = try out.to_str()
+    let .Ok(text) = decoded else { return .None }
+    .Some(text)
+}
+
+priv fn parse_query_pairs(raw: str) -> Option<Vec<QueryPair>> {
+    let pairs: Vec<QueryPair> = []
+    if raw.is_empty() { return .Some(pairs) }
+    if raw.len() > MAX_QUERY_VALUE_LEN * 2 { return .None }
+    let parts = raw.split("&")
+    if parts.len() > MAX_QUERY_PAIRS { return .None }
+    for part in parts {
+        if part.is_empty() { return .None }
+        let pieces = part.split("=")
+        if pieces.len() != 2 { return .None }
+        let name = pieces[0].clone()
+        let value = pieces[1].clone()
+        if !valid_query_name(name) { return .None }
+        let .Some(decoded) = percent_decode(value) else { return .None }
+        for existing in pairs {
+            if existing.key == name { return .None }
+        }
+        pairs.push(QueryPair { key: name, value: decoded })
+    }
+    .Some(pairs)
+}
+
+priv fn parse_decimal(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 10 { return .None }
+    let first = text.byte(0)
+    if !is_ascii_digit(first) { return .None }
+    if text.len() > 1 && first == 48 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        let digit = (b - 48).to_u64()
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+priv fn parse_cursor(raw: str, max_len: u64, total: u64) -> Option<u64> {
+    if raw.len() > max_len || !raw.starts_with("c1:") { return .None }
+    let .Some(offset) = parse_decimal(raw[3..raw.len()].clone()) else { return .None }
+    if offset > total { return .None }
+    .Some(offset)
+}
+
+priv fn finish(
+    mut gateway: Gateway,
+    meta: Meta,
+    status: u64,
+    code: str,
+    body: str,
+    extra: Vec<Header>
+) -> Response {
+    let headers: Vec<Header> = []
+    headers.push(Header { name: "X-Request-ID", value: meta.request_id.clone() })
+    headers.push(Header { name: "Cache-Control", value: "no-store" })
+    headers.push(Header { name: "X-Content-Type-Options", value: "nosniff" })
+    headers.push(Header { name: "Referrer-Policy", value: "no-referrer" })
+    headers.push(Header {
+        name: "Content-Security-Policy",
+        value: "default-src 'none'; frame-ancestors 'none'"
+    })
+    headers.push(Header { name: "X-Frame-Options", value: "DENY" })
+    if meta.secure {
+        headers.push(Header {
+            name: "Strict-Transport-Security",
+            value: "max-age=31536000; includeSubDomains"
+        })
+    }
+    if !body.is_empty() {
+        headers.push(Header { name: "Content-Type", value: "application/json" })
+    }
+    if meta.traceparent.is_some() {
+        let traceparent = (meta.traceparent ?? "").clone()
+        headers.push(Header { name: "traceparent", value: traceparent })
+    }
+    if !meta.origin.is_empty() {
+        headers.push(Header { name: "Vary", value: "Origin" })
+        headers.push(Header {
+            name: "Access-Control-Allow-Origin",
+            value: meta.origin.clone()
+        })
+        headers.push(Header {
+            name: "Access-Control-Expose-Headers",
+            value: "X-Request-ID, traceparent"
+        })
+    }
+    for header in extra {
+        headers.push(header.clone())
+    }
+    let max_logs = gateway.config.max_log_entries
+    gateway.logs.push(LogEntry {
+        request_id: meta.request_id.clone(),
+        route: meta.route.clone(),
+        method: meta.method.clone(),
+        status,
+        code: code.clone(),
+        tenant_ref: meta.tenant_ref,
+        actor_ref: meta.actor_ref,
+        traceparent: meta.traceparent.clone()
+    })
+    if gateway.logs.len() > max_logs {
+        let len = gateway.logs.len()
+        let kept = gateway.logs.slice(len - max_logs, len)
+        gateway.logs = kept
+    }
+    Response {
+        status,
+        headers,
+        body: body.clone(),
+        request_id: meta.request_id.clone(),
+        traceparent: meta.traceparent.clone()
+    }
+}
+
+priv fn session_usable(session: kernel.Session) -> bool {
+    session.active && session.membership_active && !session.revoked &&
+        session.purpose == "access" && session.epoch == session.current_epoch &&
+        !session.actor.trim().is_empty() && !session.organization.trim().is_empty() &&
+        session.tenant_ref > 0 && session.actor_ref > 0
+}
+
+priv fn policy_for(policies: Vec<kernel.Policy>, organization: str) -> Option<kernel.Policy> {
+    if organization.trim().is_empty() { return .None }
+    let result: Option<kernel.Policy> = .None
+    let matches: u64 = 0
+    for policy in policies {
+        if policy.organization == organization {
+            matches += 1
+            result = .Some(kernel.Policy {
+                organization: policy.organization.clone(),
+                enabled: policy.enabled.clone()
+            })
+        }
+    }
+    if matches == 1 { result } else { .None }
+}
+
+priv fn valid_json_text(text: str) -> bool {
+    if text.is_empty() { return false }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let kind = try cursor.kind()
+    let .Ok(_) = kind else { return false }
+    let next = try cursor.next_doc()
+    let .Ok(doc) = next else { return false }
+    let present = doc.is_some()
+    let finished = cursor.at_end()
+    present && finished
+}
+
+priv fn response_json_ok(text: str, max_bytes: u64) -> bool {
+    if text.is_empty() || text.len() > max_bytes { return false }
+    valid_json_text(text)
+}
+
+priv fn bucket_find(buckets: Vec<RateBucket>, tenant_ref: u64, actor_ref: u64) -> Option<u64> {
+    for i in 0..buckets.len() {
+        if buckets[i].tenant_ref == tenant_ref && buckets[i].actor_ref == actor_ref {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bucket_expired(bucket: RateBucket, now: u64, window_ms: u64) -> bool {
+    if now < bucket.window_start_ms { return false }
+    now - bucket.window_start_ms >= window_ms
+}
+
+priv fn evict_bucket(mut gateway: Gateway, now: u64, window_ms: u64) {
+    let count = gateway.rate_buckets.len()
+    let victim: u64 = 0
+    let expired_found = for i in 0..count {
+        let bucket = gateway.rate_buckets[i]
+        if bucket_expired(bucket, now, window_ms) {
+            victim = i
+            break true
+        }
+    } else { false }
+    if !expired_found {
+        let oldest: u64 = gateway.rate_buckets[0].last_seen_ms
+        victim = 0
+        for i in 1..count {
+            if gateway.rate_buckets[i].last_seen_ms < oldest {
+                victim = i
+                oldest = gateway.rate_buckets[i].last_seen_ms
+            }
+        }
+    }
+    if count == 1 {
+        gateway.rate_buckets = []
+        return
+    }
+    if victim == 0 {
+        let kept = gateway.rate_buckets.slice(1, count)
+        gateway.rate_buckets = kept
+        return
+    }
+    if victim + 1 == count {
+        let kept = gateway.rate_buckets.slice(0, count - 1)
+        gateway.rate_buckets = kept
+        return
+    }
+    let left = gateway.rate_buckets.slice(0, victim)
+    let right = gateway.rate_buckets.slice(victim + 1, count)
+    for bucket in right {
+        left.push(bucket)
+    }
+    gateway.rate_buckets = left
+}
+
+// Returns None when admitted, or Some(retry-after seconds) when limited.
+priv fn consume_bucket(
+    mut gateway: Gateway,
+    tenant_ref: u64,
+    actor_ref: u64,
+    limit: u64,
+    now: u64,
+    window_ms: u64,
+    max_buckets: u64
+) -> Option<u64> {
+    let found = bucket_find(gateway.rate_buckets, tenant_ref, actor_ref)
+    match found {
+        .Some(i) => {
+            let bucket = gateway.rate_buckets[i]
+            let same_window = now >= bucket.window_start_ms &&
+                now - bucket.window_start_ms < window_ms
+            if same_window {
+                if bucket.count >= limit {
+                    let remaining = window_ms - (now - bucket.window_start_ms)
+                    let seconds = (remaining + 999) / 1000
+                    let retry = if seconds < 1 { 1 } else { seconds }
+                    return .Some(retry)
+                }
+                gateway.rate_buckets[i].count += 1
+                gateway.rate_buckets[i].last_seen_ms = now
+                return .None
+            }
+            gateway.rate_buckets[i].window_start_ms = now
+            gateway.rate_buckets[i].count = 1
+            gateway.rate_buckets[i].last_seen_ms = now
+            .None
+        }
+        .None => {
+            if gateway.rate_buckets.len() >= max_buckets {
+                evict_bucket(mut gateway, now, window_ms)
+            }
+            gateway.rate_buckets.push(RateBucket {
+                tenant_ref,
+                actor_ref,
+                window_start_ms: now,
+                count: 1,
+                last_seen_ms: now
+            })
+            .None
+        }
+    }
+}
+
+priv fn json_content_type(headers: Vec<Header>) -> bool {
+    let .Some(value) = header_value(headers, "content-type") else { return false }
+    if value == "application/json" { return true }
+    value.starts_with("application/json;")
+}
+
+priv struct MutationFields {
+    capability: str
+    key: str
+    expected_version: u64
+    idempotency_key: str
+    payload: str
+}
+
+priv fn valid_record_key(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_KEY_LEN { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 33 || b > 126 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_idempotency_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = is_ascii_alpha(b) || is_ascii_digit(b) ||
+            b == 45 || b == 46 || b == 58 || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_mutation_body(body: str) -> Option<MutationFields> {
+    if body.is_empty() { return .None }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(body))
+    let kind = try cursor.kind()
+    let .Ok(k) = kind else { return .None }
+    if k != .Object { return .None }
+    let names: Vec<str> = []
+    let capability: Option<str> = .None
+    let key: Option<str> = .None
+    let expected_version: Option<u64> = .None
+    let idempotency_key: Option<str> = .None
+    let payload: Option<str> = .None
+    loop {
+        let next = try cursor.next_field()
+        let .Ok(item) = next else { return .None }
+        let .Some(field) = item else { break }
+        let key_result = try field.key_str()
+        let .Ok(name) = key_result else { return .None }
+        if names.contains(name) { return .None }
+        names.push(name.clone())
+        if name == "capability" {
+            let value = try field.value.as_str()
+            let .Ok(text) = value else { return .None }
+            capability = .Some(text)
+        } else if name == "key" {
+            let value = try field.value.as_str()
+            let .Ok(text) = value else { return .None }
+            key = .Some(text)
+        } else if name == "expected_version" {
+            let value = try field.value.as_u64()
+            let .Ok(number) = value else { return .None }
+            expected_version = .Some(number)
+        } else if name == "idempotency_key" {
+            let value = try field.value.as_str()
+            let .Ok(text) = value else { return .None }
+            idempotency_key = .Some(text)
+        } else if name == "payload" {
+            let value = try field.value.as_str()
+            let .Ok(text) = value else { return .None }
+            payload = .Some(text)
+        } else {
+            return .None
+        }
+    }
+    let finished = std.json.Cursor.at_end(cursor)
+    if !finished { return .None }
+    let .Some(cap) = capability else { return .None }
+    let .Some(record_key) = key else { return .None }
+    let .Some(version) = expected_version else { return .None }
+    let .Some(idem) = idempotency_key else { return .None }
+    let .Some(body_payload) = payload else { return .None }
+    if !capability_valid(cap) || !valid_record_key(record_key) || !valid_idempotency_key(idem) {
+        return .None
+    }
+    if body_payload.len() > 4096 { return .None }
+    .Some(MutationFields {
+        capability: cap,
+        key: record_key,
+        expected_version: version,
+        idempotency_key: idem,
+        payload: body_payload
+    })
+}
+
+// Pure request -> response handler over the shared kernel dispatcher.
+pub fn Gateway.handle(mut gateway: Gateway, request: Request) -> Response {
+    let meta = Meta {
+        request_id: "",
+        route: "unknown",
+        method: method_text(request.method),
+        origin: "",
+        traceparent: normalize_traceparent(request.traceparent),
+        secure: false,
+        tenant_ref: 0,
+        actor_ref: 0
+    }
+    let bad_request_id = !request.request_id.is_empty() && !valid_request_id(request.request_id)
+    if request.request_id.is_empty() || bad_request_id {
+        meta.request_id = next_request_id(mut gateway)
+    } else {
+        meta.request_id = request.request_id.clone()
+    }
+    if bad_request_id {
+        let body = error_body("invalid_request", meta.request_id)
+        return finish(mut gateway, meta, 400, "invalid_request", body, [])
+    }
+
+    let max_target = gateway.config.max_target_bytes
+    let max_body = gateway.config.max_body_bytes
+    let max_headers = gateway.config.max_header_count
+    let max_header_bytes = gateway.config.max_header_bytes
+    if request.path.len() + request.query.len() > max_target {
+        let body = error_body("uri_too_long", meta.request_id)
+        return finish(mut gateway, meta, 414, "uri_too_long", body, [])
+    }
+    let state = header_state(request.headers, max_headers, max_header_bytes)
+    if state == .TooLarge {
+        let body = error_body("headers_too_large", meta.request_id)
+        return finish(mut gateway, meta, 431, "headers_too_large", body, [])
+    }
+    if state == .Malformed {
+        let body = error_body("invalid_request", meta.request_id)
+        return finish(mut gateway, meta, 400, "invalid_request", body, [])
+    }
+    if request.body.len() > max_body {
+        let body = error_body("payload_too_large", meta.request_id)
+        return finish(mut gateway, meta, 413, "payload_too_large", body, [])
+    }
+    if !valid_path(request.path) {
+        let body = error_body("invalid_request", meta.request_id)
+        return finish(mut gateway, meta, 400, "invalid_request", body, [])
+    }
+    if request.method != .Post && !request.body.is_empty() {
+        let body = error_body("invalid_request", meta.request_id)
+        return finish(mut gateway, meta, 400, "invalid_request", body, [])
+    }
+
+    // Explicit origin allowlist: no wildcard, no missing origin.
+    if request.origin.is_empty() ||
+        !gateway.config.allowed_origins.contains(request.origin) ||
+        !origin_valid(request.origin, gateway.config.require_https) {
+        let body = error_body("forbidden", meta.request_id)
+        return finish(mut gateway, meta, 403, "forbidden", body, [])
+    }
+
+    // Transport boundary: HTTPS required when configured; proxy headers are
+    // honored only from a configured trusted proxy.
+    let secure = false
+    if !request.forwarded_proto.is_empty() {
+        if request.remote.is_empty() ||
+            !gateway.config.trusted_proxies.contains(request.remote) {
+            let body = error_body("forbidden", meta.request_id)
+            return finish(mut gateway, meta, 403, "forbidden", body, [])
+        }
+        if request.forwarded_proto != "http" && request.forwarded_proto != "https" {
+            let body = error_body("forbidden", meta.request_id)
+            return finish(mut gateway, meta, 403, "forbidden", body, [])
+        }
+        if gateway.config.require_https && request.forwarded_proto != "https" {
+            let body = error_body("forbidden", meta.request_id)
+            return finish(mut gateway, meta, 403, "forbidden", body, [])
+        }
+        secure = request.forwarded_proto == "https"
+    } else {
+        if request.remote.is_empty() {
+            let body = error_body("forbidden", meta.request_id)
+            return finish(mut gateway, meta, 403, "forbidden", body, [])
+        }
+        if gateway.config.require_https && !request.tls {
+            let body = error_body("forbidden", meta.request_id)
+            return finish(mut gateway, meta, 403, "forbidden", body, [])
+        }
+        secure = request.tls
+    }
+    meta.origin = request.origin.clone()
+    meta.secure = secure
+
+    let route = parse_route(request.path)
+
+    // CORS preflight is unauthenticated but still subject to origin/TLS/proxy
+    // policy and explicit method/header allowlists.
+    if request.method == .Options {
+        meta.route = "preflight"
+        if route == .NotFound {
+            let body = error_body("not_found", meta.request_id)
+            return finish(mut gateway, meta, 404, "not_found", body, [])
+        }
+        if route == .Invalid {
+            let body = error_body("invalid_request", meta.request_id)
+            return finish(mut gateway, meta, 400, "invalid_request", body, [])
+        }
+        let .Some(requested_method) =
+            header_value(request.headers, "access-control-request-method")
+            else {
+            let body = error_body("invalid_request", meta.request_id)
+            return finish(mut gateway, meta, 400, "invalid_request", body, [])
+        }
+        let upper = std.text.ascii_upper_str(requested_method.trim())
+        if upper != "GET" && upper != "POST" {
+            let body = error_body("forbidden", meta.request_id)
+            return finish(mut gateway, meta, 403, "forbidden", body, [])
+        }
+        let .Some(requested_headers) =
+            header_value(request.headers, "access-control-request-headers")
+            else {
+            let extra: Vec<Header> = [
+                Header { name: "Access-Control-Allow-Methods", value: "GET, POST" },
+                Header {
+                    name: "Access-Control-Allow-Headers",
+                    value: "Authorization, Content-Type, X-Request-ID, traceparent"
+                },
+                Header { name: "Access-Control-Max-Age", value: "600" }
+            ]
+            return finish(mut gateway, meta, 204, "ok", "", extra)
+        }
+        let requested = requested_headers.split(",")
+        for item in requested {
+            let name = std.text.ascii_lower_str(item.trim())
+            if name.is_empty() {
+                let body = error_body("invalid_request", meta.request_id)
+                return finish(mut gateway, meta, 400, "invalid_request", body, [])
+            }
+            let allowed = name == "authorization" || name == "content-type" ||
+                name == "x-request-id" || name == "traceparent"
+            if !allowed {
+                let body = error_body("forbidden", meta.request_id)
+                return finish(mut gateway, meta, 403, "forbidden", body, [])
+            }
+        }
+        let extra: Vec<Header> = [
+            Header { name: "Access-Control-Allow-Methods", value: "GET, POST" },
+            Header {
+                name: "Access-Control-Allow-Headers",
+                value: "Authorization, Content-Type, X-Request-ID, traceparent"
+            },
+            Header { name: "Access-Control-Max-Age", value: "600" }
+        ]
+        return finish(mut gateway, meta, 204, "ok", "", extra)
+    }
+
+    // Authentication from the replaceable identity callback only.
+    let .Some(token) = bearer_token(request.headers) else {
+        let body = error_body("unauthorized", meta.request_id)
+        return finish(mut gateway, meta, 401, "unauthorized", body, [])
+    }
+    let auth_input = AuthInput {
+        token,
+        origin: request.origin.clone(),
+        remote: request.remote.clone(),
+        tls: request.tls,
+        forwarded_proto: request.forwarded_proto.clone(),
+        request_id: meta.request_id.clone(),
+        traceparent: meta.traceparent.clone()
+    }
+    let verify = gateway.identity.verify
+    let directory = gateway.identity.directory.clone()
+    let session = match verify(auth_input, directory) {
+        .Authenticated { session: resolved } => {
+            if !session_usable(resolved.clone()) {
+                let body = error_body("unauthorized", meta.request_id)
+                return finish(mut gateway, meta, 401, "unauthorized", body, [])
+            }
+            resolved
+        }
+        .Denied => {
+            let body = error_body("unauthorized", meta.request_id)
+            return finish(mut gateway, meta, 401, "unauthorized", body, [])
+        }
+    }
+    meta.tenant_ref = session.tenant_ref
+    meta.actor_ref = session.actor_ref
+    let .Some(policy) = policy_for(gateway.policies, session.organization.clone()) else {
+        let body = error_body("forbidden", meta.request_id)
+        return finish(mut gateway, meta, 403, "forbidden", body, [])
+    }
+
+    let window_ms = gateway.config.rate_limit_window_ms
+    let actor_limit = gateway.config.rate_limit_actor
+    let tenant_limit = gateway.config.rate_limit_tenant
+    let max_buckets = gateway.config.max_rate_buckets
+    let now = request.received_at_ms
+    let actor_retry = consume_bucket(
+        mut gateway, session.tenant_ref, session.actor_ref,
+        actor_limit, now, window_ms, max_buckets
+    )
+    let .Some(retry_actor) = actor_retry else {
+        // Admitted by the actor bucket; check the tenant aggregate below.
+        let tenant_retry = consume_bucket(
+            mut gateway, session.tenant_ref, 0,
+            tenant_limit, now, window_ms, max_buckets
+        )
+        let .Some(retry_tenant) = tenant_retry else {
+            return dispatch_route(
+                mut gateway, mut meta, request, route, session, policy
+            )
+        }
+        let extra: Vec<Header> = [
+            Header { name: "Retry-After", value: "$retry_tenant" }
+        ]
+        let body = error_body("rate_limited", meta.request_id)
+        return finish(mut gateway, meta, 429, "rate_limited", body, extra)
+    }
+    let extra: Vec<Header> = [
+        Header { name: "Retry-After", value: "$retry_actor" }
+    ]
+    let body = error_body("rate_limited", meta.request_id)
+    finish(mut gateway, meta, 429, "rate_limited", body, extra)
+}
+
+priv fn dispatch_route(
+    mut gateway: Gateway,
+    mut meta: Meta,
+    request: Request,
+    route: Route,
+    session: kernel.Session,
+    policy: kernel.Policy
+) -> Response {
+    match route {
+        .NotFound => {
+            let body = error_body("not_found", meta.request_id)
+            finish(mut gateway, meta, 404, "not_found", body, [])
+        }
+        .Invalid => {
+            let body = error_body("invalid_request", meta.request_id)
+            finish(mut gateway, meta, 400, "invalid_request", body, [])
+        }
+        .Health => {
+            meta.route = "health"
+            if request.method != .Get {
+                let extra: Vec<Header> = [
+                    Header { name: "Allow", value: "GET, OPTIONS" }
+                ]
+                let body = error_body("method_not_allowed", meta.request_id)
+                return finish(mut gateway, meta, 405, "method_not_allowed", body, extra)
+            }
+            if !request.query.is_empty() {
+                let body = error_body("invalid_request", meta.request_id)
+                return finish(mut gateway, meta, 400, "invalid_request", body, [])
+            }
+            let report = kernel.health(gateway.host)
+            let body = std.json.encode(HealthBody {
+                schema_version: 1,
+                status: report.status.clone(),
+                ready: report.ready
+            })
+            finish(mut gateway, meta, 200, "ok", body, [])
+        }
+        .Capabilities => {
+            meta.route = "capabilities"
+            if request.method != .Get {
+                let extra: Vec<Header> = [
+                    Header { name: "Allow", value: "GET, OPTIONS" }
+                ]
+                let body = error_body("method_not_allowed", meta.request_id)
+                return finish(mut gateway, meta, 405, "method_not_allowed", body, extra)
+            }
+            let .Some(pairs) = parse_query_pairs(request.query) else {
+                let body = error_body("invalid_request", meta.request_id)
+                return finish(mut gateway, meta, 400, "invalid_request", body, [])
+            }
+            let configured_page = gateway.config.max_page_size
+            let max_cursor = gateway.config.max_cursor_len
+            let limit: u64 = configured_page
+            let cursor: Option<str> = .None
+            for pair in pairs {
+                if pair.key == "limit" {
+                    let .Some(parsed) = parse_decimal(pair.value) else {
+                        let body = error_body("invalid_request", meta.request_id)
+                        return finish(mut gateway, meta, 400, "invalid_request", body, [])
+                    }
+                    if parsed < 1 || parsed > configured_page {
+                        let body = error_body("invalid_request", meta.request_id)
+                        return finish(mut gateway, meta, 400, "invalid_request", body, [])
+                    }
+                    limit = parsed
+                } else if pair.key == "cursor" {
+                    cursor = .Some(pair.value.clone())
+                } else {
+                    let body = error_body("invalid_request", meta.request_id)
+                    return finish(mut gateway, meta, 400, "invalid_request", body, [])
+                }
+            }
+            let caps = kernel.discover(
+                gateway.host, policy, session
+            )
+            let offset = match cursor {
+                .Some(raw) => {
+                    let .Some(parsed) = parse_cursor(raw, max_cursor, caps.len()) else {
+                        let body = error_body("invalid_request", meta.request_id)
+                        return finish(mut gateway, meta, 400, "invalid_request", body, [])
+                    }
+                    parsed
+                }
+                .None => 0
+            }
+            let total = caps.len()
+            let end = if offset + limit < total { offset + limit } else { total }
+            let page: Vec<str> = []
+            let i = offset
+            while i < end {
+                page.push(caps[i].clone())
+                i += 1
+            }
+            let has_more = end < total
+            let next_cursor: Option<str> = if has_more {
+                .Some("c1:$end")
+            } else {
+                .None
+            }
+            let body = std.json.encode(CapabilitiesBody {
+                schema_version: 1,
+                capabilities: page,
+                next_cursor,
+                has_more
+            })
+            if body.len() > gateway.config.max_response_bytes {
+                let fail = error_body("internal", meta.request_id)
+                return finish(mut gateway, meta, 500, "internal", fail, [])
+            }
+            finish(mut gateway, meta, 200, "ok", body, [])
+        }
+        .Capability { capability } => {
+            meta.route = "capability"
+            if request.method != .Get {
+                let extra: Vec<Header> = [
+                    Header { name: "Allow", value: "GET, OPTIONS" }
+                ]
+                let body = error_body("method_not_allowed", meta.request_id)
+                return finish(mut gateway, meta, 405, "method_not_allowed", body, extra)
+            }
+            let .Some(pairs) = parse_query_pairs(request.query) else {
+                let body = error_body("invalid_request", meta.request_id)
+                return finish(mut gateway, meta, 400, "invalid_request", body, [])
+            }
+            if pairs.len() != 1 || pairs[0].key != "key" {
+                let body = error_body("invalid_request", meta.request_id)
+                return finish(mut gateway, meta, 400, "invalid_request", body, [])
+            }
+            let key = pairs[0].value.clone()
+            if key.is_empty() || key.len() > MAX_KEY_LEN {
+                let body = error_body("invalid_request", meta.request_id)
+                return finish(mut gateway, meta, 400, "invalid_request", body, [])
+            }
+            let reply = kernel.invoke(
+                gateway.host, policy, session,
+                capability, key
+            )
+            match reply.outcome {
+                .Found => {
+                    let .Some(data) = reply.data else {
+                        let body = error_body("not_found", meta.request_id)
+                        return finish(mut gateway, meta, 404, "not_found", body, [])
+                    }
+                    if !response_json_ok(data, gateway.config.max_response_bytes) {
+                        let body = error_body("internal", meta.request_id)
+                        return finish(mut gateway, meta, 500, "internal", body, [])
+                    }
+                    finish(mut gateway, meta, 200, "ok", data, [])
+                }
+                _ => {
+                    let body = error_body("not_found", meta.request_id)
+                    finish(mut gateway, meta, 404, "not_found", body, [])
+                }
+            }
+        }
+        .Mutation => {
+            meta.route = "mutation"
+            if request.method != .Post {
+                let extra: Vec<Header> = [
+                    Header { name: "Allow", value: "POST, OPTIONS" }
+                ]
+                let body = error_body("method_not_allowed", meta.request_id)
+                return finish(mut gateway, meta, 405, "method_not_allowed", body, extra)
+            }
+            if !request.query.is_empty() {
+                let body = error_body("invalid_request", meta.request_id)
+                return finish(mut gateway, meta, 400, "invalid_request", body, [])
+            }
+            let .Some(mutation) = gateway.mutation else {
+                let body = error_body("not_found", meta.request_id)
+                return finish(mut gateway, meta, 404, "not_found", body, [])
+            }
+            if !json_content_type(request.headers) {
+                let body = error_body("unsupported_media_type", meta.request_id)
+                return finish(mut gateway, meta, 415, "unsupported_media_type", body, [])
+            }
+            let .Some(fields) = parse_mutation_body(request.body) else {
+                let body = error_body("invalid_request", meta.request_id)
+                return finish(mut gateway, meta, 400, "invalid_request", body, [])
+            }
+            let apply = mutation.apply
+            let context = MutationContext {
+                session: session.clone(),
+                capability: fields.capability.clone(),
+                key: fields.key.clone(),
+                expected_version: fields.expected_version,
+                idempotency_key: fields.idempotency_key.clone(),
+                payload: fields.payload.clone(),
+                request_id: meta.request_id.clone(),
+                traceparent: meta.traceparent.clone()
+            }
+            match apply(context) {
+                .Applied { revision } => {
+                    let body = std.json.encode(MutationBody {
+                        schema_version: 1,
+                        status: "applied",
+                        revision
+                    })
+                    finish(mut gateway, meta, 200, "ok", body, [])
+                }
+                .Conflict => {
+                    let body = error_body("conflict", meta.request_id)
+                    finish(mut gateway, meta, 409, "conflict", body, [])
+                }
+                .InvalidInput => {
+                    let body = error_body("invalid_request", meta.request_id)
+                    finish(mut gateway, meta, 400, "invalid_request", body, [])
+                }
+                .Unavailable => {
+                    let body = error_body("not_found", meta.request_id)
+                    finish(mut gateway, meta, 404, "not_found", body, [])
+                }
+            }
+        }
+    }
+}
+
+// Synthetic wire input for the loopback adapter. `remote` and `tls` are the
+// server-side transport facts; proxy forwarding is derived from the header and
+// still checked against `trusted_proxies` by the gateway.
+pub struct WireRequest {
+    pub method: Method
+    pub target: str
+    pub headers: Vec<Header>
+    pub body: str
+    pub remote: str
+    pub tls: bool
+    pub received_at_ms: u64
+}
+
+pub struct Loopback {
+    pub gateway: Gateway
+}
+
+pub fn Loopback.new(gateway: Gateway) -> Loopback {
+    Loopback { gateway: gateway.clone() }
+}
+
+pub fn Loopback.handle(mut loopback: Loopback, wire: WireRequest) -> Response {
+    let path = ""
+    let query = ""
+    let raw = wire.target.clone()
+    let split: u64 = raw.len()
+    if !raw.is_empty() {
+        for i in 0..raw.len() {
+            if raw.byte(i) == 63 {
+                split = i
+                break
+            }
+        }
+    }
+    if split > raw.len() { split = raw.len() }
+    if split == raw.len() {
+        path = raw.clone()
+        query = ""
+    } else {
+        path = raw[0..split].clone()
+        query = raw[split + 1..raw.len()].clone()
+    }
+    let origin = header_value(wire.headers, "origin") ?? ""
+    let request_id = header_value(wire.headers, "x-request-id") ?? ""
+    let forwarded_proto = header_value(wire.headers, "x-forwarded-proto") ?? ""
+    let traceparent: Option<str> = match header_value(wire.headers, "traceparent") {
+        .Some(value) => .Some(value),
+        .None => .None
+    }
+    let request = Request {
+        method: wire.method,
+        path,
+        query,
+        headers: wire.headers.clone(),
+        body: wire.body.clone(),
+        request_id,
+        traceparent,
+        origin,
+        remote: wire.remote.clone(),
+        tls: wire.tls,
+        forwarded_proto,
+        received_at_ms: wire.received_at_ms
+    }
+    loopback.gateway.handle(request)
+}
