@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "bundle_id": "bundle-markup-1",
+  "tenant_ref": 1,
+  "created_at": "2026-12-26T00:00:00Z",
+  "expires_at": "2026-12-27T00:00:00Z",
+  "sections": [
+    {
+      "name": "summary",
+      "kind": "summary",
+      "tenant_ref": 1,
+      "content": "safe summary"
+    },
+    {
+      "name": "logs",
+      "kind": "logs",
+      "tenant_ref": 1,
+      "content": "<script>alert('x')</script><img src=x onerror=\"alert(1)\"> & </style> \u001b[31m red \u0007bell"
+    }
+  ],
+  "manifest": {
+    "algorithm": "sha256",
+    "hash": "c174d68342d4f558e1bbee7c885ce6ebc9ba0394f2f14058911b59af7ef47515"
+  }
+}

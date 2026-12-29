@@ -18,7 +18,8 @@ timeline and trace explorer under OBS-007 is documented in
 [DIAGNOSTICS.md](DIAGNOSTICS.md); the optional, disabled-by-default read-only
 diagnostics assistant under OBS-008 is documented in [ASSISTANT.md](ASSISTANT.md);
 optional anomaly alerting, grouping/deduplication and SIEM/notification export
-under OBS-009 are documented in [ALERTS.md](ALERTS.md).
+under OBS-009 are documented in [ALERTS.md](ALERTS.md); the optional OBS-010
+offline diagnostics viewer is documented in [VIEWER.md](VIEWER.md).
 
 ## Envelope
 

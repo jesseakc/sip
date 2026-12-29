@@ -1,0 +1,281 @@
+namespace viewer
+
+priv fn ts(text: str) -> std.time.Timestamp {
+    let parsed = try std.time.parse_rfc3339(text)
+    let .Ok(value) = parsed else { return std.time.Timestamp { ns: 0 } }
+    value
+}
+
+priv fn section(name: str, kind: str, tenant_ref: u64, content: str) -> Section {
+    Section { name: name.clone(), kind: kind.clone(), tenant_ref, content: content.clone() }
+}
+
+priv fn access(tenant_ref: u64, names: Vec<str>) -> Access {
+    Access { tenant_ref, allowed_sections: names.clone() }
+}
+
+priv fn repeat_text(chunk: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(chunk)
+    }
+    out
+}
+
+priv fn sample(created: str, expires: str) -> Bundle {
+    let sections: Vec<Section> = [
+        section("summary", "summary", 1, "North pump healthy"),
+        section("logs", "logs", 1, "request completed")
+    ]
+    seal_bundle("bundle-1", 1, created, expires, sections)
+}
+
+priv fn sample_now() -> std.time.Timestamp {
+    ts("2026-12-26T12:00:00Z")
+}
+
+priv fn rejection_is(result: Result<Bundle, RejectReason>, expected: RejectReason) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(reason) => reason == expected
+    }
+}
+
+test "valid bundle verifies and renders allowed sections in text and html" {
+    let bundle = sample("2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z")
+    let encoded = std.json.encode(bundle)
+    let allowed = access(1, ["summary", "logs"])
+    let limits = default_limits()
+    let now = sample_now()
+    let verified = parse_and_verify(encoded, allowed, now, limits)
+    let .Ok(decoded) = verified else { assert false; return }
+    assert decoded.bundle_id == "bundle-1"
+    assert decoded.manifest.algorithm == "sha256"
+    assert decoded.manifest.hash == bundle_hash(decoded)
+
+    let text = view(encoded, allowed, now, .Text, limits)
+    let .Ok(text_view) = text else { assert false; return }
+    assert text_view.report.sections_total == 2
+    assert text_view.report.sections_rendered == 2
+    assert text_view.report.sections_forbidden == 0
+    assert !text_view.report.output_truncated
+    assert text_view.output.contains("North pump healthy")
+    assert text_view.output.contains("request completed")
+    assert text_view.output.contains("verified offline bundle")
+
+    let html = view(encoded, allowed, now, .Html, limits)
+    let .Ok(html_view) = html else { assert false; return }
+    assert html_view.report.format == "html"
+    assert html_view.output.starts_with("<!DOCTYPE html>")
+    assert html_view.output.contains("North pump healthy")
+    assert html_view.output.contains("Content-Security-Policy")
+    assert !html_view.output.contains("<script")
+    assert html_view.report.output_bytes == html_view.output.len()
+}
+
+test "expired and not-yet-valid bundles are rejected" {
+    let bundle = sample("2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z")
+    let encoded = std.json.encode(bundle)
+    let allowed = access(1, ["summary"])
+    let limits = default_limits()
+    let expired = view(encoded, allowed, ts("2026-12-27T00:00:00Z"), .Text, limits)
+    let expired_rejected = match expired {
+        .Ok(_) => false,
+        .Err(reason) => reason == .Expired
+    }
+    assert expired_rejected
+    assert rejection_is(parse_and_verify(encoded, allowed, ts("2026-12-27T00:00:00Z"), limits), .Expired)
+    let future = parse_and_verify(encoded, allowed, ts("2026-12-25T23:59:59Z"), limits)
+    assert rejection_is(future, .NotYetValid)
+}
+
+test "tampered content, manifest and invalid hash metadata are rejected" {
+    let bundle = sample("2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z")
+    let encoded = std.json.encode(bundle)
+    let allowed = access(1, ["summary", "logs"])
+    let limits = default_limits()
+    let now = sample_now()
+    let tampered = encoded.replace("North pump healthy", "North pump changed")
+    assert tampered != encoded
+    assert rejection_is(parse_and_verify(tampered, allowed, now, limits), .Tampered)
+
+    let bad_manifest = encoded.replace(bundle.manifest.hash, "0000000000000000000000000000000000000000000000000000000000000000")
+    assert rejection_is(parse_and_verify(bad_manifest, allowed, now, limits), .Tampered)
+
+    let bad_algorithm = encoded.replace("\"algorithm\":\"sha256\"", "\"algorithm\":\"md5\"")
+    assert rejection_is(parse_and_verify(bad_algorithm, allowed, now, limits), .InvalidHashAlgorithm)
+
+    let bad_schema = encoded.replace("\"schema_version\":1", "\"schema_version\":2")
+    assert rejection_is(parse_and_verify(bad_schema, allowed, now, limits), .UnsupportedSchema)
+
+    let malformed = encoded.replace("}", "")
+    assert rejection_is(parse_and_verify(malformed, allowed, now, limits), .Malformed)
+}
+
+test "cross-tenant bundles and sections are rejected and forbidden sections omitted" {
+    let bundle = sample("2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z")
+    let encoded = std.json.encode(bundle)
+    let limits = default_limits()
+    let now = sample_now()
+    // A caller for another tenant cannot open this bundle.
+    assert rejection_is(parse_and_verify(encoded, access(2, ["summary", "logs"]), now, limits), .DeniedTenant)
+    assert rejection_is(parse_and_verify(encoded, access(0, ["summary", "logs"]), now, limits), .DeniedTenant)
+
+    // A section claiming another tenant must not be silently rendered.
+    let foreign_sections: Vec<Section> = [
+        section("summary", "summary", 1, "North pump healthy"),
+        section("logs", "logs", 2, "south-tenant-secret-marker")
+    ]
+    let foreign = seal_bundle("bundle-cross", 1, "2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z", foreign_sections)
+    let foreign_encoded = std.json.encode(foreign)
+    assert rejection_is(parse_and_verify(foreign_encoded, access(1, ["summary", "logs"]), now, limits), .CrossTenantSection)
+    let foreign_view = view(foreign_encoded, access(1, ["summary", "logs"]), now, .Html, limits)
+    match foreign_view {
+        .Ok(_) => assert false,
+        .Err(reason) => assert reason == .CrossTenantSection
+    }
+
+    // Forbidden sections are omitted from both outputs and never leaked.
+    let restricted = access(1, ["summary"])
+    let text = view(encoded, restricted, now, .Text, limits)
+    let .Ok(text_view) = text else { assert false; return }
+    assert text_view.report.sections_rendered == 1
+    assert text_view.report.sections_forbidden == 1
+    assert text_view.output.contains("North pump healthy")
+    assert !text_view.output.contains("request completed")
+    assert !text_view.output.contains("--- section: logs")
+
+    let html = view(encoded, restricted, now, .Html, limits)
+    let .Ok(html_view) = html else { assert false; return }
+    assert html_view.report.sections_rendered == 1
+    assert html_view.report.sections_forbidden == 1
+    assert html_view.output.contains("North pump healthy")
+    assert !html_view.output.contains("request completed")
+    assert !html_view.output.contains("data-section=\"logs\"")
+
+    let none = view(encoded, access(1, []), now, .Html, limits)
+    let .Ok(none_view) = none else { assert false; return }
+    assert none_view.report.sections_rendered == 0
+    assert none_view.report.sections_forbidden == 2
+    assert none_view.output.contains("North pump healthy") == false
+}
+
+test "markup, attributes and terminal control sequences are escaped or sanitized" {
+    let esc_vec: Vec<u8> = []
+    esc_vec.push(27)
+    let esc = std.text.from_utf8(esc_vec) ?? ""
+    let ctrl_vec: Vec<u8> = []
+    ctrl_vec.push(0)
+    ctrl_vec.push(7)
+    ctrl_vec.push(13)
+    let ctrl = std.text.from_utf8(ctrl_vec) ?? ""
+    let marker = "<script>alert('x')</script><img src=x onerror=\"alert(1)\"> & </style> ${esc}[31m red ${ctrl}"
+    let sections: Vec<Section> = [
+        section("logs", "logs", 1, marker)
+    ]
+    let bundle = seal_bundle("bundle-markup", 1, "2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z", sections)
+    let encoded = std.json.encode(bundle)
+    let allowed = access(1, ["logs"])
+    let limits = default_limits()
+    let now = sample_now()
+
+    let html = view(encoded, allowed, now, .Html, limits)
+    let .Ok(html_view) = html else { assert false; return }
+    assert !html_view.output.contains("<script>")
+    assert !html_view.output.contains("<img")
+    assert !html_view.output.contains("onerror=\"")
+    assert html_view.output.contains("&lt;/style&gt;")
+    assert !html_view.output.contains("</style><script")
+    assert html_view.output.contains("&lt;script&gt;")
+    assert html_view.output.contains("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;")
+    assert html_view.output.contains("&amp;")
+    assert !html_view.output.contains(esc)
+    assert !html_view.output.contains(ctrl)
+
+    let text = view(encoded, allowed, now, .Text, limits)
+    let .Ok(text_view) = text else { assert false; return }
+    assert !text_view.output.contains(esc)
+    assert !text_view.output.contains(ctrl)
+    assert text_view.output.contains("?[31m red")
+}
+
+test "bundle, section and output bounds are enforced" {
+    let base = sample("2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z")
+    let encoded = std.json.encode(base)
+    let allowed = access(1, ["summary", "logs"])
+    let limits = default_limits()
+    let now = sample_now()
+    assert rejection_is(parse_and_verify("", allowed, now, limits), .Empty)
+
+    // Raw artifact size bound.
+    let tiny_bundle = Limits {
+        max_bundle_bytes: 1024,
+        max_sections: 32,
+        max_section_bytes: 1024,
+        max_output_bytes: 4096
+    }
+    let huge = encoded.clone()
+    huge.push(repeat_text("x", 1500))
+    assert rejection_is(parse_and_verify(huge, allowed, now, tiny_bundle), .TooLarge)
+
+    // Section content bound.
+    let big_content = repeat_text("a", 20000)
+    let big_section: Vec<Section> = [section("logs", "logs", 1, big_content)]
+    let big = seal_bundle("bundle-big", 1, "2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z", big_section)
+    let big_encoded = std.json.encode(big)
+    assert rejection_is(parse_and_verify(big_encoded, allowed, now, limits), .SectionTooLarge)
+
+    // Section count bound.
+    let many: Vec<Section> = []
+    for i in 0..40 {
+        many.push(section("s-${i}", "logs", 1, "line"))
+    }
+    let many_bundle = seal_bundle("bundle-many", 1, "2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z", many)
+    let many_encoded = std.json.encode(many_bundle)
+    assert rejection_is(parse_and_verify(many_encoded, allowed, now, limits), .TooManySections)
+
+    // Duplicate section names are rejected.
+    let dup: Vec<Section> = [
+        section("summary", "summary", 1, "one"),
+        section("summary", "summary", 1, "two")
+    ]
+    let dup_bundle = seal_bundle("bundle-dup", 1, "2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z", dup)
+    assert rejection_is(parse_and_verify(std.json.encode(dup_bundle), allowed, now, limits), .DuplicateSection)
+
+    // Output is bounded and marks truncation instead of overflowing.
+    let long_content = repeat_text("b", 1400)
+    let long_sections: Vec<Section> = [
+        section("summary", "summary", 1, long_content),
+        section("logs", "logs", 1, "second section")
+    ]
+    let long_bundle = seal_bundle("bundle-long", 1, "2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z", long_sections)
+    let long_encoded = std.json.encode(long_bundle)
+    let capped = Limits {
+        max_bundle_bytes: MAX_BUNDLE_BYTES,
+        max_sections: MAX_SECTIONS,
+        max_section_bytes: MAX_SECTION_BYTES,
+        max_output_bytes: 1024
+    }
+    let text = view(long_encoded, allowed, now, .Text, capped)
+    let .Ok(text_view) = text else { assert false; return }
+    assert text_view.output.len() <= 1024
+    assert text_view.report.output_bytes == text_view.output.len()
+    assert text_view.report.output_truncated
+    assert text_view.output.contains("[output truncated")
+
+    let html = view(long_encoded, allowed, now, .Html, capped)
+    let .Ok(html_view) = html else { assert false; return }
+    assert html_view.output.len() <= 1024
+    assert html_view.report.output_bytes == html_view.output.len()
+    assert html_view.report.output_truncated
+    assert html_view.output.ends_with("</body></html>\n")
+
+    let bad_limits = Limits {
+        max_bundle_bytes: 10,
+        max_sections: 0,
+        max_section_bytes: 10,
+        max_output_bytes: 10
+    }
+    assert !limits_valid(bad_limits)
+    assert rejection_is(parse_and_verify(encoded, allowed, now, bad_limits), .InvalidLimits)
+}

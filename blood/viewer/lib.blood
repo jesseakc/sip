@@ -1,0 +1,500 @@
+namespace viewer
+
+// OBS-010 standalone offline diagnostics viewer.
+// This package is optional and replaceable: it depends on no kernel, SDK,
+// storage, network or model. It consumes synthetic support-bundle artifacts
+// (or later OBS-006/OBS-007 exports with the same schema), verifies their
+// SHA-256 manifest, enforces offline tenant/section access and expiry, and
+// renders bounded, escaped terminal or self-contained HTML output.
+
+pub const SCHEMA_VERSION: u64 = 1
+pub const HASH_ALGORITHM: str = "sha256"
+pub const MAX_BUNDLE_BYTES: u64 = 262144
+pub const MAX_SECTIONS: u64 = 32
+pub const MAX_SECTION_BYTES: u64 = 16384
+pub const MAX_OUTPUT_BYTES: u64 = 32768
+pub const HARD_MAX_BUNDLE_BYTES: u64 = 1048576
+pub const HARD_MAX_OUTPUT_BYTES: u64 = 1048576
+pub const HARD_MAX_SECTIONS: u64 = 256
+pub const HARD_MAX_SECTION_BYTES: u64 = 262144
+pub const MIN_OUTPUT_BYTES: u64 = 1024
+
+@derive(Eq, std.Json)
+pub struct Section {
+    pub name: str
+    pub kind: str
+    pub tenant_ref: u64
+    pub content: str
+}
+
+@derive(Eq, std.Json)
+pub struct Manifest {
+    pub algorithm: str
+    pub hash: str
+}
+
+@derive(Eq, std.Json)
+pub struct Bundle {
+    pub schema_version: u64
+    pub bundle_id: str
+    pub tenant_ref: u64
+    pub created_at: str
+    pub expires_at: str
+    pub sections: Vec<Section>
+    pub manifest: Manifest
+}
+
+// Local-only access context supplied by the offline operator/tool. There is no
+// hosted account or remote authorization call; the viewer trusts only this
+// caller-supplied boundary and fails closed for zero or different tenants.
+@derive(Eq)
+pub struct Access {
+    pub tenant_ref: u64
+    pub allowed_sections: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub max_bundle_bytes: u64
+    pub max_sections: u64
+    pub max_section_bytes: u64
+    pub max_output_bytes: u64
+}
+
+@derive(Copy, Eq)
+pub enum Format { Text, Html }
+
+@derive(Copy, Eq)
+pub enum RejectReason {
+    Empty,
+    TooLarge,
+    Malformed,
+    UnsupportedSchema,
+    InvalidBundle,
+    InvalidHashAlgorithm,
+    Tampered,
+    Expired,
+    NotYetValid,
+    DeniedTenant,
+    CrossTenantSection,
+    TooManySections,
+    SectionTooLarge,
+    DuplicateSection,
+    InvalidLimits
+}
+
+@derive(Eq, std.Json)
+pub struct ViewReport {
+    pub schema_version: u64
+    pub bundle_id: str
+    pub tenant_ref: u64
+    pub format: str
+    pub sections_total: u64
+    pub sections_rendered: u64
+    pub sections_forbidden: u64
+    pub output_bytes: u64
+    pub output_truncated: bool
+}
+
+@derive(Eq, std.Json)
+pub struct View {
+    pub output: str
+    pub report: ViewReport
+}
+
+pub fn default_limits() -> Limits {
+    Limits {
+        max_bundle_bytes: MAX_BUNDLE_BYTES,
+        max_sections: MAX_SECTIONS,
+        max_section_bytes: MAX_SECTION_BYTES,
+        max_output_bytes: MAX_OUTPUT_BYTES
+    }
+}
+
+pub fn limits_valid(limits: Limits) -> bool {
+    if limits.max_bundle_bytes < MIN_OUTPUT_BYTES ||
+        limits.max_bundle_bytes > HARD_MAX_BUNDLE_BYTES { return false }
+    if limits.max_sections == 0 || limits.max_sections > HARD_MAX_SECTIONS {
+        return false
+    }
+    if limits.max_section_bytes == 0 ||
+        limits.max_section_bytes > HARD_MAX_SECTION_BYTES { return false }
+    if limits.max_output_bytes < MIN_OUTPUT_BYTES ||
+        limits.max_output_bytes > HARD_MAX_OUTPUT_BYTES { return false }
+    true
+}
+
+pub fn reason_code(reason: RejectReason) -> str {
+    match reason {
+        .Empty => "empty",
+        .TooLarge => "too_large",
+        .Malformed => "malformed",
+        .UnsupportedSchema => "unsupported_schema",
+        .InvalidBundle => "invalid_bundle",
+        .InvalidHashAlgorithm => "invalid_hash_algorithm",
+        .Tampered => "tampered",
+        .Expired => "expired",
+        .NotYetValid => "not_yet_valid",
+        .DeniedTenant => "denied_tenant",
+        .CrossTenantSection => "cross_tenant_section",
+        .TooManySections => "too_many_sections",
+        .SectionTooLarge => "section_too_large",
+        .DuplicateSection => "duplicate_section",
+        .InvalidLimits => "invalid_limits"
+    }
+}
+
+pub fn format_name(format: Format) -> str {
+    match format {
+        .Text => "text",
+        .Html => "html"
+    }
+}
+
+priv fn stable_token(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let lower = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        let punctuation = b == 95 || b == 45 || b == 46
+        if !(lower || digit || punctuation) { return false }
+    }
+    true
+}
+
+priv fn hash_hex_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+priv fn canonical_utc(value: str) -> Option<std.time.Timestamp> {
+    if !value.ends_with("Z") { return .None }
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(timestamp) = parsed else { return .None }
+    if std.time.format_rfc3339(timestamp) != value { return .None }
+    .Some(timestamp)
+}
+
+// Canonical hash input is length-prefixed for section content, so any change
+// to metadata, section order, section metadata or content invalidates it.
+// The manifest itself is intentionally excluded from the hash input.
+pub fn bundle_hash(bundle: Bundle) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("sip-viewer-bundle-v1\n")
+    buf.push_str("schema_version=")
+    buf.push_u64(bundle.schema_version)
+    buf.push_str("\nbundle_id=")
+    buf.push_str(bundle.bundle_id)
+    buf.push_str("\ntenant_ref=")
+    buf.push_u64(bundle.tenant_ref)
+    buf.push_str("\ncreated_at=")
+    buf.push_str(bundle.created_at)
+    buf.push_str("\nexpires_at=")
+    buf.push_str(bundle.expires_at)
+    buf.push_str("\nsections=")
+    buf.push_u64(bundle.sections.len())
+    buf.push_str("\n")
+    for section in bundle.sections {
+        buf.push_str("section_name=")
+        buf.push_str(section.name)
+        buf.push_str("\nsection_kind=")
+        buf.push_str(section.kind)
+        buf.push_str("\nsection_tenant_ref=")
+        buf.push_u64(section.tenant_ref)
+        buf.push_str("\nsection_content_len=")
+        buf.push_u64(section.content.len())
+        buf.push_str("\nsection_content=")
+        buf.push_str(section.content)
+        buf.push_str("\n")
+    }
+    let digest = std.crypto.sha256(buf.view_of())
+    std.enc.hex_32(digest)
+}
+
+// Build a manifest-signed bundle from synthetic or exported sections.
+pub fn seal_bundle(
+    bundle_id: str,
+    tenant_ref: u64,
+    created_at: str,
+    expires_at: str,
+    sections: Vec<Section>
+) -> Bundle {
+    let bundle = Bundle {
+        schema_version: SCHEMA_VERSION,
+        bundle_id: bundle_id.clone(),
+        tenant_ref,
+        created_at: created_at.clone(),
+        expires_at: expires_at.clone(),
+        sections: sections.clone(),
+        manifest: Manifest { algorithm: "sha256", hash: "" }
+    }
+    let hash = bundle_hash(bundle)
+    bundle.manifest.hash = hash
+    bundle
+}
+
+pub fn parse_and_verify(
+    artifact: str,
+    access: Access,
+    now: std.time.Timestamp,
+    limits: Limits
+) -> Result<Bundle, RejectReason> {
+    if !limits_valid(limits) { return .Err(.InvalidLimits) }
+    if artifact.is_empty() { return .Err(.Empty) }
+    if artifact.len() > limits.max_bundle_bytes { return .Err(.TooLarge) }
+    let decoded = try std.json.decode<Bundle>(artifact)
+    let .Ok(bundle) = decoded else { return .Err(.Malformed) }
+    if bundle.schema_version != SCHEMA_VERSION {
+        return .Err(.UnsupportedSchema)
+    }
+    if bundle.tenant_ref == 0 || !stable_token(bundle.bundle_id, 128) {
+        return .Err(.InvalidBundle)
+    }
+    let .Some(created) = canonical_utc(bundle.created_at) else {
+        return .Err(.InvalidBundle)
+    }
+    let .Some(expires) = canonical_utc(bundle.expires_at) else {
+        return .Err(.InvalidBundle)
+    }
+    if expires.ns <= created.ns { return .Err(.InvalidBundle) }
+    if bundle.manifest.algorithm != HASH_ALGORITHM {
+        return .Err(.InvalidHashAlgorithm)
+    }
+    if !hash_hex_valid(bundle.manifest.hash) { return .Err(.InvalidBundle) }
+    if bundle_hash(bundle) != bundle.manifest.hash { return .Err(.Tampered) }
+    if now.ns < created.ns { return .Err(.NotYetValid) }
+    if now.ns >= expires.ns { return .Err(.Expired) }
+    if access.tenant_ref == 0 || access.tenant_ref != bundle.tenant_ref {
+        return .Err(.DeniedTenant)
+    }
+    if bundle.sections.len() > limits.max_sections {
+        return .Err(.TooManySections)
+    }
+    let names: Vec<str> = []
+    for section in bundle.sections {
+        if section.tenant_ref == 0 { return .Err(.InvalidBundle) }
+        if section.tenant_ref != bundle.tenant_ref {
+            return .Err(.CrossTenantSection)
+        }
+        if !stable_token(section.name, 64) || !stable_token(section.kind, 32) {
+            return .Err(.InvalidBundle)
+        }
+        if names.contains(section.name) { return .Err(.DuplicateSection) }
+        names.push(section.name.clone())
+        if section.content.len() > limits.max_section_bytes {
+            return .Err(.SectionTooLarge)
+        }
+    }
+    .Ok(bundle)
+}
+
+priv fn safe_char(c: std.text.Char) -> bool {
+    if c == 9 || c == 10 { return true }
+    if c < 32 || c == 127 { return false }
+    if c >= 128 && c <= 159 { return false }
+    if c == 0x200E || c == 0x200F { return false }
+    if c >= 0x202A && c <= 0x202E { return false }
+    if c >= 0x2066 && c <= 0x2069 { return false }
+    true
+}
+
+priv fn sanitize_text(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < value.len() {
+        let d = std.text.decode_char(value, at)
+        if d.c == 13 {
+            out.push_str("\n")
+        } else if safe_char(d.c) {
+            out.push_str(value[at..at + d.len])
+        } else {
+            out.push_byte(63)
+        }
+        at += d.len
+    }
+    let converted = try out.to_str()
+    let .Ok(text) = converted else { return "" }
+    text
+}
+
+priv fn escape_html(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < value.len() {
+        let d = std.text.decode_char(value, at)
+        let c = d.c
+        if c == 38 {
+            out.push_str("&amp;")
+        } else if c == 60 {
+            out.push_str("&lt;")
+        } else if c == 62 {
+            out.push_str("&gt;")
+        } else if c == 34 {
+            out.push_str("&quot;")
+        } else if c == 39 {
+            out.push_str("&#39;")
+        } else if c == 13 {
+            out.push_str("\n")
+        } else if safe_char(c) {
+            out.push_str(value[at..at + d.len])
+        } else {
+            out.push_str("&#63;")
+        }
+        at += d.len
+    }
+    let converted = try out.to_str()
+    let .Ok(text) = converted else { return "" }
+    text
+}
+
+priv fn section_allowed(section: Section, access: Access) -> bool {
+    access.tenant_ref > 0 &&
+        section.tenant_ref == access.tenant_ref &&
+        access.allowed_sections.contains(section.name)
+}
+
+priv fn count_forbidden(bundle: Bundle, access: Access) -> u64 {
+    let count: u64 = 0
+    for section in bundle.sections {
+        if !section_allowed(section, access) { count += 1 }
+    }
+    count
+}
+
+priv fn finish_bytes(buf: std.bytes.Bytes, format: Format, bundle: Bundle, access: Access, rendered: u64, truncated: bool) -> View {
+    let converted = try buf.to_str()
+    let .Ok(output) = converted else {
+        return View {
+            output: "",
+            report: ViewReport {
+                schema_version: SCHEMA_VERSION,
+                bundle_id: bundle.bundle_id.clone(),
+                tenant_ref: bundle.tenant_ref,
+                format: format_name(format),
+                sections_total: bundle.sections.len(),
+                sections_rendered: rendered,
+                sections_forbidden: count_forbidden(bundle, access),
+                output_bytes: 0,
+                output_truncated: truncated
+            }
+        }
+    }
+    let bytes = output.len()
+    View {
+        output,
+        report: ViewReport {
+            schema_version: SCHEMA_VERSION,
+            bundle_id: bundle.bundle_id.clone(),
+            tenant_ref: bundle.tenant_ref,
+            format: format_name(format),
+            sections_total: bundle.sections.len(),
+            sections_rendered: rendered,
+            sections_forbidden: count_forbidden(bundle, access),
+            output_bytes: bytes,
+            output_truncated: truncated
+        }
+    }
+}
+
+pub fn render_text(bundle: Bundle, access: Access, limits: Limits) -> View {
+    let max_bytes = limits.max_output_bytes
+    let total = bundle.sections.len()
+    let forbidden = count_forbidden(bundle, access)
+    let visible = if access.tenant_ref > 0 && access.tenant_ref == bundle.tenant_ref {
+        total - forbidden
+    } else {
+        0
+    }
+    let header = "SIP offline diagnostics viewer (text)\nbundle: ${bundle.bundle_id}\ntenant_ref: ${bundle.tenant_ref}\ncreated_at: ${bundle.created_at}\nexpires_at: ${bundle.expires_at}\nsections_total: ${total}\nsections_available: ${visible}\nsections_forbidden: ${forbidden}\n"
+    let footer = "[end of verified offline bundle]\n"
+    let note = "[output truncated: further sections omitted]\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str(header)
+    let rendered: u64 = 0
+    let truncated = false
+    if access.tenant_ref > 0 && access.tenant_ref == bundle.tenant_ref {
+        for section in bundle.sections {
+            if !section_allowed(section, access) { continue }
+            let fragment = "\n--- section: ${section.name} (${section.kind}) ---\n${sanitize_text(section.content)}\n"
+            if out.len() + fragment.len() + footer.len() <= max_bytes {
+                out.push_str(fragment)
+                rendered += 1
+            } else {
+                if out.len() + note.len() + footer.len() <= max_bytes {
+                    out.push_str(note)
+                }
+                truncated = true
+                break
+            }
+        }
+    }
+    if out.len() + footer.len() <= max_bytes {
+        out.push_str(footer)
+    }
+    finish_bytes(out, .Text, bundle, access, rendered, truncated)
+}
+
+pub fn render_html(bundle: Bundle, access: Access, limits: Limits) -> View {
+    let max_bytes = limits.max_output_bytes
+    let total = bundle.sections.len()
+    let forbidden = count_forbidden(bundle, access)
+    let visible = if access.tenant_ref > 0 && access.tenant_ref == bundle.tenant_ref {
+        total - forbidden
+    } else {
+        0
+    }
+    let safe_id = escape_html(bundle.bundle_id)
+    let safe_created = escape_html(bundle.created_at)
+    let safe_expires = escape_html(bundle.expires_at)
+    let header = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>SIP offline diagnostics</title>\n<style>body{font:14px/1.4 system-ui,sans-serif;margin:2rem;color:#111;background:#fff}pre{white-space:pre-wrap;word-break:break-word;background:#f5f5f5;padding:1rem;border-radius:4px}section{margin:1.5rem 0}h2{font-size:1rem}small{color:#555}</style>\n</head><body>\n<header><h1>SIP offline diagnostics</h1><p>bundle: ${safe_id} &middot; tenant: ${bundle.tenant_ref} &middot; created: ${safe_created} &middot; expires: ${safe_expires} &middot; sections: ${total} (available ${visible}, forbidden ${forbidden})</p></header>\n<main>\n"
+    let footer = "</main>\n<footer><small>Offline viewer artifact &middot; verified SHA-256 manifest &middot; no network or model access</small></footer>\n</body></html>\n"
+    let note = "<p>[output truncated: further sections omitted]</p>\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str(header)
+    let rendered: u64 = 0
+    let truncated = false
+    if access.tenant_ref > 0 && access.tenant_ref == bundle.tenant_ref {
+        for section in bundle.sections {
+            if !section_allowed(section, access) { continue }
+            let fragment = "<section data-section=\"${escape_html(section.name)}\"><h2>${escape_html(section.name)} <small>(${escape_html(section.kind)} &middot; tenant ${section.tenant_ref})</small></h2><pre>${escape_html(section.content)}</pre></section>\n"
+            if out.len() + fragment.len() + footer.len() <= max_bytes {
+                out.push_str(fragment)
+                rendered += 1
+            } else {
+                if out.len() + note.len() + footer.len() <= max_bytes {
+                    out.push_str(note)
+                }
+                truncated = true
+                break
+            }
+        }
+    }
+    if out.len() + footer.len() <= max_bytes {
+        out.push_str(footer)
+    }
+    finish_bytes(out, .Html, bundle, access, rendered, truncated)
+}
+
+pub fn view(
+    artifact: str,
+    access: Access,
+    now: std.time.Timestamp,
+    format: Format,
+    limits: Limits
+) -> Result<View, RejectReason> {
+    match parse_and_verify(artifact, access, now, limits) {
+        .Ok(bundle) => {
+            let rendered = match format {
+                .Text => render_text(bundle, access, limits),
+                .Html => render_html(bundle, access, limits)
+            }
+            .Ok(rendered)
+        }
+        .Err(reason) => .Err(reason)
+    }
+}

@@ -301,6 +301,54 @@ host-owned remediation execution workflow with durable approval/audit remain
 future work. Rollback is removing the package, app composition/demo command and
 workspace/package entries; the kernel and ordinary reads are unchanged.
 
+## 28 December 2026 · OBS-010 offline diagnostics viewer
+
+Added the optional replaceable [viewer package](viewer/lib.blood) and its
+documentation in [VIEWER.md](VIEWER.md). It consumes synthetic version-1
+support-bundle/diagnostics artifacts (OBS-006/OBS-007 sibling packages are not
+present in this branch), verifies a canonical length-prefixed SHA-256 manifest
+hash, rejects tampered/expired/future-dated bundles, enforces offline tenant
+and exact section allowlists, and prevents cross-tenant bundle or section
+exposure. It depends on no kernel, SDK, storage, network or model and declares
+`caps: []` with no package dependencies; removing the package and app commands
+leaves telemetry, collector and audit unchanged.
+
+Renderer output is bounded in raw bundle size, section count, per-section size
+and final output bytes. Terminal output neutralizes control/escape bytes; the
+self-contained HTML artifact has inline CSS, a restrictive CSP, no script or
+external URL, escapes all bundle values, and closes cleanly when truncated.
+The app adds `viewer-demo [FIXTURE_DIR] [OUT_HTML]` (runs valid, expired,
+tampered, cross-tenant bundle/section, forbidden section, escaping and bounds
+checks over synthetic fixtures and writes the HTML artifact) and
+`viewer-render BUNDLE TENANT SECTIONS NOW FORMAT [OUT]` for bounded local
+fixture reading. Rejections emit only stable codes, never bundle content.
+
+### What we tested
+
+Tested revision: working tree based on `79cefa6` on
+`blood/obs-010-offline-viewer`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+./out/sip viewer-demo
+./out/sip viewer-render tests/fixtures/obs-010/valid.json 1 summary,logs 2026-12-26T12:00:00Z text
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 59 passed (6 viewer tests plus prior host/collector/audit coverage) |
+| [Contract tests](tests/contracts.py) | 20 passed, including viewer demo/CLI fixtures, expiry/tamper/cross-tenant rejection without content leaks, escaping, bounds, CSP/self-contained HTML and package isolation |
+| `blood build app.main -o out/sip` | succeeded |
+
+Limitations: local access context is caller-supplied rather than authenticated;
+the minimal schema awaits real OBS-006/OBS-007 exports; no interactive search,
+trace drilldown UI, browser server, bundle generator, alerts, assistant,
+signature/WORM storage, or SQL migration. SHA-256 relies on early unaudited
+compiler crypto. Rollback removes the viewer package, app commands, fixtures
+and tests.
+
 ## 26 December 2026 · OBS-005 durable security audit
 
 Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable
