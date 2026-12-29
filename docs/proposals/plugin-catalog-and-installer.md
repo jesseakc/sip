@@ -22,6 +22,116 @@ recent scheduling/dispatch proposals
 [#109](https://github.com/jesseakc/sip/pull/109) and
 [#110](https://github.com/jesseakc/sip/pull/110).
 
+## Trades-first, plain-language product principle
+
+**This is the most important requirement for the catalog and installer: a blue-collar
+worker must understand it immediately.** A technician, shop owner, receptionist, HVAC
+installer, diesel mechanic, grounds crew lead or apartment maintenance supervisor should
+not need to know what a plugin, manifest, capability, permission, outbox, migration or
+runtime is. They should see plain answers to:
+
+1. **What is this?** One short sentence in everyday trade language.
+2. **What will it help me do?** Concrete daily benefits.
+3. **Should I turn it on?** A simple recommendation based on the work they do.
+4. **What happens if I turn it off?** Clear consequences in plain words.
+5. **How hard is it to set up?** "Works out of the box", "Connect your email", or
+   "Needs IT help".
+
+### Language rules
+
+- Lead with the job, not the technology. Say **"Track parts on your truck and in the shop"**
+  instead of "inventory domain with movement ledger and reservations".
+- Say **"See who is free right now"** instead of "availability projection and projection
+  freshness".
+- Say **"Schedule repeat maintenance so nothing gets missed"** instead of "recurring PM
+  plan with cron due projection".
+- Say **"Send the customer a confirmation and reminder"** instead of "notification rules
+  and idempotent adapter".
+- Say **"Save work orders and invoices"**, not "persistence provider and transactional
+  outbox".
+- Avoid jargon in customer-facing catalog/installer text: plugin, manifest, capability,
+  permission, schema, API, MCP, tenant, RLS, outbox, migration, webhook, OIDC, JSON,
+  runtime. Keep those terms in an optional **"Advanced / IT settings"** area for technical
+  administrators, never on the main path.
+- Use short sentences, plain verbs, familiar examples, icons and the customer's own
+  trade terms (HVAC, appliance repair, lawn equipment, auto/diesel, robotics, medical
+  devices).
+- Explain every switch with plain labels: **ON = you will use this**, **OFF = hide it for
+  now**; nothing scary, nothing permanent, can be changed later without losing records.
+
+### Guided setup for real businesses
+
+Instead of asking the user to choose from a technical list, the installer starts with a
+short plain-language conversation (skippable for advanced users):
+
+- What kind of work do you do? (HVAC, plumbing, appliance repair, apartment maintenance,
+  landscaping/lawn equipment, auto/diesel repair, robotics, medical devices, industrial
+  maintenance, warehouse/parts, other)
+- How many people go out on service calls? (just me / 2–5 / 6–20 / 20+)
+- Do you schedule repeat maintenance or inspections? (yes/no/not sure)
+- Do you send technicians to customer sites? (yes/no)
+- Do you keep parts or supplies on trucks/in a stockroom? (yes/no)
+- Do you send estimates, invoices or take payment? (yes/no/not yet)
+- Do you want reminders/confirmations sent to customers? (yes/no/not yet)
+- Do you use Outlook, Google Calendar or paper calendars? (simple choices)
+
+Based on those answers, show a **"Recommended for your business"** screen with big,
+friendly cards:
+
+> **Schedules — recommended**
+> Plan repeat maintenance so nothing gets missed.
+> Good for: HVAC tune-ups, apartment filter changes, mower service, fleet checks.
+> [ON] Use this   [OFF] Not now
+
+> **Dispatch board — recommended**
+> See who is free right now and give them the next job in a couple of clicks.
+> Good for: receptionists and dispatchers answering customer calls.
+> [ON] Use this   [OFF] Not now
+
+> **Parts & inventory — recommended**
+> Know what parts are in the shop or on the truck before you promise a repair.
+> [ON] Use this   [OFF] Not now
+
+Every default plugin is pre-selected with a plain explanation and can be turned off with
+one click. Optional plugins appear under **"More tools for your business"** with the same
+plain language. In-development/planned items are clearly marked **"Coming soon"** and
+cannot be mistaken for working features. A technician or office manager can finish setup
+on a phone or tablet during a lunch break without a manual.
+
+### Plain-language catalog fields
+
+Every catalog entry must include, alongside its technical references:
+
+- `plain_name` — everyday name (e.g. "Jobs & Work Orders", "Who's Free?" dispatch board);
+- `what_it_helps_you_do` — one sentence a shop owner immediately understands;
+- `benefits` — 2–4 concrete daily wins;
+- `typical_for` — trades/business types where it helps most;
+- `when_to_turn_on` — simple guidance;
+- `when_off` — what the user will not see/do if turned off;
+- `setup_effort` — "Works out of the box", "Connect email/calendar", "Needs IT help";
+- `advanced_notes` — technical details shown only in the IT/admin section.
+
+The plugin library/marketplace uses these plain fields as the primary UI and keeps
+technical metadata available behind an expandable "Details for IT" drawer. Search accepts
+trade words ("mower", "dishwasher", "semi truck", "filter change", "on call") not only
+technical IDs.
+
+### Installer UX acceptance criteria (in addition to the technical criteria below)
+
+- A non-technical user can complete a recommended setup without seeing the words plugin,
+  manifest, capability, permission, schema, API, tenant, outbox or migration.
+- A small HVAC office manager, apartment maintenance lead, lawn-care owner, diesel shop
+  owner or industrial maintenance supervisor can identify which tools help their job from
+  the plain descriptions alone and toggle any default tool off/on with confidence.
+- Each recommended card states what the tool does, who it is good for, and what turning it
+  off means; advanced technical details are hidden behind an explicit "Details for IT"
+  action.
+- The three default profiles produce a working set of tools immediately; a user can
+  finish setup without understanding the underlying architecture and change choices later
+  without losing records.
+- All plain-language content is tested for readability and checked to avoid unexplained
+  technical jargon on the primary install path.
+
 ## Core versus plugins
 
 ### Mandatory SIPcore components (never selectable plugins)
@@ -110,8 +220,9 @@ its manifest.
 
 ### Catalog entry fields
 
-- Identity: `id`, `name`, `version`, `sip_version`, `status`, `description`, `author`,
-  `license`, `homepage`/documentation reference.
+- Identity: `id`, `name`, `plain_name`, `version`, `sip_version`, `status`,
+  `description`, `what_it_helps_you_do`, `benefits`, `typical_for`, `when_to_turn_on`,
+  `when_off`, `setup_effort`, `author`, `license`, `homepage`/documentation reference.
 - Marketplace metadata: `category` (service, supply-chain, finance, operations,
   knowledge, infrastructure, interface, integration, tooling), `tags`, `icon`, `tier`
   (`default` or `optional`), `default_selected`, `disableable`, `minimum_plan`,
