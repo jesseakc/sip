@@ -1,0 +1,306 @@
+namespace field_service
+
+// Technician briefing builder with explicit role/field filtering. The builder is
+// pure: it never reads storage, the network, or a clock and never emits a field
+// the audience is not allowed to see. Redacted field names are reported, not
+// their values.
+
+@derive(Copy, Eq)
+pub enum BriefingRole { Technician, CrewLead, Dispatcher }
+
+pub fn briefing_role_name(role: BriefingRole) -> str {
+    match role {
+        .Technician => "technician",
+        .CrewLead => "crew_lead",
+        .Dispatcher => "dispatcher"
+    }
+}
+
+pub fn parse_briefing_role(text: str) -> Option<BriefingRole> {
+    match text {
+        "technician" => .Some(.Technician),
+        "crew_lead" => .Some(.CrewLead),
+        "dispatcher" => .Some(.Dispatcher),
+        _ => .None
+    }
+}
+
+pub fn briefing_field_visible(role: BriefingRole, field_name: str) -> bool {
+    match role {
+        .CrewLead => true,
+        .Technician => field_name != "internal_notes",
+        .Dispatcher => match field_name {
+            "customer_name" => true,
+            "contact_name" => true,
+            "email" => true,
+            "phone" => true,
+            "address" => true,
+            "equipment" => true,
+            "checklist" => true,
+            "parts" => true,
+            _ => false
+        }
+    }
+}
+
+pub struct BriefingPart {
+    pub part_number: str
+    pub name: str
+    pub quantity: u64
+    pub ready: bool
+    pub approval_required: bool
+}
+
+pub struct SafetyDoc {
+    pub id: str
+    pub title: str
+    pub required: bool
+}
+
+pub struct BriefingHistory {
+    pub occurred_on: str
+    pub summary: str
+    pub visibility: str
+}
+
+pub struct BriefingInput {
+    pub visit: ServiceCall
+    pub customer: Customer
+    pub address: ServiceAddress
+    pub equipment: Equipment
+    pub technician: Technician
+    pub plan: Option<PmPlan>
+    pub parts: Vec<BriefingPart>
+    pub safety_docs: Vec<SafetyDoc>
+    pub history: Vec<BriefingHistory>
+    pub internal_notes: str
+}
+
+pub struct BriefingField {
+    pub name: str
+    pub value: str
+}
+
+pub struct BriefingSection {
+    pub key: str
+    pub title: str
+    pub fields: Vec<BriefingField>
+}
+
+pub struct TechnicianBriefing {
+    pub visit_id: str
+    pub role: BriefingRole
+    pub generated_at: str
+    pub sections: Vec<BriefingSection>
+    pub redacted_fields: Vec<str>
+    pub denied_sections: Vec<str>
+}
+
+priv fn push_field(
+    role: BriefingRole,
+    name: str,
+    value: str,
+    mut fields: Vec<BriefingField>,
+    mut redacted: Vec<str>
+) {
+    if briefing_field_visible(role, name) {
+        fields.push(BriefingField { name: name.clone(), value: value.clone() })
+    } else if !redacted.contains(name.clone()) {
+        redacted.push(name.clone())
+    }
+}
+
+priv fn push_section(
+    key: str,
+    title: str,
+    fields: Vec<BriefingField>,
+    mut sections: Vec<BriefingSection>,
+    mut denied: Vec<str>
+) {
+    if fields.is_empty() {
+        if !denied.contains(key.clone()) { denied.push(key.clone()) }
+        return
+    }
+    sections.push(BriefingSection { key: key.clone(), title: title.clone(), fields: fields.clone() })
+}
+
+priv fn redacted_contains(redacted: Vec<str>, name: str) -> bool {
+    redacted.contains(name.clone())
+}
+
+pub fn build_briefing(
+    input: BriefingInput,
+    role: BriefingRole,
+    generated_at: str
+) -> Result<TechnicianBriefing, FieldError> {
+    let visit = input.visit.clone()
+    match validate_call(visit) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    match validate_customer(input.customer) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    match validate_address(input.address) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    match validate_equipment(input.equipment) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    match validate_technician(input.technician) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !timestamp_valid(generated_at) { return .Err(.InvalidTimestamp) }
+    if input.parts.len() > MAX_ITEMS || input.safety_docs.len() > MAX_ITEMS ||
+        input.history.len() > MAX_ITEMS {
+        return .Err(.TooManyItems)
+    }
+    if !safe_text(input.internal_notes, MAX_NOTES_LEN, true) {
+        return .Err(.InvalidText)
+    }
+    let customer = input.customer.clone()
+    let address = input.address.clone()
+    let equipment = input.equipment.clone()
+    let technician = input.technician.clone()
+    let same_tenant = customer.tenant == visit.tenant && address.tenant == visit.tenant &&
+        equipment.tenant == visit.tenant && technician.tenant == visit.tenant
+    if !same_tenant { return .Err(.BriefingMismatch) }
+    if customer.id != visit.customer_id || address.id != visit.address_id ||
+        equipment.id != visit.equipment_id || equipment.asset_id != visit.asset_id {
+        return .Err(.BriefingMismatch)
+    }
+    match visit.technician_id {
+        .Some(assigned) => {
+            if assigned != technician.id { return .Err(.BriefingMismatch) }
+        },
+        .None => {
+            if role != .Dispatcher { return .Err(.BriefingMismatch) }
+        }
+    }
+    match input.plan {
+        .Some(plan) => {
+            match validate_pm_plan(plan) {
+                .Ok(_) => {},
+                .Err(error) => { return .Err(error) }
+            }
+            if plan.tenant != visit.tenant || plan.asset_id != visit.asset_id {
+                return .Err(.BriefingMismatch)
+            }
+        },
+        .None => {}
+    }
+
+    let redacted: Vec<str> = []
+    let denied: Vec<str> = []
+    let sections: Vec<BriefingSection> = []
+
+    // Customer section
+    let fields: Vec<BriefingField> = []
+    push_field(role, "customer_name", customer.name, mut fields, mut redacted)
+    push_field(role, "contact_name", customer.contact_name, mut fields, mut redacted)
+    push_field(role, "email", customer.email, mut fields, mut redacted)
+    push_field(role, "phone", customer.phone, mut fields, mut redacted)
+    if !input.internal_notes.is_empty() {
+        push_field(role, "internal_notes", input.internal_notes, mut fields, mut redacted)
+    }
+    push_section("customer", "Customer", fields, mut sections, mut denied)
+
+    // Site / access section
+    let fields: Vec<BriefingField> = []
+    let address_text = "${address.line1}, ${address.city}, ${address.region_code} ${address.postal_code}, ${address.country}"
+    push_field(role, "address", address_text, mut fields, mut redacted)
+    if !address.access_notes.is_empty() {
+        push_field(role, "access_notes", address.access_notes, mut fields, mut redacted)
+    }
+    if !address.gate_code.is_empty() {
+        push_field(role, "gate_code", address.gate_code, mut fields, mut redacted)
+    }
+    push_section("site", "Site and access", fields, mut sections, mut denied)
+
+    // Equipment section
+    let fields: Vec<BriefingField> = []
+    let equipment_text = "${equipment.name} (${equipment.model}, serial ${equipment.serial}) at ${equipment.location_note}"
+    push_field(role, "equipment", equipment_text, mut fields, mut redacted)
+    push_section("equipment", "Equipment", fields, mut sections, mut denied)
+
+    // Checklist section (snapshot from the plan when present)
+    let fields: Vec<BriefingField> = []
+    match input.plan {
+        .Some(plan) => {
+            let checklist = plan.checklist.clone()
+            let digest = checklist_snapshot_digest(checklist)
+            let header = "template ${checklist.template_id} v${checklist.template_version} snapshot ${digest}"
+            push_field(role, "checklist", header, mut fields, mut redacted)
+            for item in checklist.items {
+                let line = "${item.id} ${item.key} ${item.kind} required=${item.required}: ${item.prompt}"
+                push_field(role, "checklist", line, mut fields, mut redacted)
+            }
+        },
+        .None => {
+            match visit.checklist_id {
+                .Some(id) => {
+                    push_field(role, "checklist", "template ${id} (no snapshot available)",
+                        mut fields, mut redacted)
+                },
+                .None => {}
+            }
+        }
+    }
+    push_section("checklist", "Checklist", fields, mut sections, mut denied)
+
+    // Parts / disposables section
+    let fields: Vec<BriefingField> = []
+    for part in input.parts.clone() {
+        let state = if part.ready { "ready" } else { "not_ready" }
+        let approval = if part.approval_required { "required" } else { "none" }
+        let line = "${part.part_number} ${part.name} qty=${part.quantity} ${state} approval=${approval}"
+        push_field(role, "parts", line, mut fields, mut redacted)
+    }
+    push_section("parts", "Parts and disposables", fields, mut sections, mut denied)
+
+    // Safety documentation section
+    let fields: Vec<BriefingField> = []
+    for doc in input.safety_docs.clone() {
+        if !safe_text(doc.title, MAX_TEXT_LEN, false) { return .Err(.InvalidText) }
+        let required = if doc.required { "required" } else { "optional" }
+        let line = "${doc.id} ${doc.title} (${required})"
+        push_field(role, "safety_docs", line, mut fields, mut redacted)
+    }
+    push_section("safety", "Safety documentation", fields, mut sections, mut denied)
+
+    // History section with per-role visibility filtering
+    let fields: Vec<BriefingField> = []
+    for entry in input.history.clone() {
+        if !date_valid(entry.occurred_on) || !safe_text(entry.summary, MAX_TEXT_LEN, false) {
+            return .Err(.InvalidText)
+        }
+        let visibility_ok = match entry.visibility {
+            "field" => true,
+            "public" => true,
+            "internal" => role == .CrewLead,
+            _ => false
+        }
+        if !visibility_ok {
+            if !redacted_contains(redacted, "history") {
+                redacted.push("history")
+            }
+            continue
+        }
+        let line = "${entry.occurred_on} ${entry.summary}"
+        push_field(role, "history", line, mut fields, mut redacted)
+    }
+    push_section("history", "Service history", fields, mut sections, mut denied)
+
+    .Ok(TechnicianBriefing {
+        visit_id: visit.id.clone(),
+        role,
+        generated_at: generated_at.clone(),
+        sections,
+        redacted_fields: redacted,
+        denied_sections: denied
+    })
+}

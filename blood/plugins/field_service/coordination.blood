@@ -1,0 +1,1097 @@
+namespace field_service
+
+// Customer coordination: contact preferences and consent, signed and expiring
+// action tokens with deterministic HMAC verification, confirm/reschedule/cancel
+// semantics, versioned deterministic email/SMS templates with AI disabled, and
+// reminder/retry/idempotency handling for outbound messages.
+
+@derive(Copy, Eq)
+pub enum ContactChannel { Email, Sms, Phone }
+
+pub fn contact_channel_name(channel: ContactChannel) -> str {
+    match channel {
+        .Email => "email",
+        .Sms => "sms",
+        .Phone => "phone"
+    }
+}
+
+pub fn parse_contact_channel(text: str) -> Option<ContactChannel> {
+    match text {
+        "email" => .Some(.Email),
+        "sms" => .Some(.Sms),
+        "phone" => .Some(.Phone),
+        _ => .None
+    }
+}
+
+pub struct ContactPreference {
+    pub customer_id: str
+    pub tenant: str
+    pub email: str
+    pub phone: str
+    pub preferred: ContactChannel
+    pub email_consent: bool
+    pub sms_consent: bool
+    pub timezone: str
+    pub locale: str
+}
+
+pub fn validate_contact_preference(preference: ContactPreference) -> Result<(), FieldError> {
+    if !identifier_valid(preference.customer_id) { return .Err(.InvalidIdentifier) }
+    if !tenant_valid(preference.tenant) { return .Err(.InvalidTenant) }
+    if !email_valid(preference.email) { return .Err(.InvalidContactPreference) }
+    if !phone_valid(preference.phone) { return .Err(.InvalidContactPreference) }
+    if !timezone_valid(preference.timezone) { return .Err(.InvalidTimezone) }
+    if !token_valid(preference.locale) { return .Err(.InvalidContactPreference) }
+    .Ok(())
+}
+
+pub fn channel_consented(preference: ContactPreference, channel: ContactChannel) -> bool {
+    match channel {
+        .Email => preference.email_consent,
+        .Sms => preference.sms_consent,
+        .Phone => false
+    }
+}
+
+pub fn allowed_channels(preference: ContactPreference) -> Vec<ContactChannel> {
+    let channels: Vec<ContactChannel> = []
+    if preference.email_consent { channels.push(.Email) }
+    if preference.sms_consent { channels.push(.Sms) }
+    channels
+}
+
+// Preferred channel is honored only when consented; otherwise fall back to a
+// consented automated channel. Phone is never used for automated messages.
+pub fn choose_channel(preference: ContactPreference) -> Option<ContactChannel> {
+    if preference.preferred is .Email | .Sms {
+        if channel_consented(preference, preference.preferred) {
+            return .Some(preference.preferred)
+        }
+    }
+    if preference.email_consent { return .Some(.Email) }
+    if preference.sms_consent { return .Some(.Sms) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Signed, expiring action tokens
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum CoordinationAction { Confirm, Reschedule, Cancel }
+
+pub fn coordination_action_name(action: CoordinationAction) -> str {
+    match action {
+        .Confirm => "confirm",
+        .Reschedule => "reschedule",
+        .Cancel => "cancel"
+    }
+}
+
+pub fn parse_coordination_action(text: str) -> Option<CoordinationAction> {
+    match text {
+        "confirm" => .Some(.Confirm),
+        "reschedule" => .Some(.Reschedule),
+        "cancel" => .Some(.Cancel),
+        _ => .None
+    }
+}
+
+pub struct ActionToken {
+    pub token_id: str
+    pub tenant: str
+    pub visit_id: str
+    pub action: CoordinationAction
+    pub customer_id: str
+    pub issued_at: str
+    pub expires_at: str
+    pub nonce: str
+    pub signature: str
+}
+
+pub struct VerifiedAction {
+    pub token_id: str
+    pub tenant: str
+    pub visit_id: str
+    pub action: CoordinationAction
+    pub customer_id: str
+    pub issued_at: str
+    pub expires_at: str
+    pub nonce: str
+}
+
+pub fn action_token_payload(token: ActionToken) -> str {
+    "action-v1\n${token.tenant}\n${token.visit_id}\n${coordination_action_name(token.action)}\n${token.customer_id}\n${token.issued_at}\n${token.expires_at}\n${token.nonce}"
+}
+
+pub struct ActionTokenInput {
+    pub token_id: str
+    pub tenant: str
+    pub visit_id: str
+    pub action: CoordinationAction
+    pub customer_id: str
+    pub issued_at: str
+    pub expires_at: str
+    pub nonce: str
+}
+
+pub fn sign_action_token(
+    input: ActionTokenInput,
+    secret: str
+) -> Result<ActionToken, FieldError> {
+    if !token_valid(input.token_id) || !identifier_valid(input.visit_id) ||
+        !identifier_valid(input.customer_id) || !token_valid(input.nonce) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !tenant_valid(input.tenant) { return .Err(.InvalidTenant) }
+    if !timestamp_valid(input.issued_at) || !timestamp_valid(input.expires_at) {
+        return .Err(.InvalidTimestamp)
+    }
+    let .Some(issued) = parse_epoch(input.issued_at) else { return .Err(.InvalidTimestamp) }
+    let .Some(expires) = parse_epoch(input.expires_at) else { return .Err(.InvalidTimestamp) }
+    if expires <= issued || expires - issued > 2592000 {
+        return .Err(.InvalidToken)
+    }
+    if secret.is_empty() || secret.len() > 128 { return .Err(.InvalidToken) }
+    let unsigned = ActionToken {
+        token_id: input.token_id.clone(), tenant: input.tenant.clone(),
+        visit_id: input.visit_id.clone(), action: input.action,
+        customer_id: input.customer_id.clone(), issued_at: input.issued_at.clone(),
+        expires_at: input.expires_at.clone(), nonce: input.nonce.clone(), signature: ""
+    }
+    let signature = hmac_hex(secret, action_token_payload(unsigned))
+    .Ok(ActionToken {
+        token_id: unsigned.token_id.clone(), tenant: unsigned.tenant.clone(),
+        visit_id: unsigned.visit_id.clone(), action: unsigned.action,
+        customer_id: unsigned.customer_id.clone(), issued_at: unsigned.issued_at.clone(),
+        expires_at: unsigned.expires_at.clone(), nonce: unsigned.nonce.clone(),
+        signature
+    })
+}
+
+pub fn verify_action_token(
+    token: ActionToken,
+    secret: str,
+    now_utc: str
+) -> Result<VerifiedAction, FieldError> {
+    if !token_valid(token.token_id) || !identifier_valid(token.visit_id) ||
+        !identifier_valid(token.customer_id) || !token_valid(token.nonce) {
+        return .Err(.InvalidToken)
+    }
+    if !tenant_valid(token.tenant) { return .Err(.InvalidToken) }
+    if !timestamp_valid(token.issued_at) || !timestamp_valid(token.expires_at) ||
+        !timestamp_valid(now_utc) {
+        return .Err(.InvalidTimestamp)
+    }
+    if !hash_hex_valid(token.signature) { return .Err(.TokenMismatch) }
+    if secret.is_empty() || secret.len() > 128 { return .Err(.InvalidToken) }
+    let expected = hmac_hex(secret, action_token_payload(token))
+    if expected != token.signature { return .Err(.TokenMismatch) }
+    let .Some(issued) = parse_epoch(token.issued_at) else { return .Err(.InvalidTimestamp) }
+    let .Some(expires) = parse_epoch(token.expires_at) else { return .Err(.InvalidTimestamp) }
+    let .Some(now) = parse_epoch(now_utc) else { return .Err(.InvalidTimestamp) }
+    if expires <= issued { return .Err(.InvalidToken) }
+    if now < issued { return .Err(.TokenNotYetValid) }
+    if now >= expires { return .Err(.TokenExpired) }
+    .Ok(VerifiedAction {
+        token_id: token.token_id.clone(), tenant: token.tenant.clone(),
+        visit_id: token.visit_id.clone(), action: token.action,
+        customer_id: token.customer_id.clone(), issued_at: token.issued_at.clone(),
+        expires_at: token.expires_at.clone(), nonce: token.nonce.clone()
+    })
+}
+
+pub fn verify_and_consume_token(
+    token: ActionToken,
+    secret: str,
+    now_utc: str,
+    used_nonces: Vec<str>
+) -> Result<VerifiedAction, FieldError> {
+    let verified = verify_action_token(token, secret, now_utc)?
+    if used_nonces.contains(verified.nonce.clone()) {
+        return .Err(.TokenUsed)
+    }
+    .Ok(verified)
+}
+
+// ---------------------------------------------------------------------------
+// Versioned deterministic templates (AI disabled)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TemplateChannel { Email, Sms }
+
+pub fn template_channel_name(channel: TemplateChannel) -> str {
+    match channel {
+        .Email => "email",
+        .Sms => "sms"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MessageKind { ConfirmationRequest, Reminder, Confirmed, Rescheduled, Cancelled }
+
+pub fn message_kind_name(kind: MessageKind) -> str {
+    match kind {
+        .ConfirmationRequest => "confirmation_request",
+        .Reminder => "reminder",
+        .Confirmed => "confirmed",
+        .Rescheduled => "rescheduled",
+        .Cancelled => "cancelled"
+    }
+}
+
+pub fn parse_message_kind(text: str) -> Option<MessageKind> {
+    match text {
+        "confirmation_request" => .Some(.ConfirmationRequest),
+        "reminder" => .Some(.Reminder),
+        "confirmed" => .Some(.Confirmed),
+        "rescheduled" => .Some(.Rescheduled),
+        "cancelled" => .Some(.Cancelled),
+        _ => .None
+    }
+}
+
+pub struct MessageTemplate {
+    pub id: str
+    pub version: u64
+    pub kind: MessageKind
+    pub channel: TemplateChannel
+    pub subject: Option<str>
+    pub body: str
+    pub required_vars: Vec<str>
+    pub ai_enabled: bool
+}
+
+pub fn ai_templates_enabled() -> bool { false }
+
+priv fn template_var_allowed(name: str) -> bool {
+    match name {
+        "customer_name" => true,
+        "visit_id" => true,
+        "window" => true,
+        "address" => true,
+        "technician_name" => true,
+        "reason" => true,
+        "action_url" => true,
+        _ => false
+    }
+}
+
+pub fn template_valid(template: MessageTemplate) -> bool {
+    if !token_valid(template.id) { return false }
+    if template.version < 1 || template.version > 2 { return false }
+    if template.ai_enabled { return false }
+    match template.channel {
+        .Email => {
+            let .Some(subject) = template.subject else { return false }
+            if !safe_text(subject, MAX_TEXT_LEN, false) { return false }
+        },
+        .Sms => {
+            if template.subject.is_some() { return false }
+        }
+    }
+    if !safe_text(template.body, 640, false) { return false }
+    if template.required_vars.is_empty() || template.required_vars.len() > 8 {
+        return false
+    }
+    let seen: Vec<str> = []
+    for name in template.required_vars {
+        if !template_var_allowed(name) { return false }
+        if seen.contains(name.clone()) { return false }
+        seen.push(name.clone())
+    }
+    true
+}
+
+priv fn template_subject(kind: MessageKind, version: u64) -> Option<str> {
+    if version == 1 {
+        return match kind {
+            .ConfirmationRequest => .Some("Confirm service visit {visit_id}"),
+            .Reminder => .Some("Service visit reminder {visit_id}"),
+            .Confirmed => .Some("Service visit confirmed {visit_id}"),
+            .Rescheduled => .Some("Service visit rescheduled {visit_id}"),
+            .Cancelled => .Some("Service visit cancelled {visit_id}")
+        }
+    }
+    match kind {
+        .ConfirmationRequest => .Some("Action needed: confirm visit {visit_id}"),
+        .Reminder => .Some("Upcoming visit reminder {visit_id}"),
+        .Confirmed => .Some("Confirmed: visit {visit_id}"),
+        .Rescheduled => .Some("Rescheduled: visit {visit_id}"),
+        .Cancelled => .Some("Cancelled: visit {visit_id}")
+    }
+}
+
+priv fn template_body(kind: MessageKind, version: u64, channel: TemplateChannel) -> str {
+    if version == 1 {
+        return match kind {
+            .ConfirmationRequest => "Hello {customer_name}, please confirm your service visit {visit_id} on {window} at {address}. Confirm or reschedule: {action_url}",
+            .Reminder => "Reminder: visit {visit_id} for {customer_name} is scheduled for {window}. Technician: {technician_name}.",
+            .Confirmed => "Thank you {customer_name}. Visit {visit_id} on {window} is confirmed. Technician: {technician_name}.",
+            .Rescheduled => "Hello {customer_name}, visit {visit_id} has been rescheduled to {window}. Technician: {technician_name}.",
+            .Cancelled => "Hello {customer_name}, visit {visit_id} on {window} has been cancelled. Reason: {reason}."
+        }
+    }
+    let base = match kind {
+        .ConfirmationRequest => "Hello {customer_name}, confirm visit {visit_id} on {window} at {address} using {action_url}.",
+        .Reminder => "Reminder: visit {visit_id} on {window} at {address}. Technician: {technician_name}.",
+        .Confirmed => "Visit {visit_id} on {window} is confirmed for {customer_name}. Technician: {technician_name}.",
+        .Rescheduled => "Visit {visit_id} for {customer_name} is rescheduled to {window} at {address}. Technician: {technician_name}.",
+        .Cancelled => "Visit {visit_id} on {window} for {customer_name} is cancelled. Reason: {reason}."
+    }
+    match channel {
+        .Email => "${base} This message was generated from a fixed template.",
+        .Sms => "${base} Fixed template v2."
+    }
+}
+
+priv fn template_required_vars(kind: MessageKind) -> Vec<str> {
+    match kind {
+        .ConfirmationRequest => ["customer_name", "visit_id", "window", "address", "action_url"],
+        .Reminder => ["visit_id", "customer_name", "window", "technician_name"],
+        .Confirmed => ["customer_name", "visit_id", "window", "technician_name"],
+        .Rescheduled => ["customer_name", "visit_id", "window", "technician_name"],
+        .Cancelled => ["customer_name", "visit_id", "window", "reason"]
+    }
+}
+
+pub fn resolve_template(
+    kind: MessageKind,
+    channel: TemplateChannel,
+    version: u64
+) -> Option<MessageTemplate> {
+    if version != 1 && version != 2 { return .None }
+    let id = "${message_kind_name(kind)}.${template_channel_name(channel)}.v${version}"
+    let subject: Option<str> = match channel {
+        .Email => template_subject(kind, version),
+        .Sms => .None
+    }
+    let template = MessageTemplate {
+        id, version, kind, channel, subject,
+        body: template_body(kind, version, channel),
+        required_vars: template_required_vars(kind),
+        ai_enabled: false
+    }
+    if !template_valid(template) { return .None }
+    .Some(template)
+}
+
+pub struct TemplateVars {
+    pub customer_name: str
+    pub visit_id: str
+    pub window: str
+    pub address: str
+    pub technician_name: str
+    pub reason: str
+    pub action_url: str
+}
+
+pub struct RenderedMessage {
+    pub template_id: str
+    pub version: u64
+    pub kind: MessageKind
+    pub channel: TemplateChannel
+    pub subject: Option<str>
+    pub body: str
+    pub ai_generated: bool
+}
+
+priv fn var_value(vars: TemplateVars, name: str) -> Option<str> {
+    match name {
+        "customer_name" => .Some(vars.customer_name.clone()),
+        "visit_id" => .Some(vars.visit_id.clone()),
+        "window" => .Some(vars.window.clone()),
+        "address" => .Some(vars.address.clone()),
+        "technician_name" => .Some(vars.technician_name.clone()),
+        "reason" => .Some(vars.reason.clone()),
+        "action_url" => .Some(vars.action_url.clone()),
+        _ => .None
+    }
+}
+
+priv fn interpolation_value_valid(value: str) -> bool {
+    !value.is_empty() && value.len() <= MAX_TEXT_LEN && !value.contains("{") &&
+        !value.contains("}") && safe_text(value, MAX_TEXT_LEN, false)
+}
+
+pub fn render_template(
+    template: MessageTemplate,
+    vars: TemplateVars
+) -> Result<RenderedMessage, FieldError> {
+    if !template_valid(template) { return .Err(.InvalidTemplate) }
+    let body_text = template.body.clone()
+    let subject_text: Option<str> = match template.subject {
+        .Some(value) => .Some(value.clone()),
+        .None => .None
+    }
+    let rendered_body = body_text
+    let rendered_subject: Option<str> = subject_text.clone()
+    for name in template.required_vars.clone() {
+        let .Some(raw) = var_value(vars, name) else {
+            return .Err(.InvalidTemplateVars)
+        }
+        if !interpolation_value_valid(raw) {
+            return .Err(.InvalidTemplateVars)
+        }
+        let placeholder = "{${name}}"
+        rendered_body = rendered_body.replace(placeholder, raw)
+        let current_subject = rendered_subject.clone()
+        match current_subject {
+            .Some(current) => {
+                rendered_subject = .Some(current.replace(placeholder, raw))
+            },
+            .None => {}
+        }
+    }
+    if rendered_body.contains("{") || rendered_body.contains("}") {
+        return .Err(.InvalidTemplate)
+    }
+    match rendered_subject {
+        .Some(current) => {
+            if current.contains("{") || current.contains("}") ||
+                !safe_text(current, MAX_TEXT_LEN, false) {
+                return .Err(.InvalidTemplate)
+            }
+        },
+        .None => {}
+    }
+    let max_body = if template.channel == .Sms { 480 } else { 640 }
+    if rendered_body.len() > max_body || !safe_text(rendered_body, max_body, false) {
+        return .Err(.InvalidTemplate)
+    }
+    .Ok(RenderedMessage {
+        template_id: template.id.clone(), version: template.version,
+        kind: template.kind, channel: template.channel,
+        subject: rendered_subject, body: rendered_body, ai_generated: false
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Outbound message queue: enqueue, reminders, retry/backoff, idempotency
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum MessageStatus { Queued, Sent, RetryScheduled, DeadLetter, Cancelled }
+
+pub fn message_status_name(status: MessageStatus) -> str {
+    match status {
+        .Queued => "queued",
+        .Sent => "sent",
+        .RetryScheduled => "retry_scheduled",
+        .DeadLetter => "dead_letter",
+        .Cancelled => "cancelled"
+    }
+}
+
+pub struct MessageRequest {
+    pub visit_id: str
+    pub customer_id: str
+    pub kind: MessageKind
+    pub template_version: u64
+    pub requested_channel: Option<TemplateChannel>
+    pub customer_name: str
+    pub address: str
+    pub window_text: str
+    pub technician_name: str
+    pub reason: str
+    pub action_url: str
+    pub dedup_tag: str
+}
+
+pub struct OutboundMessage {
+    pub id: str
+    pub tenant: str
+    pub visit_id: str
+    pub customer_id: str
+    pub kind: MessageKind
+    pub channel: TemplateChannel
+    pub template_version: u64
+    pub to: str
+    pub subject: Option<str>
+    pub body: str
+    pub dedup_key: str
+    pub idempotency_key: str
+    pub status: MessageStatus
+    pub attempts: u64
+    pub max_attempts: u64
+    pub next_attempt_at: Option<str>
+    pub last_error: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub struct MessageIdempotency {
+    pub key: str
+    pub action: str
+    pub digest: str
+    pub message_id: str
+    pub recorded_at: str
+}
+
+pub struct Messenger {
+    pub tenant: str
+    pub messages: Vec<OutboundMessage>
+    pub records: Vec<MessageIdempotency>
+}
+
+pub fn new_messenger(tenant: str) -> Result<Messenger, FieldError> {
+    if !tenant_valid(tenant) { return .Err(.InvalidTenant) }
+    let messages: Vec<OutboundMessage> = []
+    let records: Vec<MessageIdempotency> = []
+    .Ok(Messenger { tenant: tenant.clone(), messages, records })
+}
+
+priv fn choose_message_channel(
+    preference: ContactPreference,
+    requested: Option<TemplateChannel>
+) -> Option<TemplateChannel> {
+    match requested {
+        .Some(.Email) => {
+            if preference.email_consent { .Some(.Email) } else { .None }
+        },
+        .Some(.Sms) => {
+            if preference.sms_consent { .Some(.Sms) } else { .None }
+        },
+        .None => {
+            if preference.preferred == .Email && preference.email_consent {
+                return .Some(.Email)
+            }
+            if preference.preferred == .Sms && preference.sms_consent {
+                return .Some(.Sms)
+            }
+            if preference.email_consent { return .Some(.Email) }
+            if preference.sms_consent { return .Some(.Sms) }
+            .None
+        }
+    }
+}
+
+priv fn message_digest(request: MessageRequest) -> str {
+    let channel = match request.requested_channel {
+        .Some(.Email) => "email",
+        .Some(.Sms) => "sms",
+        .None => ""
+    }
+    let raw = "message:${request.visit_id}|${request.customer_id}|${message_kind_name(request.kind)}|${request.template_version}|${channel}|${request.customer_name}|${request.address}|${request.window_text}|${request.technician_name}|${request.reason}|${request.action_url}|${request.dedup_tag}"
+    sha256_hex(raw)
+}
+
+priv fn message_dedup_key(
+    tenant: str,
+    request: MessageRequest,
+    channel: TemplateChannel
+) -> str {
+    "${tenant}|${request.visit_id}|${request.customer_id}|${message_kind_name(request.kind)}|${request.template_version}|${template_channel_name(channel)}|${request.dedup_tag}"
+}
+
+priv fn find_message(messenger: Messenger, id: str) -> Option<OutboundMessage> {
+    for message in messenger.messages {
+        if message.id == id && message.tenant == messenger.tenant {
+            return .Some(message.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_message_index(messenger: Messenger, id: str) -> Option<u64> {
+    for i in 0..messenger.messages.len() {
+        if messenger.messages[i].id == id && messenger.messages[i].tenant == messenger.tenant {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn validate_messenger(messenger: Messenger) -> Result<(), FieldError> {
+    if !tenant_valid(messenger.tenant) { return .Err(.InvalidTenant) }
+    if messenger.messages.len() > MAX_MESSAGES || messenger.records.len() > MAX_RECORDS {
+        return .Err(.TooManyItems)
+    }
+    let ids: Vec<str> = []
+    let dedups: Vec<str> = []
+    for message in messenger.messages.clone() {
+        if !token_valid(message.id) || !identifier_valid(message.visit_id) ||
+            !identifier_valid(message.customer_id) || message.tenant != messenger.tenant {
+            return .Err(.TenantMismatch)
+        }
+        if ids.contains(message.id.clone()) { return .Err(.InvalidDelivery) }
+        ids.push(message.id.clone())
+        if dedups.contains(message.dedup_key.clone()) { return .Err(.InvalidDelivery) }
+        dedups.push(message.dedup_key.clone())
+        if message.max_attempts == 0 || message.max_attempts > MAX_ATTEMPTS ||
+            message.attempts > message.max_attempts {
+            return .Err(.InvalidDelivery)
+        }
+        if !timestamp_valid(message.created_at) || !timestamp_valid(message.updated_at) {
+            return .Err(.InvalidTimestamp)
+        }
+        match message.next_attempt_at {
+            .Some(value) => {
+                if !timestamp_valid(value) { return .Err(.InvalidTimestamp) }
+            },
+            .None => {}
+        }
+    }
+    let keys: Vec<str> = []
+    for record in messenger.records.clone() {
+        if !token_valid(record.key) || !hash_hex_valid(record.digest) ||
+            !timestamp_valid(record.recorded_at) {
+            return .Err(.InvalidRule)
+        }
+        if keys.contains(record.key.clone()) { return .Err(.IdempotencyConflict) }
+        keys.push(record.key.clone())
+    }
+    .Ok(())
+}
+
+pub fn enqueue_message(
+    messenger: Messenger,
+    request: MessageRequest,
+    preference: ContactPreference,
+    key: str,
+    now_utc: str
+) -> Result<Messenger, FieldError> {
+    match validate_messenger(messenger) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    match validate_contact_preference(preference) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !token_valid(key) { return .Err(.InvalidIdempotencyKey) }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    if !identifier_valid(request.visit_id) || !identifier_valid(request.customer_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !request.dedup_tag.is_empty() && !token_valid(request.dedup_tag) {
+        return .Err(.InvalidText)
+    }
+    if preference.tenant != messenger.tenant || preference.customer_id != request.customer_id {
+        return .Err(.TenantMismatch)
+    }
+    let digest = message_digest(request)
+    for record in messenger.records.clone() {
+        if record.key == key {
+            let replay = record.action == "enqueue" && record.digest == digest
+            if replay {
+                match find_message(messenger, record.message_id) {
+                    .Some(_) => return .Ok(messenger.clone()),
+                    .None => return .Err(.IdempotencyConflict)
+                }
+            }
+            return .Err(.IdempotencyConflict)
+        }
+    }
+    if messenger.messages.len() >= MAX_MESSAGES { return .Err(.TooManyItems) }
+    if messenger.records.len() >= MAX_RECORDS { return .Err(.TooManyItems) }
+    let .Some(channel) = choose_message_channel(preference, request.requested_channel) else {
+        return .Err(.MissingConsent)
+    }
+    if request.template_version != 1 && request.template_version != 2 {
+        return .Err(.InvalidTemplateVersion)
+    }
+    let .Some(template) = resolve_template(request.kind, channel, request.template_version) else {
+        return .Err(.UnknownTemplate)
+    }
+    let vars = TemplateVars {
+        customer_name: request.customer_name.clone(),
+        visit_id: request.visit_id.clone(),
+        window: request.window_text.clone(),
+        address: request.address.clone(),
+        technician_name: request.technician_name.clone(),
+        reason: request.reason.clone(),
+        action_url: request.action_url.clone()
+    }
+    let rendered = match render_template(template, vars) {
+        .Ok(value) => value,
+        .Err(error) => { return .Err(error) }
+    }
+    let dedup_key = message_dedup_key(messenger.tenant, request, channel)
+    for existing in messenger.messages.clone() {
+        if existing.dedup_key == dedup_key {
+            if messenger.records.len() >= MAX_RECORDS { return .Err(.TooManyItems) }
+            let records = messenger.records.clone()
+            records.push(MessageIdempotency {
+                key: key.clone(), action: "enqueue", digest,
+                message_id: existing.id.clone(), recorded_at: now_utc.clone()
+            })
+            let next = Messenger {
+                tenant: messenger.tenant.clone(),
+                messages: messenger.messages.clone(), records
+            }
+            return .Ok(next)
+        }
+    }
+    let to = match channel {
+        .Email => preference.email.clone(),
+        .Sms => preference.phone.clone()
+    }
+    let id = "msg:${messenger.tenant}:${messenger.messages.len() + 1}:${message_kind_name(request.kind)}"
+    let message = OutboundMessage {
+        id: id.clone(), tenant: messenger.tenant.clone(),
+        visit_id: request.visit_id.clone(), customer_id: request.customer_id.clone(),
+        kind: request.kind, channel, template_version: request.template_version,
+        to, subject: rendered.subject.clone(), body: rendered.body.clone(),
+        dedup_key, idempotency_key: key.clone(), status: .Queued,
+        attempts: 0, max_attempts: 3, next_attempt_at: .None, last_error: .None,
+        created_at: now_utc.clone(), updated_at: now_utc.clone()
+    }
+    let messages = messenger.messages.clone()
+    messages.push(message)
+    let records = messenger.records.clone()
+    records.push(MessageIdempotency {
+        key: key.clone(), action: "enqueue", digest,
+        message_id: id.clone(), recorded_at: now_utc.clone()
+    })
+    let next = Messenger { tenant: messenger.tenant.clone(), messages, records }
+    .Ok(next)
+}
+
+// Schedules one reminder per visit window. Rescheduling creates a new window so
+// a new reminder key is allowed; replaying the same window is deduplicated.
+pub fn enqueue_reminder(
+    messenger: Messenger,
+    visit: ServiceCall,
+    preference: ContactPreference,
+    template_version: u64,
+    key: str,
+    now_utc: str
+) -> Result<Messenger, FieldError> {
+    match validate_call(visit) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    if !is_active_visit(visit.status) { return .Err(.NotEligible) }
+    let .Some(now) = parse_epoch(now_utc) else { return .Err(.InvalidTimestamp) }
+    let .Some(start) = parse_epoch(visit.window.starts_at) else { return .Err(.InvalidTimestamp) }
+    if start <= now { return .Err(.NotEligible) }
+    let window_text = "${visit.window.local_start}-${visit.window.local_end} ${visit.window.timezone} (${visit.window.starts_at} UTC)"
+    let request = MessageRequest {
+        visit_id: visit.id.clone(), customer_id: visit.customer_id.clone(),
+        kind: .Reminder, template_version, requested_channel: .None,
+        customer_name: "Customer", address: "service address",
+        window_text, technician_name: "Assigned technician", reason: "",
+        action_url: "", dedup_tag: visit.window.starts_at.clone()
+    }
+    enqueue_message(messenger, request, preference, key, now_utc)
+}
+
+@derive(Copy, Eq)
+pub enum DeliveryOutcomeKind { Delivered, Retryable, Permanent }
+
+pub struct DeliveryOutcome {
+    pub kind: DeliveryOutcomeKind
+    pub error_code: str
+}
+
+priv fn backoff_seconds(attempt: u64) -> i64 {
+    let multiplier: i64 = match attempt {
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        5 => 16,
+        _ => 32
+    }
+    300 * multiplier
+}
+
+pub fn deliver_message(
+    messenger: Messenger,
+    message_id: str,
+    outcome: DeliveryOutcome,
+    now_utc: str
+) -> Result<Messenger, FieldError> {
+    match validate_messenger(messenger) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    if outcome.kind != .Delivered && !token_valid(outcome.error_code) {
+        return .Err(.InvalidDelivery)
+    }
+    let .Some(index) = find_message_index(messenger, message_id) else {
+        return .Err(.MessageNotFound)
+    }
+    let current = messenger.messages[index].clone()
+    if current.status is .Sent | .DeadLetter | .Cancelled {
+        return .Err(.InvalidDelivery)
+    }
+    let .Some(now) = parse_epoch(now_utc) else { return .Err(.InvalidTimestamp) }
+    match current.next_attempt_at {
+        .Some(value) => {
+            let .Some(due) = parse_epoch(value) else { return .Err(.InvalidTimestamp) }
+            if now < due { return .Err(.DeliveryNotDue) }
+        },
+        .None => {}
+    }
+    let attempts = current.attempts + 1
+    let next_status: MessageStatus = match outcome.kind {
+        .Delivered => .Sent,
+        .Retryable => if attempts >= current.max_attempts { .DeadLetter } else { .RetryScheduled },
+        .Permanent => .DeadLetter
+    }
+    let next_attempt: Option<str> = if next_status == .RetryScheduled {
+        add_epoch_seconds(now_utc, backoff_seconds(attempts))
+    } else {
+        .None
+    }
+    let last_error: Option<str> = match outcome.kind {
+        .Delivered => .None,
+        .Retryable => .Some(outcome.error_code.clone()),
+        .Permanent => .Some(outcome.error_code.clone())
+    }
+    let updated = OutboundMessage {
+        id: current.id.clone(), tenant: current.tenant.clone(),
+        visit_id: current.visit_id.clone(), customer_id: current.customer_id.clone(),
+        kind: current.kind, channel: current.channel,
+        template_version: current.template_version, to: current.to.clone(),
+        subject: current.subject.clone(), body: current.body.clone(),
+        dedup_key: current.dedup_key.clone(), idempotency_key: current.idempotency_key.clone(),
+        status: next_status, attempts, max_attempts: current.max_attempts,
+        next_attempt_at: next_attempt, last_error,
+        created_at: current.created_at.clone(), updated_at: now_utc.clone()
+    }
+    let messages = messenger.messages.clone()
+    messages[index] = updated
+    let next = Messenger {
+        tenant: messenger.tenant.clone(), messages, records: messenger.records.clone()
+    }
+    match validate_messenger(next) {
+        .Ok(_) => .Ok(next),
+        .Err(error) => .Err(error)
+    }
+}
+
+pub fn due_messages(messenger: Messenger, now_utc: str) -> Result<Vec<OutboundMessage>, FieldError> {
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    let .Some(now) = parse_epoch(now_utc) else { return .Err(.InvalidTimestamp) }
+    let due: Vec<OutboundMessage> = []
+    for message in messenger.messages.clone() {
+        if message.status == .Queued {
+            due.push(message.clone())
+        } else if message.status == .RetryScheduled {
+            match message.next_attempt_at {
+                .Some(value) => {
+                    let .Some(at) = parse_epoch(value) else { return .Err(.InvalidTimestamp) }
+                    if at <= now { due.push(message.clone()) }
+                },
+                .None => {}
+            }
+        }
+    }
+    .Ok(due)
+}
+
+// ---------------------------------------------------------------------------
+// Customer token action semantics (confirm / reschedule / cancel)
+// ---------------------------------------------------------------------------
+
+pub struct CustomerActionRequest {
+    pub new_window: Option<TimeWindow>
+    pub reason: str
+    pub idempotency_key: str
+}
+
+pub struct CoordinationOutcome {
+    pub book: VisitBook
+    pub used_nonces: Vec<str>
+    pub visit_id: str
+    pub action: CoordinationAction
+    pub status: VisitStatus
+    pub version: u64
+}
+
+priv fn window_text(window: TimeWindow) -> str {
+    "${window.starts_at}|${window.ends_at}|${window.timezone}|${window.local_start}|${window.local_end}"
+}
+
+priv fn customer_action_digest(
+    token: ActionToken,
+    request: CustomerActionRequest
+) -> str {
+    let window = match request.new_window {
+        .Some(value) => window_text(value),
+        .None => ""
+    }
+    let raw = "customer:${coordination_action_name(token.action)}|${token.token_id}|${token.nonce}|${token.tenant}|${token.visit_id}|${token.customer_id}|${window}|${request.reason}"
+    sha256_hex(raw)
+}
+
+pub fn coordinate_customer_token(
+    book: VisitBook,
+    token: ActionToken,
+    request: CustomerActionRequest,
+    secret: str,
+    now_utc: str,
+    used_nonces: Vec<str>
+) -> Result<CoordinationOutcome, FieldError> {
+    match validate_visit_book(book) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    let key = request.idempotency_key.clone()
+    if !token_valid(key) { return .Err(.InvalidIdempotencyKey) }
+    let action_name = coordination_action_name(token.action)
+    let action_label = "customer_${action_name}"
+    let digest = customer_action_digest(token, request)
+    for record in book.records.clone() {
+        if record.key == key {
+            let replay = record.action == action_label && record.digest == digest &&
+                record.resource_id == token.visit_id
+            if replay {
+                let .Some(call) = find_call(book, token.visit_id) else {
+                    return .Err(.VisitNotFound)
+                }
+                return .Ok(CoordinationOutcome {
+                    book: book.clone(), used_nonces: used_nonces.clone(),
+                    visit_id: call.id.clone(), action: token.action,
+                    status: call.status, version: call.version
+                })
+            }
+            return .Err(.IdempotencyConflict)
+        }
+    }
+    let verified = verify_action_token(token, secret, now_utc)?
+    if used_nonces.contains(verified.nonce.clone()) {
+        return .Err(.TokenUsed)
+    }
+    if book.records.len() >= MAX_RECORDS { return .Err(.TooManyItems) }
+    let .Some(index) = find_call_index(book, verified.visit_id) else {
+        return .Err(.VisitNotFound)
+    }
+    let current = book.visits[index].clone()
+    if current.customer_id != verified.customer_id || current.tenant != verified.tenant {
+        return .Err(.TenantMismatch)
+    }
+    if is_terminal_visit(current.status) { return .Err(.InvalidTransition) }
+    let .Some(now) = parse_epoch(now_utc) else { return .Err(.InvalidTimestamp) }
+    let .Some(current_updated) = parse_epoch(current.updated_at) else {
+        return .Err(.InvalidTimestamp)
+    }
+    if now < current_updated { return .Err(.InvalidTimestamp) }
+
+    let updated: ServiceCall = match verified.action {
+        .Confirm => {
+            if !can_transition_visit(current.status, .Confirmed) {
+                return .Err(.InvalidTransition)
+            }
+            let candidate = ServiceCall {
+                id: current.id.clone(), tenant: current.tenant.clone(),
+                customer_id: current.customer_id.clone(), address_id: current.address_id.clone(),
+                equipment_id: current.equipment_id.clone(), asset_id: current.asset_id.clone(),
+                technician_id: current.technician_id.clone(), crew_id: current.crew_id.clone(),
+                service_type: current.service_type, status: .Confirmed,
+                window: current.window.clone(), checklist_id: current.checklist_id.clone(),
+                priority: current.priority, version: current.version + 1,
+                reschedule_count: current.reschedule_count,
+                created_at: current.created_at.clone(), updated_at: now_utc.clone(),
+                cancel_reason: .None, add_on_plan_id: current.add_on_plan_id.clone(),
+                add_on_item_ids: current.add_on_item_ids.clone()
+            }
+            match validate_call(candidate) {
+                .Ok(_) => {},
+                .Err(error) => { return .Err(error) }
+            }
+            candidate
+        },
+        .Reschedule => {
+            let .Some(window) = request.new_window.clone() else {
+                return .Err(.InvalidTimeWindow)
+            }
+            match validate_window(window) {
+                .Ok(_) => {},
+                .Err(error) => { return .Err(error) }
+            }
+            if !is_active_visit(current.status) && current.status != .Draft {
+                return .Err(.InvalidTransition)
+            }
+            let candidate = ServiceCall {
+                id: current.id.clone(), tenant: current.tenant.clone(),
+                customer_id: current.customer_id.clone(), address_id: current.address_id.clone(),
+                equipment_id: current.equipment_id.clone(), asset_id: current.asset_id.clone(),
+                technician_id: current.technician_id.clone(), crew_id: current.crew_id.clone(),
+                service_type: current.service_type, status: current.status,
+                window: window.clone(), checklist_id: current.checklist_id.clone(),
+                priority: current.priority, version: current.version + 1,
+                reschedule_count: current.reschedule_count + 1,
+                created_at: current.created_at.clone(), updated_at: now_utc.clone(),
+                cancel_reason: .None, add_on_plan_id: current.add_on_plan_id.clone(),
+                add_on_item_ids: current.add_on_item_ids.clone()
+            }
+            match validate_call(candidate) {
+                .Ok(_) => {},
+                .Err(error) => { return .Err(error) }
+            }
+            let others: Vec<ServiceCall> = []
+            for visit in book.visits.clone() {
+                if visit.id != candidate.id { others.push(visit.clone()) }
+            }
+            if !detect_conflicts(candidate, others).is_empty() {
+                return .Err(.VisitConflict)
+            }
+            candidate
+        },
+        .Cancel => {
+            if !safe_text(request.reason, MAX_TEXT_LEN, false) {
+                return .Err(.ReasonRequired)
+            }
+            if !can_transition_visit(current.status, .Cancelled) {
+                return .Err(.InvalidTransition)
+            }
+            let candidate = ServiceCall {
+                id: current.id.clone(), tenant: current.tenant.clone(),
+                customer_id: current.customer_id.clone(), address_id: current.address_id.clone(),
+                equipment_id: current.equipment_id.clone(), asset_id: current.asset_id.clone(),
+                technician_id: current.technician_id.clone(), crew_id: current.crew_id.clone(),
+                service_type: current.service_type, status: .Cancelled,
+                window: current.window.clone(), checklist_id: current.checklist_id.clone(),
+                priority: current.priority, version: current.version + 1,
+                reschedule_count: current.reschedule_count,
+                created_at: current.created_at.clone(), updated_at: now_utc.clone(),
+                cancel_reason: .Some(request.reason.clone()),
+                add_on_plan_id: current.add_on_plan_id.clone(),
+                add_on_item_ids: current.add_on_item_ids.clone()
+            }
+            match validate_call(candidate) {
+                .Ok(_) => {},
+                .Err(error) => { return .Err(error) }
+            }
+            candidate
+        }
+    }
+    let visits = book.visits.clone()
+    visits[index] = updated.clone()
+    let records = book.records.clone()
+    records.push(IdempotencyRecord {
+        key: key.clone(), action: action_label, digest,
+        resource_id: updated.id.clone(), version: updated.version,
+        recorded_at: now_utc.clone()
+    })
+    let next_book = VisitBook { tenant: book.tenant.clone(), visits, records }
+    match validate_visit_book(next_book) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let next_used = used_nonces.clone()
+    next_used.push(verified.nonce.clone())
+    .Ok(CoordinationOutcome {
+        book: next_book, used_nonces: next_used, visit_id: updated.id.clone(),
+        action: verified.action, status: updated.status, version: updated.version
+    })
+}
+
+priv fn find_call_index(book: VisitBook, call_id: str) -> Option<u64> {
+    for i in 0..book.visits.len() {
+        if book.visits[i].id == call_id && book.visits[i].tenant == book.tenant {
+            return .Some(i)
+        }
+    }
+    .None
+}

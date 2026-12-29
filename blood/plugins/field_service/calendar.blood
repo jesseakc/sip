@@ -1,0 +1,777 @@
+namespace field_service
+
+// Calendar provider contract: internal plus synthetic Outlook/Microsoft 365,
+// Google, CalDAV/Apple and ICS adapters. Mapping, redaction, free/busy,
+// external-ID idempotency, revocation, failure isolation and two-way conflict
+// detection are pure and deterministic; no adapter opens a socket.
+
+@derive(Copy, Eq)
+pub enum ProviderKind { Internal, Outlook, Google, CalDav, Ics }
+
+pub fn provider_name(provider: ProviderKind) -> str {
+    match provider {
+        .Internal => "internal",
+        .Outlook => "outlook",
+        .Google => "google",
+        .CalDav => "caldav",
+        .Ics => "ics"
+    }
+}
+
+pub fn parse_provider(text: str) -> Option<ProviderKind> {
+    match text {
+        "internal" => .Some(.Internal),
+        "outlook" => .Some(.Outlook),
+        "google" => .Some(.Google),
+        "caldav" => .Some(.CalDav),
+        "ics" => .Some(.Ics),
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CalendarAudience { Internal, Technician, Dispatcher, Customer }
+
+pub fn audience_name(audience: CalendarAudience) -> str {
+    match audience {
+        .Internal => "internal",
+        .Technician => "technician",
+        .Dispatcher => "dispatcher",
+        .Customer => "customer"
+    }
+}
+
+pub fn parse_audience(text: str) -> Option<CalendarAudience> {
+    match text {
+        "internal" => .Some(.Internal),
+        "technician" => .Some(.Technician),
+        "dispatcher" => .Some(.Dispatcher),
+        "customer" => .Some(.Customer),
+        _ => .None
+    }
+}
+
+pub struct CalendarEvent {
+    pub id: str
+    pub tenant: str
+    pub visit_id: str
+    pub technician_id: Option<str>
+    pub customer_id: str
+    pub starts_at: str
+    pub ends_at: str
+    pub timezone: str
+    pub summary: str
+    pub location: str
+    pub details: str
+    pub access_notes: str
+    pub internal_notes: str
+    pub status: str
+    pub version: u64
+    pub audience: CalendarAudience
+}
+
+pub struct ProviderAdapter {
+    pub kind: ProviderKind
+    pub name: str
+    pub capabilities: Vec<str>
+    pub two_way: bool
+    pub network_required: bool
+}
+
+pub fn adapter_descriptor(kind: ProviderKind) -> ProviderAdapter {
+    let capabilities: Vec<str> = match kind {
+        .Internal => ["events", "free_busy", "two_way", "revocation"],
+        .Outlook => ["events", "free_busy", "two_way", "external_id", "revocation"],
+        .Google => ["events", "free_busy", "two_way", "external_id", "revocation"],
+        .CalDav => ["events", "free_busy", "two_way", "external_id", "revocation"],
+        .Ics => ["events", "free_busy", "ics_export", "external_id", "revocation"]
+    }
+    ProviderAdapter {
+        kind,
+        name: provider_name(kind),
+        capabilities,
+        two_way: kind != .Ics,
+        network_required: false
+    }
+}
+
+pub fn adapter_supports(kind: ProviderKind, capability: str) -> bool {
+    adapter_descriptor(kind).capabilities.contains(capability)
+}
+
+pub fn validate_calendar_event(event: CalendarEvent) -> Result<(), FieldError> {
+    if !identifier_valid(event.id) || !identifier_valid(event.visit_id) ||
+        !identifier_valid(event.customer_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !tenant_valid(event.tenant) { return .Err(.InvalidTenant) }
+    match event.technician_id {
+        .Some(value) => {
+            if !identifier_valid(value) { return .Err(.InvalidIdentifier) }
+        },
+        .None => {}
+    }
+    let .Some(start) = parse_epoch(event.starts_at) else { return .Err(.InvalidTimestamp) }
+    let .Some(end) = parse_epoch(event.ends_at) else { return .Err(.InvalidTimestamp) }
+    if end <= start || end - start > MAX_WINDOW_SECONDS {
+        return .Err(.InvalidCalendarWindow)
+    }
+    if !timezone_valid(event.timezone) { return .Err(.InvalidTimezone) }
+    if !safe_text(event.summary, MAX_NAME_LEN, false) { return .Err(.InvalidText) }
+    if !safe_text(event.location, MAX_TEXT_LEN, true) { return .Err(.InvalidText) }
+    if !safe_text(event.details, MAX_NOTES_LEN, true) { return .Err(.InvalidText) }
+    if !safe_text(event.access_notes, MAX_NOTES_LEN, true) { return .Err(.InvalidText) }
+    if !safe_text(event.internal_notes, MAX_NOTES_LEN, true) { return .Err(.InvalidText) }
+    let status_ok = match event.status {
+        "tentative" => true,
+        "confirmed" => true,
+        "cancelled" => true,
+        _ => false
+    }
+    if !status_ok { return .Err(.InvalidStatus) }
+    if event.version == 0 || event.version > 1000000 { return .Err(.InvalidVersion) }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Per-audience redaction and event mapping
+// ---------------------------------------------------------------------------
+
+pub struct RedactedEvent {
+    pub event_id: str
+    pub audience: CalendarAudience
+    pub summary: str
+    pub location: str
+    pub details: str
+    pub redacted_fields: Vec<str>
+}
+
+priv fn join_nonempty(base: str, label: str, value: str) -> str {
+    if value.is_empty() { return base.clone() }
+    if base.is_empty() { return "${label}: ${value}" }
+    "${base} | ${label}: ${value}"
+}
+
+pub fn redact_event(
+    event: CalendarEvent,
+    audience: CalendarAudience
+) -> Result<RedactedEvent, FieldError> {
+    match validate_calendar_event(event) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let redacted: Vec<str> = []
+    let details = event.details.clone()
+    match audience {
+        .Internal => {
+            details = join_nonempty(details, "Access", event.access_notes)
+            details = join_nonempty(details, "Internal", event.internal_notes)
+        },
+        .Technician => {
+            details = join_nonempty(details, "Access", event.access_notes)
+            redacted.push("internal_notes")
+        },
+        .Dispatcher => {
+            redacted.push("access_notes")
+            redacted.push("internal_notes")
+        },
+        .Customer => {
+            redacted.push("access_notes")
+            redacted.push("internal_notes")
+        }
+    }
+    .Ok(RedactedEvent {
+        event_id: event.id.clone(), audience,
+        summary: event.summary.clone(), location: event.location.clone(),
+        details, redacted_fields: redacted
+    })
+}
+
+pub struct ProviderEvent {
+    pub provider: ProviderKind
+    pub external_id: str
+    pub etag: str
+    pub audience: CalendarAudience
+    pub payload: str
+    pub starts_at: str
+    pub ends_at: str
+    pub redacted_fields: Vec<str>
+}
+
+pub fn external_id_for(provider: ProviderKind, tenant: str, local_event_id: str) -> str {
+    "${provider_name(provider)}:${tenant}:${local_event_id}"
+}
+
+priv fn escape_text(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\")
+    escaped.replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+}
+
+priv fn ics_text(text: str) -> str {
+    let cleaned = text.replace("\n", " ").replace("\r", " ")
+    cleaned.replace(",", "\\,").replace(";", "\\;")
+}
+
+priv fn provider_payload(
+    provider: ProviderKind,
+    event: CalendarEvent,
+    redacted: RedactedEvent,
+    external_id: str
+) -> str {
+    let summary = escape_text(redacted.summary)
+    let location = escape_text(redacted.location)
+    let details = escape_text(redacted.details)
+    let id = escape_text(event.id)
+    let visit = escape_text(event.visit_id)
+    let timezone = escape_text(event.timezone)
+    let status = escape_text(event.status)
+    match provider {
+        .Internal => "{\"provider\":\"internal\",\"id\":\"${id}\",\"external_id\":\"${external_id}\",\"visit_id\":\"${visit}\",\"summary\":\"${summary}\",\"location\":\"${location}\",\"details\":\"${details}\",\"starts_at\":\"${event.starts_at}\",\"ends_at\":\"${event.ends_at}\",\"timezone\":\"${timezone}\",\"status\":\"${status}\"}",
+        .Outlook => "{\"subject\":\"${summary}\",\"iCalUId\":\"${external_id}\",\"start\":{\"dateTime\":\"${event.starts_at}\",\"timeZone\":\"${timezone}\"},\"end\":{\"dateTime\":\"${event.ends_at}\",\"timeZone\":\"${timezone}\"},\"location\":{\"displayName\":\"${location}\"},\"bodyPreview\":\"${details}\",\"showAs\":\"${outlook_show_as(event.status)}\"}",
+        .Google => "{\"iCalUID\":\"${external_id}\",\"summary\":\"${summary}\",\"start\":{\"dateTime\":\"${event.starts_at}\"},\"end\":{\"dateTime\":\"${event.ends_at}\"},\"location\":\"${location}\",\"description\":\"${details}\",\"status\":\"${google_status(event.status)}\"}",
+        .CalDav => ics_document("caldav", external_id, event, redacted),
+        .Ics => ics_document("ics", external_id, event, redacted)
+    }
+}
+
+priv fn outlook_show_as(status: str) -> str {
+    match status {
+        "cancelled" => "free",
+        "tentative" => "tentative",
+        _ => "busy"
+    }
+}
+
+priv fn google_status(status: str) -> str {
+    if status == "cancelled" { "cancelled" } else { "confirmed" }
+}
+
+priv fn ics_document(
+    kind: str,
+    external_id: str,
+    event: CalendarEvent,
+    redacted: RedactedEvent
+) -> str {
+    let summary = ics_text(redacted.summary)
+    let location = ics_text(redacted.location)
+    let details = ics_text(redacted.details)
+    "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//SIP Synthetic//Field Service//EN\nX-SIP-PROVIDER:${kind}\nBEGIN:VEVENT\nUID:${external_id}\nDTSTART:${event.starts_at}\nDTEND:${event.ends_at}\nSUMMARY:${summary}\nLOCATION:${location}\nDESCRIPTION:${details}\nSTATUS:${ics_status(event.status)}\nEND:VEVENT\nEND:VCALENDAR"
+}
+
+priv fn ics_status(status: str) -> str {
+    match status {
+        "cancelled" => "CANCELLED",
+        "tentative" => "TENTATIVE",
+        _ => "CONFIRMED"
+    }
+}
+
+pub fn map_event(
+    provider: ProviderKind,
+    event: CalendarEvent,
+    audience: CalendarAudience
+) -> Result<ProviderEvent, FieldError> {
+    match validate_calendar_event(event) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let redacted = redact_event(event, audience)?
+    let external_id = external_id_for(provider, event.tenant, event.id)
+    let payload = provider_payload(provider, event, redacted, external_id)
+    let digest = sha256_hex(payload)
+    let etag = "etag:${provider_name(provider)}:${event.version}:${digest[0..16].clone()}"
+    .Ok(ProviderEvent {
+        provider, external_id, etag, audience, payload,
+        starts_at: event.starts_at.clone(), ends_at: event.ends_at.clone(),
+        redacted_fields: redacted.redacted_fields
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Free/busy projection
+// ---------------------------------------------------------------------------
+
+pub struct FreeBusySlot {
+    pub provider: ProviderKind
+    pub starts_at: str
+    pub ends_at: str
+    pub status: str
+    pub label: Option<str>
+    pub external_id: Option<str>
+}
+
+priv fn compare_free_slots(a: FreeBusySlot, b: FreeBusySlot) -> Ordering {
+    if a.starts_at < b.starts_at { return .Less }
+    if a.starts_at > b.starts_at { return .Greater }
+    if a.ends_at < b.ends_at { return .Less }
+    if a.ends_at > b.ends_at { return .Greater }
+    .Equal
+}
+
+pub fn free_busy(
+    provider: ProviderKind,
+    events: Vec<CalendarEvent>,
+    audience: CalendarAudience,
+    window: TimeWindow
+) -> Result<Vec<FreeBusySlot>, FieldError> {
+    match validate_window(window) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(.InvalidCalendarWindow) }
+    }
+    let .Some(w_start) = parse_epoch(window.starts_at) else {
+        return .Err(.InvalidCalendarWindow)
+    }
+    let .Some(w_end) = parse_epoch(window.ends_at) else {
+        return .Err(.InvalidCalendarWindow)
+    }
+    let slots: Vec<FreeBusySlot> = []
+    for event in events {
+        match validate_calendar_event(event) {
+            .Ok(_) => {},
+            .Err(error) => { return .Err(error) }
+        }
+        if event.status == "cancelled" { continue }
+        let .Some(e_start) = parse_epoch(event.starts_at) else {
+            return .Err(.InvalidTimestamp)
+        }
+        let .Some(e_end) = parse_epoch(event.ends_at) else {
+            return .Err(.InvalidTimestamp)
+        }
+        if !(e_start < w_end && w_start < e_end) { continue }
+        let status = if event.status == "tentative" { "tentative" } else { "busy" }
+        let label: Option<str> = if audience == .Customer {
+            .None
+        } else {
+            .Some(event.summary.clone())
+        }
+        let external_id: Option<str> = if audience == .Customer {
+            .None
+        } else {
+            .Some(external_id_for(provider, event.tenant, event.id))
+        }
+        slots.push(FreeBusySlot {
+            provider, starts_at: event.starts_at.clone(), ends_at: event.ends_at.clone(),
+            status, label, external_id
+        })
+    }
+    slots.sort_by { a, b => compare_free_slots(a, b) }
+    .Ok(slots)
+}
+
+// ---------------------------------------------------------------------------
+// Sync state, external ID idempotency, failure isolation and revocation
+// ---------------------------------------------------------------------------
+
+pub struct CalendarConnection {
+    pub provider: ProviderKind
+    pub tenant: str
+    pub account_ref: str
+    pub granted: bool
+    pub revoked_at: Option<str>
+    pub scopes: Vec<str>
+}
+
+pub struct SyncLink {
+    pub provider: ProviderKind
+    pub tenant: str
+    pub local_event_id: str
+    pub external_id: str
+    pub last_synced_version: u64
+    pub etag: str
+    pub deleted: bool
+}
+
+pub struct SyncFailure {
+    pub provider: ProviderKind
+    pub tenant: str
+    pub local_event_id: str
+    pub external_id: str
+    pub error_code: str
+    pub occurred_at: str
+}
+
+pub struct ProviderSyncState {
+    pub tenant: str
+    pub connections: Vec<CalendarConnection>
+    pub links: Vec<SyncLink>
+    pub failures: Vec<SyncFailure>
+}
+
+pub fn new_sync_state(tenant: str) -> Result<ProviderSyncState, FieldError> {
+    if !tenant_valid(tenant) { return .Err(.InvalidTenant) }
+    let connections: Vec<CalendarConnection> = []
+    let links: Vec<SyncLink> = []
+    let failures: Vec<SyncFailure> = []
+    .Ok(ProviderSyncState { tenant: tenant.clone(), connections, links, failures })
+}
+
+pub fn connect_provider(
+    state: ProviderSyncState,
+    provider: ProviderKind,
+    account_ref: str
+) -> Result<ProviderSyncState, FieldError> {
+    if !tenant_valid(state.tenant) { return .Err(.InvalidTenant) }
+    if !token_valid(account_ref) { return .Err(.InvalidConnection) }
+    let connection = CalendarConnection {
+        provider, tenant: state.tenant.clone(), account_ref: account_ref.clone(),
+        granted: true, revoked_at: .None,
+        scopes: ["calendar.events", "calendar.freebusy"]
+    }
+    let connections = state.connections.clone()
+    let replaced: bool = false
+    for i in 0..connections.len() {
+        if connections[i].provider == provider && connections[i].tenant == state.tenant {
+            connections[i] = connection.clone()
+            replaced = true
+        }
+    }
+    if !replaced { connections.push(connection) }
+    .Ok(ProviderSyncState {
+        tenant: state.tenant.clone(), connections,
+        links: state.links.clone(), failures: state.failures.clone()
+    })
+}
+
+pub fn provider_connection(state: ProviderSyncState, provider: ProviderKind) -> Option<CalendarConnection> {
+    for connection in state.connections {
+        if connection.provider == provider && connection.tenant == state.tenant {
+            return .Some(connection.clone())
+        }
+    }
+    .None
+}
+
+pub fn provider_granted(state: ProviderSyncState, provider: ProviderKind) -> bool {
+    match provider_connection(state, provider) {
+        .Some(connection) => connection.granted && connection.revoked_at.is_none(),
+        .None => false
+    }
+}
+
+pub fn revoke_provider(
+    state: ProviderSyncState,
+    provider: ProviderKind,
+    now_utc: str
+) -> Result<ProviderSyncState, FieldError> {
+    if !tenant_valid(state.tenant) { return .Err(.InvalidTenant) }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    let .Some(connection) = provider_connection(state, provider) else {
+        return .Err(.InvalidConnection)
+    }
+    if !connection.granted { return .Err(.ProviderRevoked) }
+    let connections = state.connections.clone()
+    for i in 0..connections.len() {
+        if connections[i].provider == provider && connections[i].tenant == state.tenant {
+            connections[i].granted = false
+            connections[i].revoked_at = .Some(now_utc.clone())
+        }
+    }
+    .Ok(ProviderSyncState {
+        tenant: state.tenant.clone(), connections,
+        links: state.links.clone(), failures: state.failures.clone()
+    })
+}
+
+pub fn find_sync_link(
+    state: ProviderSyncState,
+    provider: ProviderKind,
+    local_event_id: str
+) -> Option<SyncLink> {
+    for link in state.links {
+        if link.provider == provider && link.tenant == state.tenant &&
+            link.local_event_id == local_event_id {
+            return .Some(link.clone())
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum SyncOp { Create, Update, Delete, Noop }
+
+pub fn sync_op_name(op: SyncOp) -> str {
+    match op {
+        .Create => "create",
+        .Update => "update",
+        .Delete => "delete",
+        .Noop => "noop"
+    }
+}
+
+pub struct SyncAction {
+    pub op: SyncOp
+    pub local_event_id: str
+    pub external_id: str
+    pub expected_version: u64
+}
+
+pub fn plan_sync(
+    state: ProviderSyncState,
+    provider: ProviderKind,
+    events: Vec<CalendarEvent>,
+    now_utc: str
+) -> Result<Vec<SyncAction>, FieldError> {
+    if !tenant_valid(state.tenant) { return .Err(.InvalidTenant) }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    match provider_connection(state, provider) {
+        .Some(connection) => {
+            if !connection.granted || connection.revoked_at.is_some() {
+                return .Err(.ProviderRevoked)
+            }
+        },
+        .None => { return .Err(.InvalidConnection) }
+    }
+    let actions: Vec<SyncAction> = []
+    for event in events {
+        match validate_calendar_event(event) {
+            .Ok(_) => {},
+            .Err(error) => { return .Err(error) }
+        }
+        if event.tenant != state.tenant { return .Err(.TenantMismatch) }
+        let link = find_sync_link(state, provider, event.id)
+        let external_id = match link.clone() {
+            .Some(existing) => existing.external_id.clone(),
+            .None => external_id_for(provider, state.tenant, event.id)
+        }
+        let op: SyncOp = if event.status == "cancelled" {
+            match link.clone() {
+                .Some(existing) => if existing.deleted { .Noop } else { .Delete },
+                .None => .Noop
+            }
+        } else {
+            match link.clone() {
+                .Some(existing) => {
+                    if existing.last_synced_version == event.version && !existing.deleted &&
+                        !existing.etag.is_empty() {
+                        .Noop
+                    } else {
+                        .Update
+                    }
+                },
+                .None => .Create
+            }
+        }
+        actions.push(SyncAction {
+            op, local_event_id: event.id.clone(), external_id, expected_version: event.version
+        })
+    }
+    .Ok(actions)
+}
+
+pub struct SyncResult {
+    pub local_event_id: str
+    pub success: bool
+    pub external_id: str
+    pub etag: str
+    pub error_code: str
+}
+
+priv fn result_for(results: Vec<SyncResult>, local_event_id: str) -> Option<SyncResult> {
+    for result in results {
+        if result.local_event_id == local_event_id { return .Some(result.clone()) }
+    }
+    .None
+}
+
+pub fn apply_sync(
+    state: ProviderSyncState,
+    provider: ProviderKind,
+    events: Vec<CalendarEvent>,
+    results: Vec<SyncResult>,
+    now_utc: str
+) -> Result<ProviderSyncState, FieldError> {
+    if !tenant_valid(state.tenant) { return .Err(.InvalidTenant) }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    match provider_connection(state, provider) {
+        .Some(connection) => {
+            if !connection.granted || connection.revoked_at.is_some() {
+                return .Err(.ProviderRevoked)
+            }
+        },
+        .None => { return .Err(.InvalidConnection) }
+    }
+    let links = state.links.clone()
+    let failures = state.failures.clone()
+    for event in events {
+        match validate_calendar_event(event) {
+            .Ok(_) => {},
+            .Err(error) => { return .Err(error) }
+        }
+        if event.tenant != state.tenant { return .Err(.TenantMismatch) }
+        let existing = find_sync_link(
+            ProviderSyncState {
+                tenant: state.tenant.clone(), connections: state.connections.clone(),
+                links: links.clone(), failures: failures.clone()
+            },
+            provider, event.id
+        )
+        let expected_external = match existing.clone() {
+            .Some(link) => link.external_id.clone(),
+            .None => external_id_for(provider, state.tenant, event.id)
+        }
+        match result_for(results, event.id) {
+            .None => {
+                if failures.len() >= MAX_RECORDS { return .Err(.TooManyItems) }
+                failures.push(SyncFailure {
+                    provider, tenant: state.tenant.clone(), local_event_id: event.id.clone(),
+                    external_id: expected_external, error_code: "missing_result",
+                    occurred_at: now_utc.clone()
+                })
+            },
+            .Some(result) => {
+                if result.success {
+                    if result.external_id != expected_external {
+                        return .Err(.ExternalIdConflict)
+                    }
+                    let deleted = event.status == "cancelled"
+                    let etag = if result.etag.is_empty() {
+                        match map_event(provider, event, .Internal) {
+                            .Ok(mapped) => mapped.etag,
+                            .Err(_) => "etag:unknown"
+                        }
+                    } else {
+                        result.etag.clone()
+                    }
+                    let updated: bool = false
+                    for i in 0..links.len() {
+                        if links[i].provider == provider && links[i].tenant == state.tenant &&
+                            links[i].local_event_id == event.id {
+                            links[i] = SyncLink {
+                                provider, tenant: state.tenant.clone(),
+                                local_event_id: event.id.clone(),
+                                external_id: expected_external.clone(),
+                                last_synced_version: event.version,
+                                etag: etag.clone(), deleted
+                            }
+                            updated = true
+                        }
+                    }
+                    if !updated {
+                        if links.len() >= MAX_RECORDS { return .Err(.TooManyItems) }
+                        links.push(SyncLink {
+                            provider, tenant: state.tenant.clone(),
+                            local_event_id: event.id.clone(),
+                            external_id: expected_external.clone(),
+                            last_synced_version: event.version,
+                            etag, deleted
+                        })
+                    }
+                } else {
+                    if failures.len() >= MAX_RECORDS { return .Err(.TooManyItems) }
+                    let code = if token_valid(result.error_code) {
+                        result.error_code.clone()
+                    } else {
+                        "sync_failed"
+                    }
+                    failures.push(SyncFailure {
+                        provider, tenant: state.tenant.clone(),
+                        local_event_id: event.id.clone(),
+                        external_id: expected_external, error_code: code,
+                        occurred_at: now_utc.clone()
+                    })
+                }
+            }
+        }
+    }
+    .Ok(ProviderSyncState {
+        tenant: state.tenant.clone(), connections: state.connections.clone(),
+        links, failures
+    })
+}
+
+pub fn failures_for(
+    state: ProviderSyncState,
+    provider: ProviderKind
+) -> Vec<SyncFailure> {
+    let out: Vec<SyncFailure> = []
+    for failure in state.failures {
+        if failure.provider == provider && failure.tenant == state.tenant {
+            out.push(failure.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Two-way conflict detection
+// ---------------------------------------------------------------------------
+
+pub struct RemoteChange {
+    pub external_id: str
+    pub version: u64
+    pub etag: str
+    pub starts_at: str
+    pub ends_at: str
+    pub cancelled: bool
+}
+
+@derive(Copy, Eq)
+pub enum TwoWayConflictKind { ConcurrentUpdate, ConcurrentDelete }
+
+pub fn two_way_conflict_name(kind: TwoWayConflictKind) -> str {
+    match kind {
+        .ConcurrentUpdate => "concurrent_update",
+        .ConcurrentDelete => "concurrent_delete"
+    }
+}
+
+pub struct TwoWayConflict {
+    pub local_event_id: str
+    pub external_id: str
+    pub kind: TwoWayConflictKind
+    pub local_version: u64
+    pub remote_version: u64
+    pub last_synced_version: u64
+    pub resolution: str
+}
+
+pub fn detect_two_way_conflicts(
+    events: Vec<CalendarEvent>,
+    links: Vec<SyncLink>,
+    remote: Vec<RemoteChange>
+) -> Vec<TwoWayConflict> {
+    let conflicts: Vec<TwoWayConflict> = []
+    for link in links {
+        let local = find_calendar_event(events, link.local_event_id)
+        let remote_change = find_remote_change(remote, link.external_id)
+        let .Some(event) = local else { continue }
+        let .Some(change) = remote_change else { continue }
+        if event.version <= link.last_synced_version ||
+            change.version <= link.last_synced_version {
+            continue
+        }
+        let kind: TwoWayConflictKind = if change.cancelled && event.status != "cancelled" {
+            .ConcurrentDelete
+        } else {
+            .ConcurrentUpdate
+        }
+        conflicts.push(TwoWayConflict {
+            local_event_id: event.id.clone(), external_id: link.external_id.clone(),
+            kind, local_version: event.version, remote_version: change.version,
+            last_synced_version: link.last_synced_version,
+            resolution: "manual"
+        })
+    }
+    conflicts.sort_by { a, b => compare_conflict(a, b) }
+    conflicts
+}
+
+priv fn find_calendar_event(events: Vec<CalendarEvent>, id: str) -> Option<CalendarEvent> {
+    for event in events {
+        if event.id == id { return .Some(event.clone()) }
+    }
+    .None
+}
+
+priv fn find_remote_change(changes: Vec<RemoteChange>, external_id: str) -> Option<RemoteChange> {
+    for change in changes {
+        if change.external_id == external_id { return .Some(change.clone()) }
+    }
+    .None
+}
+
+priv fn compare_conflict(a: TwoWayConflict, b: TwoWayConflict) -> Ordering {
+    if a.local_event_id < b.local_event_id { return .Less }
+    if a.local_event_id > b.local_event_id { return .Greater }
+    .Equal
+}

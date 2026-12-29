@@ -1,0 +1,963 @@
+namespace field_service
+
+// SIP Field Service foundation: pure domain rules for service calls, recurring
+// preventive maintenance plans and disposables, technician briefings, customer
+// coordination with deterministic templates and action tokens, and a network-free
+// calendar provider contract (internal, Outlook/Microsoft 365, Google,
+// CalDAV and ICS). All fixtures are synthetic; the package is disabled by
+// default and exposes one read capability (`sip_field_service_get`).
+
+pub const MAX_ID_LEN: u64 = 64
+pub const MAX_NAME_LEN: u64 = 120
+pub const MAX_TEXT_LEN: u64 = 240
+pub const MAX_NOTES_LEN: u64 = 1024
+pub const MAX_ITEMS: u64 = 64
+pub const MAX_VISITS: u64 = 256
+pub const MAX_RECORDS: u64 = 512
+pub const MAX_MESSAGES: u64 = 512
+pub const MAX_ATTEMPTS: u64 = 5
+pub const MIN_EPOCH: i64 = 946684800
+pub const MAX_EPOCH: i64 = 4102444800
+pub const MAX_WINDOW_SECONDS: i64 = 604800
+pub const TOKEN_DEFAULT_TTL_SECONDS: i64 = 172800
+
+@derive(Copy, Eq)
+pub enum FieldError {
+    InvalidIdentifier,
+    InvalidTenant,
+    InvalidName,
+    InvalidText,
+    InvalidTimestamp,
+    InvalidTimeWindow,
+    InvalidTimezone,
+    InvalidServiceType,
+    InvalidStatus,
+    InvalidTransition,
+    InvalidVersion,
+    VersionConflict,
+    VisitConflict,
+    VisitNotFound,
+    DuplicateVisit,
+    InvalidIdempotencyKey,
+    IdempotencyConflict,
+    TenantMismatch,
+    InvalidToken,
+    TokenMismatch,
+    TokenExpired,
+    TokenNotYetValid,
+    TokenUsed,
+    InvalidAction,
+    MissingConsent,
+    InvalidChannel,
+    InvalidContactPreference,
+    UnknownTemplate,
+    InvalidTemplate,
+    InvalidTemplateVersion,
+    InvalidTemplateVars,
+    InvalidRecurrence,
+    InvalidDate,
+    InvalidChecklist,
+    DuplicateChecklistItem,
+    InvalidDisposable,
+    InvalidPlan,
+    TooManyItems,
+    NotEligible,
+    ApprovalRequired,
+    PartsNotReady,
+    InvalidApproval,
+    InvalidBriefing,
+    BriefingMismatch,
+    InvalidEvent,
+    InvalidAudience,
+    InvalidProvider,
+    ProviderRevoked,
+    ProviderNotSupported,
+    ExternalIdConflict,
+    InvalidSync,
+    InvalidDelivery,
+    MessageNotFound,
+    DeliveryNotDue,
+    InvalidCalendarWindow,
+    InvalidConnection,
+    ReasonRequired,
+    InvalidReason,
+    InvalidRule
+}
+
+pub fn error_code(error: FieldError) -> str {
+    match error {
+        .InvalidIdentifier => "invalid_identifier",
+        .InvalidTenant => "invalid_tenant",
+        .InvalidName => "invalid_name",
+        .InvalidText => "invalid_text",
+        .InvalidTimestamp => "invalid_timestamp",
+        .InvalidTimeWindow => "invalid_time_window",
+        .InvalidTimezone => "invalid_timezone",
+        .InvalidServiceType => "invalid_service_type",
+        .InvalidStatus => "invalid_status",
+        .InvalidTransition => "invalid_transition",
+        .InvalidVersion => "invalid_version",
+        .VersionConflict => "version_conflict",
+        .VisitConflict => "visit_conflict",
+        .VisitNotFound => "visit_not_found",
+        .DuplicateVisit => "duplicate_visit",
+        .InvalidIdempotencyKey => "invalid_idempotency_key",
+        .IdempotencyConflict => "idempotency_conflict",
+        .TenantMismatch => "tenant_mismatch",
+        .InvalidToken => "invalid_token",
+        .TokenMismatch => "token_mismatch",
+        .TokenExpired => "token_expired",
+        .TokenNotYetValid => "token_not_yet_valid",
+        .TokenUsed => "token_used",
+        .InvalidAction => "invalid_action",
+        .MissingConsent => "missing_consent",
+        .InvalidChannel => "invalid_channel",
+        .InvalidContactPreference => "invalid_contact_preference",
+        .UnknownTemplate => "unknown_template",
+        .InvalidTemplate => "invalid_template",
+        .InvalidTemplateVersion => "invalid_template_version",
+        .InvalidTemplateVars => "invalid_template_vars",
+        .InvalidRecurrence => "invalid_recurrence",
+        .InvalidDate => "invalid_date",
+        .InvalidChecklist => "invalid_checklist",
+        .DuplicateChecklistItem => "duplicate_checklist_item",
+        .InvalidDisposable => "invalid_disposable",
+        .InvalidPlan => "invalid_plan",
+        .TooManyItems => "too_many_items",
+        .NotEligible => "not_eligible",
+        .ApprovalRequired => "approval_required",
+        .PartsNotReady => "parts_not_ready",
+        .InvalidApproval => "invalid_approval",
+        .InvalidBriefing => "invalid_briefing",
+        .BriefingMismatch => "briefing_mismatch",
+        .InvalidEvent => "invalid_event",
+        .InvalidAudience => "invalid_audience",
+        .InvalidProvider => "invalid_provider",
+        .ProviderRevoked => "provider_revoked",
+        .ProviderNotSupported => "provider_not_supported",
+        .ExternalIdConflict => "external_id_conflict",
+        .InvalidSync => "invalid_sync",
+        .InvalidDelivery => "invalid_delivery",
+        .MessageNotFound => "message_not_found",
+        .DeliveryNotDue => "delivery_not_due",
+        .InvalidCalendarWindow => "invalid_calendar_window",
+        .InvalidConnection => "invalid_connection",
+        .ReasonRequired => "reason_required",
+        .InvalidReason => "invalid_reason",
+        .InvalidRule => "invalid_rule"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Common validation, deterministic time and hash helpers
+// ---------------------------------------------------------------------------
+
+pub fn token_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_ID_LEN { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let lower = b >= 97 && b <= 122
+        let upper = b >= 65 && b <= 90
+        let digit = b >= 48 && b <= 57
+        let punctuation = b == 45 || b == 46 || b == 95 || b == 58
+        if !lower && !upper && !digit && !punctuation { return false }
+    }
+    true
+}
+
+pub fn identifier_valid(value: str) -> bool {
+    token_valid(value)
+}
+
+pub fn tenant_valid(value: str) -> bool {
+    token_valid(value)
+}
+
+pub fn safe_text(value: str, max_len: u64, allow_empty: bool) -> bool {
+    if value.len() > max_len { return false }
+    if !allow_empty && value.trim().is_empty() { return false }
+    if value != value.trim() && !allow_empty { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 && b != 9 && b != 10 && b != 13 { return false }
+        if b == 127 { return false }
+    }
+    true
+}
+
+pub fn text_valid(value: str, max_len: u64) -> bool {
+    safe_text(value, max_len, false)
+}
+
+pub fn timezone_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_ID_LEN { return false }
+    if value == "UTC" { return true }
+    let slash: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let lower = b >= 97 && b <= 122
+        let upper = b >= 65 && b <= 90
+        let digit = b >= 48 && b <= 57
+        let allowed = lower || upper || digit || b == 95 || b == 45 || b == 47 || b == 43
+        if !allowed { return false }
+        if b == 47 { slash += 1 }
+    }
+    slash == 1 && !value.starts_with("/") && !value.ends_with("/")
+}
+
+pub fn hhmm_valid(value: str) -> bool {
+    if value.len() != 5 || value.byte(2) != 58 { return false }
+    let hour_ok = value.byte(0) >= 48 && value.byte(0) <= 50 &&
+        value.byte(1) >= 48 && value.byte(1) <= 57
+    let minute_ok = value.byte(3) >= 48 && value.byte(3) <= 53 &&
+        value.byte(4) >= 48 && value.byte(4) <= 57
+    if !hour_ok || !minute_ok { return false }
+    let h = (value.byte(0) - 48) * 10 + (value.byte(1) - 48)
+    let m = (value.byte(3) - 48) * 10 + (value.byte(4) - 48)
+    h < 24 && m < 60
+}
+
+priv fn parse_canonical_utc(text: str) -> Option<std.time.Timestamp> {
+    if text.len() != 20 { return .None }
+    let parsed = try std.time.parse_rfc3339(text)
+    let .Ok(timestamp) = parsed else { return .None }
+    if std.time.format_rfc3339(timestamp) != text { return .None }
+    .Some(timestamp)
+}
+
+pub fn parse_epoch(text: str) -> Option<i64> {
+    let .Some(timestamp) = parse_canonical_utc(text) else { return .None }
+    if timestamp.ns % 1000000000 != 0 { return .None }
+    let seconds = timestamp.ns / 1000000000
+    if seconds < MIN_EPOCH || seconds > MAX_EPOCH { return .None }
+    .Some(seconds)
+}
+
+pub fn timestamp_valid(value: str) -> bool {
+    parse_epoch(value).is_some()
+}
+
+pub fn format_epoch(seconds: i64) -> Option<str> {
+    if seconds < MIN_EPOCH || seconds > MAX_EPOCH { return .None }
+    .Some(std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 }))
+}
+
+pub fn add_epoch_seconds(text: str, seconds: i64) -> Option<str> {
+    let .Some(base) = parse_epoch(text) else { return .None }
+    format_epoch(base + seconds)
+}
+
+pub fn seconds_between(from_utc: str, to_utc: str) -> Option<i64> {
+    let .Some(from) = parse_epoch(from_utc) else { return .None }
+    let .Some(to) = parse_epoch(to_utc) else { return .None }
+    .Some(to - from)
+}
+
+pub fn sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+pub fn hmac_hex(secret: str, text: str) -> str {
+    std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(text)))
+}
+
+pub fn hash_hex_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let digit = b >= 48 && b <= 57
+        let lower = b >= 97 && b <= 102
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+// Civil date helpers for deterministic recurrence arithmetic (UTC dates).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+    (year, month, day)
+}
+
+priv fn leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 => 31,
+        2 => if leap_year(year) { 29 } else { 28 },
+        3 => 31,
+        4 => 30,
+        5 => 31,
+        6 => 30,
+        7 => 31,
+        8 => 31,
+        9 => 30,
+        10 => 31,
+        11 => 30,
+        12 => 31,
+        _ => 0
+    }
+}
+
+pub fn date_valid(value: str) -> bool {
+    parse_date_days(value).is_some()
+}
+
+pub fn parse_date_days(value: str) -> Option<i64> {
+    if value.len() != 10 || value.byte(4) != 45 || value.byte(7) != 45 {
+        return .None
+    }
+    let digits: u64 = 0
+    for i in 0..10 {
+        if i == 4 || i == 7 { continue }
+        let b = value.byte(i)
+        if b < 48 || b > 57 { return .None }
+        digits += 1
+    }
+    if digits != 8 { return .None }
+    let year = (value.byte(0) - 48).to_i64() * 1000 +
+        (value.byte(1) - 48).to_i64() * 100 +
+        (value.byte(2) - 48).to_i64() * 10 +
+        (value.byte(3) - 48).to_i64()
+    let month = (value.byte(5) - 48).to_i64() * 10 + (value.byte(6) - 48).to_i64()
+    let day = (value.byte(8) - 48).to_i64() * 10 + (value.byte(9) - 48).to_i64()
+    if year < 1970 || year > 2100 || month < 1 || month > 12 { return .None }
+    if day < 1 || day > days_in_month(year, month) { return .None }
+    .Some(days_from_civil(year, month, day))
+}
+
+pub fn format_date_days(days: i64) -> Option<str> {
+    let civil = civil_from_days(days)
+    let year = civil.0
+    let month = civil.1
+    let day = civil.2
+    if year < 1970 || year > 2100 { return .None }
+    let ys = if year < 1000 {
+        "0${year}"
+    } else {
+        "${year}"
+    }
+    let ms = if month < 10 {
+        "0${month}"
+    } else {
+        "${month}"
+    }
+    let ds = if day < 10 {
+        "0${day}"
+    } else {
+        "${day}"
+    }
+    .Some("$ys-$ms-$ds")
+}
+
+pub fn add_days_date(value: str, delta: i64) -> Option<str> {
+    let .Some(days) = parse_date_days(value) else { return .None }
+    format_date_days(days + delta)
+}
+
+pub fn add_months_date(value: str, months: i64) -> Option<str> {
+    let .Some(days) = parse_date_days(value) else { return .None }
+    let civil = civil_from_days(days)
+    let total = civil.0 * 12 + (civil.1 - 1) + months
+    let year = total / 12
+    let month = total - year * 12 + 1
+    if year < 1970 || year > 2100 { return .None }
+    let max_day = days_in_month(year, month)
+    let day = if civil.2 > max_day { max_day } else { civil.2 }
+    format_date_days(days_from_civil(year, month, day))
+}
+
+pub fn days_between_dates(from_date: str, to_date: str) -> Option<i64> {
+    let .Some(from) = parse_date_days(from_date) else { return .None }
+    let .Some(to) = parse_date_days(to_date) else { return .None }
+    .Some(to - from)
+}
+
+// ---------------------------------------------------------------------------
+// SDK binding and synthetic north/south fixture
+// ---------------------------------------------------------------------------
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-field-service", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["field_service:read"],
+            capabilities: ["sip_field_service_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+@derive(std.Json)
+priv struct FixtureCustomer {
+    id: str
+    name: str
+    contact_name: str
+    email: str
+    phone: str
+}
+
+@derive(std.Json)
+priv struct FixtureAddress {
+    id: str
+    line1: str
+    city: str
+    region_code: str
+    postal_code: str
+    country: str
+}
+
+@derive(std.Json)
+priv struct FixtureEquipment {
+    id: str
+    asset_id: str
+    name: str
+    model: str
+    serial: str
+    location_note: str
+}
+
+@derive(std.Json)
+priv struct FixtureTechnician {
+    id: str
+    name: str
+    crew_id: str
+    role: str
+}
+
+@derive(std.Json)
+priv struct FixtureCall {
+    id: str
+    tenant: str
+    status: str
+    service_type: str
+    priority: u64
+    version: u64
+    reschedule_count: u64
+    starts_at: str
+    ends_at: str
+    timezone: str
+    local_start: str
+    local_end: str
+    checklist_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct FixtureChecklistItem {
+    id: str
+    key: str
+    kind: str
+    prompt: str
+    required: bool
+}
+
+@derive(std.Json)
+priv struct FixtureChecklist {
+    template_id: str
+    template_version: u64
+    items: Vec<FixtureChecklistItem>
+}
+
+@derive(std.Json)
+priv struct FixturePart {
+    part_number: str
+    name: str
+    quantity: u64
+    ready: bool
+    approval_required: bool
+}
+
+@derive(std.Json)
+priv struct FixtureSafetyDoc {
+    id: str
+    title: str
+    required: bool
+}
+
+@derive(std.Json)
+priv struct FixtureHistoryEntry {
+    occurred_on: str
+    summary: str
+    visibility: str
+}
+
+@derive(std.Json)
+priv struct FixturePlanSummary {
+    id: str
+    asset_id: str
+    kind: str
+    next_due_on: str
+    active: bool
+    disposable_ids: Vec<str>
+}
+
+@derive(std.Json)
+priv struct FixtureBrief {
+    visit_id: str
+    customer: FixtureCustomer
+    address: FixtureAddress
+    equipment: FixtureEquipment
+    technician: FixtureTechnician
+    call: FixtureCall
+    checklist: FixtureChecklist
+    parts: Vec<FixturePart>
+    safety_docs: Vec<FixtureSafetyDoc>
+    history: Vec<FixtureHistoryEntry>
+    plan: FixturePlanSummary
+}
+
+@derive(std.Json)
+priv struct Detail { data: FixtureBrief }
+
+pub fn fixture_call(organization: str) -> Option<ServiceCall> {
+    if organization == "north" {
+        return .Some(ServiceCall {
+            id: "V1", tenant: "north", customer_id: "C1", address_id: "AD1",
+            equipment_id: "EQ1", asset_id: "A1",
+            technician_id: .Some("T1"), crew_id: .Some("crew-north"),
+            service_type: .PreventiveMaintenance, status: .Scheduled,
+            window: TimeWindow {
+                starts_at: "2026-01-12T16:00:00Z", ends_at: "2026-01-12T20:00:00Z",
+                timezone: "America/Los_Angeles", local_start: "08:00", local_end: "12:00"
+            },
+            checklist_id: .Some("T1"), priority: 2, version: 3, reschedule_count: 1,
+            created_at: "2026-01-02T09:00:00Z", updated_at: "2026-01-05T10:00:00Z",
+            cancel_reason: .None, add_on_plan_id: .None, add_on_item_ids: []
+        })
+    }
+    if organization == "south" {
+        return .Some(ServiceCall {
+            id: "V1", tenant: "south", customer_id: "C1", address_id: "AD1",
+            equipment_id: "EQ1", asset_id: "A2",
+            technician_id: .Some("T2"), crew_id: .Some("crew-south"),
+            service_type: .Repair, status: .Confirmed,
+            window: TimeWindow {
+                starts_at: "2026-01-13T02:00:00Z", ends_at: "2026-01-13T06:00:00Z",
+                timezone: "Australia/Sydney", local_start: "13:00", local_end: "17:00"
+            },
+            checklist_id: .Some("T2"), priority: 3, version: 2, reschedule_count: 0,
+            created_at: "2026-01-03T09:00:00Z", updated_at: "2026-01-04T10:00:00Z",
+            cancel_reason: .None, add_on_plan_id: .None, add_on_item_ids: []
+        })
+    }
+    .None
+}
+
+pub fn fixture_customer(organization: str) -> Option<Customer> {
+    if organization == "north" {
+        return .Some(Customer {
+            id: "C1", tenant: "north", name: "North Cold Storage",
+            contact_name: "Dana North", email: "dana@north.example",
+            phone: "+1-503-555-0101"
+        })
+    }
+    if organization == "south" {
+        return .Some(Customer {
+            id: "C1", tenant: "south", name: "South Market",
+            contact_name: "Mia South", email: "mia@south.example",
+            phone: "+61-2-5550-0102"
+        })
+    }
+    .None
+}
+
+pub fn fixture_address(organization: str) -> Option<ServiceAddress> {
+    if organization == "north" {
+        return .Some(ServiceAddress {
+            id: "AD1", tenant: "north", line1: "14 Harbor Way",
+            city: "Portland", region_code: "OR", postal_code: "97209", country: "US",
+            access_notes: "Check in at loading dock; escort required",
+            gate_code: "4821"
+        })
+    }
+    if organization == "south" {
+        return .Some(ServiceAddress {
+            id: "AD1", tenant: "south", line1: "9 Quay Street",
+            city: "Sydney", region_code: "NSW", postal_code: "2000", country: "AU",
+            access_notes: "Service entrance on east side", gate_code: "1177"
+        })
+    }
+    .None
+}
+
+pub fn fixture_equipment(organization: str) -> Option<Equipment> {
+    if organization == "north" {
+        return .Some(Equipment {
+            id: "EQ1", tenant: "north", asset_id: "A1", name: "North pump",
+            model: "NP-200", serial: "NP-0001", location_note: "Mechanical room B"
+        })
+    }
+    if organization == "south" {
+        return .Some(Equipment {
+            id: "EQ1", tenant: "south", asset_id: "A2", name: "South fan",
+            model: "SF-100", serial: "SF-0002", location_note: "Rooftop plant"
+        })
+    }
+    .None
+}
+
+pub fn fixture_technician(organization: str) -> Option<Technician> {
+    if organization == "north" {
+        return .Some(Technician {
+            id: "T1", tenant: "north", name: "Nora Fields", crew_id: "crew-north",
+            role: .CrewLead, skills: ["pump", "electrical"], active: true
+        })
+    }
+    if organization == "south" {
+        return .Some(Technician {
+            id: "T2", tenant: "south", name: "Sam Rivera", crew_id: "crew-south",
+            role: .Technician, skills: ["fan", "hvac"], active: true
+        })
+    }
+    .None
+}
+
+pub fn fixture_checklist(organization: str) -> Option<ChecklistSnapshot> {
+    if organization == "north" {
+        return .Some(ChecklistSnapshot {
+            template_id: "T1", template_version: 2,
+            captured_at: "2026-01-02T09:00:00Z",
+            items: [
+                ChecklistItemSnapshot {
+                    id: "TI1", key: "visual_leak", kind: "PASS_FAIL",
+                    prompt: "Any visible fluid leak?", required: true
+                },
+                ChecklistItemSnapshot {
+                    id: "TI2", key: "bearing_temp", kind: "NUMERIC",
+                    prompt: "Record bearing temperature", required: true
+                },
+                ChecklistItemSnapshot {
+                    id: "TI3", key: "technician_note", kind: "TEXT",
+                    prompt: "Record condition notes", required: false
+                }
+            ]
+        })
+    }
+    if organization == "south" {
+        return .Some(ChecklistSnapshot {
+            template_id: "T2", template_version: 1,
+            captured_at: "2026-01-03T09:00:00Z",
+            items: [
+                ChecklistItemSnapshot {
+                    id: "TI1", key: "fan_vibration", kind: "NUMERIC",
+                    prompt: "Record fan vibration", required: true
+                },
+                ChecklistItemSnapshot {
+                    id: "TI2", key: "belt_wear", kind: "PASS_FAIL",
+                    prompt: "Any belt wear?", required: true
+                }
+            ]
+        })
+    }
+    .None
+}
+
+pub fn fixture_plan(organization: str) -> Option<PmPlan> {
+    let .Some(checklist) = fixture_checklist(organization) else { return .None }
+    if organization == "north" {
+        return .Some(PmPlan {
+            id: "PM1", tenant: "north", asset_id: "A1",
+            name: "North pump annual PM", recurrence: Recurrence { kind: .Annual, custom_days: 0 },
+            timezone: "America/Los_Angeles", checklist,
+            disposables: [
+                Disposable {
+                    id: "D1", tenant: "north", asset_id: "A1", name: "Pump filter",
+                    part_number: "NP-FLT", kind: .Filter, recurrence: Recurrence { kind: .Annual, custom_days: 0 },
+                    quantity: 1, last_replaced_on: .Some("2025-01-12"),
+                    next_due_on: "2026-01-12", approval_required: false, active: true
+                },
+                Disposable {
+                    id: "D2", tenant: "north", asset_id: "A1", name: "Pump drive belt",
+                    part_number: "NP-BLT", kind: .Belt, recurrence: Recurrence { kind: .Annual, custom_days: 0 },
+                    quantity: 1, last_replaced_on: .Some("2025-01-12"),
+                    next_due_on: "2026-01-12", approval_required: true, active: true
+                }
+            ],
+            last_completed_on: .Some("2025-01-12"), next_due_on: "2026-01-12",
+            active: true, version: 2
+        })
+    } else if organization == "south" {
+        return .Some(PmPlan {
+            id: "PM1", tenant: "south", asset_id: "A2",
+            name: "South fan quarterly PM", recurrence: Recurrence { kind: .Quarterly, custom_days: 0 },
+            timezone: "Australia/Sydney", checklist,
+            disposables: [
+                Disposable {
+                    id: "D1", tenant: "south", asset_id: "A2", name: "Fan belt",
+                    part_number: "SF-BLT", kind: .Belt, recurrence: Recurrence { kind: .Quarterly, custom_days: 0 },
+                    quantity: 1, last_replaced_on: .Some("2025-10-13"),
+                    next_due_on: "2026-01-13", approval_required: false, active: true
+                }
+            ],
+            last_completed_on: .Some("2025-10-13"), next_due_on: "2026-01-13",
+            active: true, version: 1
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn fixture_parts(organization: str) -> Option<Vec<BriefingPart>> {
+    if organization == "north" {
+        return .Some([
+            BriefingPart {
+                part_number: "NP-FLT", name: "Pump filter", quantity: 1, ready: true,
+                approval_required: false
+            },
+            BriefingPart {
+                part_number: "NP-BLT", name: "Pump drive belt", quantity: 1, ready: true,
+                approval_required: true
+            }
+        ])
+    } else if organization == "south" {
+        return .Some([
+            BriefingPart {
+                part_number: "SF-BLT", name: "Fan belt", quantity: 1, ready: true,
+                approval_required: false
+            }
+        ])
+    } else {
+        .None
+    }
+}
+
+pub fn fixture_safety_docs(organization: str) -> Option<Vec<SafetyDoc>> {
+    if organization == "north" {
+        return .Some([
+            SafetyDoc { id: "SD1", title: "Lockout tagout procedure", required: true },
+            SafetyDoc { id: "SD2", title: "Loading dock pedestrian route", required: false }
+        ])
+    } else if organization == "south" {
+        return .Some([
+            SafetyDoc { id: "SD1", title: "Rooftop fall protection", required: true }
+        ])
+    } else {
+        .None
+    }
+}
+
+pub fn fixture_history(organization: str) -> Option<Vec<BriefingHistory>> {
+    if organization == "north" {
+        return .Some([
+            BriefingHistory {
+                occurred_on: "2025-01-12", summary: "Annual PM completed; filter replaced",
+                visibility: "field"
+            },
+            BriefingHistory {
+                occurred_on: "2025-06-03", summary: "Internal billing code NB-77 review",
+                visibility: "internal"
+            }
+        ])
+    } else if organization == "south" {
+        return .Some([
+            BriefingHistory {
+                occurred_on: "2025-10-13", summary: "Quarterly PM completed", visibility: "field"
+            }
+        ])
+    } else {
+        .None
+    }
+}
+
+pub fn fixture_contact_preference(organization: str) -> Option<ContactPreference> {
+    if organization == "north" {
+        return .Some(ContactPreference {
+            customer_id: "C1", tenant: "north", email: "dana@north.example",
+            phone: "+1-503-555-0101", preferred: .Email, email_consent: true,
+            sms_consent: false, timezone: "America/Los_Angeles", locale: "en-US"
+        })
+    } else if organization == "south" {
+        return .Some(ContactPreference {
+            customer_id: "C1", tenant: "south", email: "mia@south.example",
+            phone: "+61-2-5550-0102", preferred: .Sms, email_consent: true,
+            sms_consent: true, timezone: "Australia/Sydney", locale: "en-AU"
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn fixture_calendar_event(organization: str) -> Option<CalendarEvent> {
+    let .Some(call) = fixture_call(organization) else { return .None }
+    if organization == "north" {
+        return .Some(CalendarEvent {
+            id: "EV1", tenant: "north", visit_id: "V1", technician_id: .Some("T1"),
+            customer_id: "C1", starts_at: call.window.starts_at.clone(),
+            ends_at: call.window.ends_at.clone(), timezone: call.window.timezone.clone(),
+            summary: "North pump PM", location: "14 Harbor Way, Portland, OR",
+            details: "Annual preventive maintenance visit",
+            access_notes: "Gate code 4821; check in at loading dock; escort required",
+            internal_notes: "Billing code NB-77; confirm parts kit before departure",
+            status: "confirmed", version: 3, audience: .Internal
+        })
+    } else if organization == "south" {
+        return .Some(CalendarEvent {
+            id: "EV1", tenant: "south", visit_id: "V1", technician_id: .Some("T2"),
+            customer_id: "C1", starts_at: call.window.starts_at.clone(),
+            ends_at: call.window.ends_at.clone(), timezone: call.window.timezone.clone(),
+            summary: "South fan repair", location: "9 Quay Street, Sydney, NSW",
+            details: "Repair visit for rooftop fan",
+            access_notes: "Gate code 1177; service entrance on east side",
+            internal_notes: "Customer requested SMS updates",
+            status: "confirmed", version: 2, audience: .Internal
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn fixture_brief(organization: str, key: str) -> Option<FixtureBrief> {
+    if key != "V1" { return .None }
+    let .Some(call) = fixture_call(organization) else { return .None }
+    let .Some(customer) = fixture_customer(organization) else { return .None }
+    let .Some(address) = fixture_address(organization) else { return .None }
+    let .Some(equipment) = fixture_equipment(organization) else { return .None }
+    let .Some(technician) = fixture_technician(organization) else { return .None }
+    let .Some(checklist) = fixture_checklist(organization) else { return .None }
+    let .Some(parts) = fixture_parts(organization) else { return .None }
+    let .Some(docs) = fixture_safety_docs(organization) else { return .None }
+    let .Some(history) = fixture_history(organization) else { return .None }
+    let .Some(plan) = fixture_plan(organization) else { return .None }
+    let checklist_items: Vec<FixtureChecklistItem> = []
+    for item in checklist.items.clone() {
+        checklist_items.push(FixtureChecklistItem {
+            id: item.id.clone(), key: item.key.clone(), kind: item.kind.clone(),
+            prompt: item.prompt.clone(), required: item.required
+        })
+    }
+    let fixture_parts_out: Vec<FixturePart> = []
+    for part in parts {
+        fixture_parts_out.push(FixturePart {
+            part_number: part.part_number.clone(), name: part.name.clone(),
+            quantity: part.quantity, ready: part.ready,
+            approval_required: part.approval_required
+        })
+    }
+    let fixture_docs_out: Vec<FixtureSafetyDoc> = []
+    for doc in docs {
+        fixture_docs_out.push(FixtureSafetyDoc {
+            id: doc.id.clone(), title: doc.title.clone(), required: doc.required
+        })
+    }
+    let fixture_history_out: Vec<FixtureHistoryEntry> = []
+    for entry in history {
+        fixture_history_out.push(FixtureHistoryEntry {
+            occurred_on: entry.occurred_on.clone(), summary: entry.summary.clone(),
+            visibility: entry.visibility.clone()
+        })
+    }
+    let disposable_ids: Vec<str> = []
+    for disposable in plan.disposables.clone() {
+        disposable_ids.push(disposable.id.clone())
+    }
+    let plan_kind = recurrence_kind_name(plan.recurrence.kind)
+    let brief = FixtureBrief {
+        visit_id: call.id.clone(),
+        customer: FixtureCustomer {
+            id: customer.id.clone(), name: customer.name.clone(),
+            contact_name: customer.contact_name.clone(), email: customer.email.clone(),
+            phone: customer.phone.clone()
+        },
+        address: FixtureAddress {
+            id: address.id.clone(), line1: address.line1.clone(),
+            city: address.city.clone(), region_code: address.region_code.clone(),
+            postal_code: address.postal_code.clone(), country: address.country.clone()
+        },
+        equipment: FixtureEquipment {
+            id: equipment.id.clone(), asset_id: equipment.asset_id.clone(),
+            name: equipment.name.clone(), model: equipment.model.clone(),
+            serial: equipment.serial.clone(), location_note: equipment.location_note.clone()
+        },
+        technician: FixtureTechnician {
+            id: technician.id.clone(), name: technician.name.clone(),
+            crew_id: technician.crew_id.clone(), role: technician_role_name(technician.role)
+        },
+        call: FixtureCall {
+            id: call.id.clone(), tenant: call.tenant.clone(),
+            status: visit_status_name(call.status),
+            service_type: service_type_name(call.service_type),
+            priority: call.priority, version: call.version,
+            reschedule_count: call.reschedule_count,
+            starts_at: call.window.starts_at.clone(),
+            ends_at: call.window.ends_at.clone(),
+            timezone: call.window.timezone.clone(),
+            local_start: call.window.local_start.clone(),
+            local_end: call.window.local_end.clone(),
+            checklist_id: call.checklist_id.clone()
+        },
+        checklist: FixtureChecklist {
+            template_id: checklist.template_id.clone(),
+            template_version: checklist.template_version,
+            items: checklist_items
+        },
+        parts: fixture_parts_out,
+        safety_docs: fixture_docs_out,
+        history: fixture_history_out,
+        plan: FixturePlanSummary {
+            id: plan.id.clone(), asset_id: plan.asset_id.clone(), kind: plan_kind,
+            next_due_on: plan.next_due_on.clone(), active: plan.active,
+            disposable_ids
+        }
+    }
+    .Some(brief)
+}
+
+priv fn find(organization: str, key: str) -> Option<str> {
+    let .Some(brief) = fixture_brief(organization, key) else { return .None }
+    .Some(std.json.encode(Detail { data: brief }))
+}
