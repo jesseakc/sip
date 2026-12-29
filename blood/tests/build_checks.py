@@ -152,7 +152,17 @@ def check_manifests(root, binary):
             )
         descriptors.append(expected)
 
-    expected_list = sorted(capabilities)
+    # Optional plugins may be shipped without being linked into the demo
+    # composition. Validate every manifest above, then require discovery to match
+    # the explicit demo selection fixture (selected manifest IDs/capabilities).
+    selection = json.loads((root / "tests/fixtures/selection.json").read_text())
+    enabled_ids = set(selection["enabled_plugins"])
+    selected_caps = set()
+    for path in manifests:
+        data = tomllib.loads(path.read_text())
+        if data["id"] in enabled_ids:
+            selected_caps.update(data.get("capabilities", []))
+    expected_list = sorted(selected_caps)
     for organization in ("north", "south"):
         listed = run(
             [binary, "list", organization], cwd=root, env=clean_cli_env(), timeout=30
@@ -163,8 +173,8 @@ def check_manifests(root, binary):
             raise CheckError(f"list did not emit JSON: {listed.stdout!r}") from exc
         if actual_list != expected_list:
             raise CheckError(
-                f"{organization} discovery {actual_list} does not match manifests {expected_list}; "
-                "a manifest may not match its compiled binding"
+                f"{organization} discovery {actual_list} does not match selected manifests {expected_list}; "
+                "a selected manifest may not match its compiled binding"
             )
 
     # Positive reads prove the parsed manifests match the compiled handlers.

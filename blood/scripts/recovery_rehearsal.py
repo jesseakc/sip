@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -214,7 +215,11 @@ def create_source_state(source, binary, selection_fixture):
     )
 
     fixture = json.loads(selection_fixture.read_text())
+    enabled_ids = set(fixture["enabled_plugins"])
     for manifest in sorted((ROOT / "plugins").glob("*/plugin.toml")):
+        data = tomllib.loads(manifest.read_text())
+        if data.get("id") not in enabled_ids:
+            continue
         destination = source / "plugins" / manifest.parent.name / "plugin.toml"
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(manifest, destination)
