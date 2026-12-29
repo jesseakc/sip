@@ -10,6 +10,7 @@ Package {
         Dep { name: "state_store", caps: [.Fs] }
         Dep { name: "collector", caps: [] }
         Dep { name: "assistant", caps: [] }
+        Dep { name: "providers", caps: [] }
         Dep { name: "audit_store", caps: [.Fs] }
         Dep { name: "bundle", caps: [.Fs] }
         Dep { name: "diagnostics", caps: [.Fs] }

@@ -404,6 +404,59 @@ yet; provider probes are in-process function pointers; production identity,
 OIDC, database migrations, live code upgrades and external transports remain
 planned. No external service is required.
 
+## 28 December 2026 · Provider configuration and readiness gate
+
+Added the [providers package](providers/lib.blood) implementing the provider
+configuration behavior from [docs/deployment/providers.md](../docs/deployment/providers.md)
+and PR #104 in Blood. The package has `caps: []`, depends only on the pinned
+TOML reader, and owns typed local/remote/disabled modes, strict capability/key
+validation, deployment defaults → file → `SIP_PROVIDERS__*` precedence, scoped
+deployment → installation → tenant → request override ordering, and a typed
+`SecretReference` (`env:NAME` / `file:/path`) resolved through a replaceable
+`SecretProvider` into `SecretValue`s with only an explicit expose helper.
+
+Host safety rules are enforced in [runtime.blood](providers/runtime.blood) and
+[validation.blood](providers/validation.blood): required missing/malformed
+dependencies or secrets fail validation/startup and block protected work;
+optional failures warn and disable only dependents; a configured capability is
+not operational until its readiness probe passes; and failed probes never fall
+back to another destination. [diagnostics.blood](providers/diagnostics.blood)
+builds redacted reports and restart requirements without secret values or
+private paths (file references render as `file:[REDACTED]`, remote URL userinfo,
+path, query and fragment are removed, and malformed references never echo the
+input).
+
+This belongs in the host because every entry point must apply the same
+precedence and fail-closed readiness gate; delegating it to a plugin would let
+another plugin bypass required-service or no-fallback guarantees. Provider
+clients and real probes remain replaceable adapters. The app exposes
+`./out/sip providers-demo` and `providers-config PATH`; the latter reads real
+TOML/environment/mounted secrets through host adapters and a deterministic
+synthetic probe selected by `SIP_PROVIDER_PROBE`.
+
+### What we tested
+
+Tested revision: working tree based on `79cefa6` on
+`blood/provider-configuration`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+./out/sip providers-demo
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 78 passed (25 new providers tests plus prior host/manifest/collector/audit coverage) |
+| [Contract tests](tests/contracts.py) | 22 passed, including CLI demo, real env/file secret resolution, override source attribution, required/optional failure exit codes, failed-probe no-fallback and leak checks |
+| `blood build app.main -o out/sip` | succeeded |
+
+Limitations: outbound remote provider clients are not wired; readiness probes
+in the CLI are deterministic synthetic adapters; secrets resolve once at
+start-up so rotation needs a restart; listener/TLS settings are tracked only as
+restart requirements. No stored data or SQL migrations change.
+
 ## 26 December 2026 · OBS-005 durable security audit
 
 Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable

@@ -1,0 +1,296 @@
+namespace providers
+
+// Startup gate and readiness state. A configured capability is not operational
+// until validation, secret resolution and its readiness probe pass. A failed
+// required capability blocks startup and protected work; a failed optional
+// capability degrades only services that declare it as a requirement. Runtime
+// routing never falls back to another destination.
+
+@derive(Copy, Eq)
+pub enum ProbeOutcome { Ready, Unready }
+
+@derive(Copy)
+pub struct ReadinessProbe {
+    pub probe: fn(str, ProviderMode, str) -> ProbeOutcome
+}
+
+priv fn probe_ready_fn(_capability: str, _mode: ProviderMode, _destination: str) -> ProbeOutcome {
+    .Ready
+}
+
+priv fn probe_unready_fn(_capability: str, _mode: ProviderMode, _destination: str) -> ProbeOutcome {
+    .Unready
+}
+
+pub fn probe_ready() -> ReadinessProbe {
+    ReadinessProbe { probe: probe_ready_fn }
+}
+
+pub fn probe_unready() -> ReadinessProbe {
+    ReadinessProbe { probe: probe_unready_fn }
+}
+
+@derive(Copy, Eq)
+pub enum CapabilityState { Operational, Disabled, Failed }
+
+pub fn capability_state_text(state: CapabilityState) -> str {
+    match state {
+        .Operational => "operational",
+        .Disabled => "disabled",
+        .Failed => "failed"
+    }
+}
+
+pub struct CapabilityRuntime {
+    pub capability: str
+    pub mode: ProviderMode
+    pub required: bool
+    pub state: CapabilityState
+    pub reason: str
+    pub remote_url: Option<str>
+    pub secret_ref: Option<str>
+    pub secret_resolved: bool
+    pub probed: bool
+}
+
+pub struct ProviderRuntime {
+    pub capabilities: Vec<CapabilityRuntime>
+    pub startup_ok: bool
+    pub errors: Vec<str>
+    pub warnings: Vec<str>
+    pub probed: Vec<str>
+    pub secrets: Vec<CapabilitySecret>
+}
+
+pub struct ServiceRequirement {
+    pub service: str,
+    pub requires_capabilities: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ServiceStatus {
+    pub service: str,
+    pub requires_capabilities: Vec<str>,
+    pub available: bool
+}
+
+@derive(std.Json)
+pub struct CapabilityRuntimeView {
+    pub capability: str,
+    pub mode: str,
+    pub required: bool,
+    pub state: str,
+    pub reason: str,
+    pub remote_url: Option<str>,
+    pub secret_ref: Option<str>,
+    pub secret_resolved: bool,
+    pub probed: bool
+}
+
+@derive(std.Json)
+pub struct RuntimeView {
+    pub startup_ok: bool,
+    pub protected_work: bool,
+    pub capabilities: Vec<CapabilityRuntimeView>,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+    pub probed: Vec<str>,
+    pub secrets_resolved: Vec<str>
+}
+
+priv fn errors_for_prefix(items: Vec<str>, prefix: str) -> bool {
+    for item in items {
+        if item.starts_with(prefix) { return true }
+    }
+    false
+}
+
+pub fn start(
+    config: ResolvedConfig,
+    secret_provider: SecretProvider,
+    probe: ReadinessProbe
+) -> ProviderRuntime {
+    let validation = validate_providers(config)
+    let resolution = resolve_provider_secrets(config.providers, secret_provider)
+    let errors: Vec<str> = validation.errors.clone()
+    for item in resolution.errors {
+        errors.push(item.clone())
+    }
+    let warnings: Vec<str> = validation.warnings.clone()
+    for item in resolution.warnings {
+        warnings.push(item.clone())
+    }
+    let probed: Vec<str> = []
+    let capabilities: Vec<CapabilityRuntime> = []
+    let probe_fn = probe.probe
+
+    for capability in capability_names() {
+        let item = provider_for(config.providers, capability)
+        let redacted_url = redacted_url_option(item.remote_url)
+        let redacted_ref = redacted_reference_option(item.secret_ref)
+        let secret_resolved = secret_resolution_has(resolution, capability)
+        let prefix = "providers.$capability"
+        let capability_error = errors_for_prefix(validation.errors, prefix)
+        let global_error = !validation.errors.is_empty()
+
+        let state = CapabilityState.Failed
+        let reason = "configuration_error"
+        let was_probed = false
+        let done = false
+
+        if item.mode == .Disabled && !capability_error {
+            state = .Disabled
+            reason = "disabled"
+            done = true
+        }
+        if !done && (capability_error || global_error) {
+            state = .Failed
+            reason = "configuration_error"
+            done = true
+        }
+        if !done && item.mode == .Local && missing_local_dependency(capability, config.local).is_some() {
+            state = .Failed
+            reason = "missing_local_backend"
+            done = true
+        }
+        if !done && item.secret_ref.is_some() && !secret_resolved {
+            state = .Failed
+            reason = "secret_unresolved"
+            done = true
+        }
+        if !done {
+            let destination = match item.mode {
+                .Remote => match item.remote_url {
+                    .Some(url) => url.trim().clone(),
+                    .None => ""
+                },
+                .Local => {
+                    if capability == "ai" || capability == "embeddings" {
+                        config.local.ollama_url.trim().clone()
+                    } else {
+                        match config.local.database_url {
+                            .Some(url) => url.trim().clone(),
+                            .None => ""
+                        }
+                    }
+                },
+                .Disabled => ""
+            }
+            let outcome = probe_fn(capability, item.mode, destination)
+            was_probed = true
+            probed.push(capability.clone())
+            match outcome {
+                .Ready => {
+                    state = .Operational
+                    reason = "ready"
+                }
+                .Unready => {
+                    state = .Failed
+                    reason = "probe_failed"
+                    if item.required {
+                        errors.push("providers.$capability: readiness probe failed for required capability")
+                    } else {
+                        warnings.push("providers.$capability: readiness probe failed; capability unavailable (no fallback)")
+                    }
+                }
+            }
+        }
+
+        capabilities.push(CapabilityRuntime {
+            capability: capability.clone(),
+            mode: item.mode,
+            required: item.required,
+            state,
+            reason: reason.clone(),
+            remote_url: redacted_url,
+            secret_ref: redacted_ref,
+            secret_resolved,
+            probed: was_probed
+        })
+    }
+
+    let startup_ok = errors.is_empty()
+    ProviderRuntime {
+        capabilities,
+        startup_ok,
+        errors,
+        warnings,
+        probed,
+        secrets: resolution.secrets
+    }
+}
+
+pub fn protected_work_allowed(runtime: ProviderRuntime) -> bool {
+    runtime.startup_ok
+}
+
+pub fn capability_status(runtime: ProviderRuntime, capability: str) -> Option<CapabilityRuntime> {
+    for item in runtime.capabilities {
+        if item.capability == capability { return .Some(item.clone()) }
+    }
+    .None
+}
+
+pub fn capability_operational(runtime: ProviderRuntime, capability: str) -> bool {
+    let .Some(item) = capability_status(runtime, capability) else { return false }
+    item.state == .Operational
+}
+
+pub fn expose_runtime_secret(runtime: ProviderRuntime, capability: str) -> Option<str> {
+    for entry in runtime.secrets {
+        if entry.capability == capability {
+            return .Some(entry.secret.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn service_available(runtime: ProviderRuntime, requires_capabilities: Vec<str>) -> bool {
+    for capability in requires_capabilities {
+        if !capability_operational(runtime, capability) { return false }
+    }
+    true
+}
+
+pub fn service_statuses(runtime: ProviderRuntime, requirements: Vec<ServiceRequirement>) -> Vec<ServiceStatus> {
+    let out: Vec<ServiceStatus> = []
+    for requirement in requirements {
+        let available = service_available(runtime, requirement.requires_capabilities)
+        out.push(ServiceStatus {
+            service: requirement.service,
+            requires_capabilities: requirement.requires_capabilities.clone(),
+            available
+        })
+    }
+    out
+}
+
+pub fn runtime_view(runtime: ProviderRuntime) -> RuntimeView {
+    let capabilities: Vec<CapabilityRuntimeView> = []
+    let secrets_resolved: Vec<str> = []
+    for item in runtime.capabilities {
+        capabilities.push(CapabilityRuntimeView {
+            capability: item.capability.clone(),
+            mode: mode_text(item.mode),
+            required: item.required,
+            state: capability_state_text(item.state),
+            reason: item.reason,
+            remote_url: item.remote_url,
+            secret_ref: item.secret_ref,
+            secret_resolved: item.secret_resolved,
+            probed: item.probed
+        })
+        if item.secret_resolved {
+            secrets_resolved.push(item.capability.clone())
+        }
+    }
+    RuntimeView {
+        startup_ok: runtime.startup_ok,
+        protected_work: protected_work_allowed(runtime),
+        capabilities,
+        errors: runtime.errors.clone(),
+        warnings: runtime.warnings.clone(),
+        probed: runtime.probed.clone(),
+        secrets_resolved
+    }
+}

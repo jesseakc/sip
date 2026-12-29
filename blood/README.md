@@ -125,7 +125,7 @@ Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/p
 | [plugins/locations](plugins/locations/lib.blood) | Synthetic location lookup with the API `data` envelope | sdk |
 | [plugins/parts](plugins/parts/lib.blood) | Synthetic part lookup with the API `data` envelope | sdk |
 | [plugins/orders](plugins/orders/lib.blood) | Synthetic order lookup, status encoding and transitions | sdk |
-| [app](app/main.blood) | Demo composition plus demo-only transitions, clocks, conformance, collector and audit tools | All workspace packages |
+| [app](app/main.blood) | Demo composition plus demo-only transitions, clocks, trace IDs, conformance, collector, audit and provider reports | All workspace packages |
 
 All four plugins declare `enabled_by_default = false`. The demo explicitly seeds all four in its installation and tenant selections and grants `asset:read`, `part:read` and `work_order:read`. The host checks that each parsed descriptor matches its compiled binding and the durable selection record. Simply changing `false` to `true` breaks that match. A work-order read also requires the asset plugin and its permission. The kernel recomputes availability on each call. The demo-only `transitions` command stays in `app`; `out/sip-host` does not expose it.
 

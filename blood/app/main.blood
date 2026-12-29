@@ -148,6 +148,19 @@ priv struct AlertsDemoResult {
     remediation_execution_available: bool
 }
 
+@derive(std.Json)
+priv struct ProviderReport {
+    schema_version: u64
+    config_ok: bool
+    config_errors: Vec<str>
+    startup_ok: bool
+    protected_work: bool
+    diagnostics: providers.Diagnostics
+    runtime: providers.RuntimeView
+    services: Vec<providers.ServiceStatus>
+    log_line: str
+}
+
 // The composition root is the only package that knows concrete implementations.
 priv fn install(binding: sdk.Binding, path: str) -> kernel.Installation needs { std.sys.Fs } {
     let source = std.sys.Fs.read_text(path) ?? ""
@@ -1275,6 +1288,187 @@ priv fn alerts_demo() -> AlertsDemoResult needs { std.sys.Fs } {
     }
 }
 
+// ─── Provider configuration and readiness demo ──────────────────────────────
+
+priv fn provider_env_secret(name: str) -> providers.SecretLookup needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => if value.is_empty() { .Empty } else { .Found { value } },
+        .None => .Missing
+    }
+}
+
+priv fn provider_file_secret(path: str) -> providers.SecretLookup needs { std.sys.Fs } {
+    let exists_result = try std.sys.Fs.exists(path)
+    let .Ok(present) = exists_result else { return .Unreadable }
+    if !present { return .Missing }
+    let read_result = try std.sys.Fs.read_regular_bounded(path, 1048576)
+    let .Ok(bytes) = read_result else { return .Unreadable }
+    let text_result = try bytes.to_str()
+    let .Ok(text) = text_result else { return .Unreadable }
+    if text.is_empty() { return .Empty }
+    .Found { value: text }
+}
+
+// Host credential adapter for the real CLI path. It reads each configured
+// reference once; values stay inside SecretProvider/SecretValue and are never
+// written to reports, errors or the CLI.
+priv fn provider_secret_provider(config: providers.ProvidersConfig) -> providers.SecretProvider needs { std.sys.Env, std.sys.Fs } {
+    let entries: Vec<providers.SecretEntry> = []
+    for capability in providers.capability_names() {
+        let item = providers.provider_for(config, capability)
+        let .Some(reference) = item.secret_ref else { continue }
+        let key = providers.secret_reference_canonical(reference)
+        let locator = providers.secret_reference_locator(reference)
+        let outcome = if providers.secret_reference_is_env(reference) {
+            provider_env_secret(locator)
+        } else {
+            provider_file_secret(locator)
+        }
+        entries.push(providers.SecretEntry { reference: key, outcome })
+    }
+    providers.synthetic_secret_provider(entries)
+}
+
+priv fn probe_all_ready(_capability: str, _mode: providers.ProviderMode, _destination: str) -> providers.ProbeOutcome {
+    .Ready
+}
+
+priv fn probe_all_unready(_capability: str, _mode: providers.ProviderMode, _destination: str) -> providers.ProbeOutcome {
+    .Unready
+}
+
+priv fn probe_search_unready(capability: str, _mode: providers.ProviderMode, _destination: str) -> providers.ProbeOutcome {
+    if capability == "search" { .Unready } else { .Ready }
+}
+
+priv fn probe_documents_unready(capability: str, _mode: providers.ProviderMode, _destination: str) -> providers.ProbeOutcome {
+    if capability == "documents" { .Unready } else { .Ready }
+}
+
+priv fn probe_embeddings_unready(capability: str, _mode: providers.ProviderMode, _destination: str) -> providers.ProbeOutcome {
+    if capability == "embeddings" { .Unready } else { .Ready }
+}
+
+priv fn probe_search_documents_unready(capability: str, _mode: providers.ProviderMode, _destination: str) -> providers.ProbeOutcome {
+    if capability == "search" || capability == "documents" { .Unready } else { .Ready }
+}
+
+priv fn probe_ai_unready(capability: str, _mode: providers.ProviderMode, _destination: str) -> providers.ProbeOutcome {
+    if capability == "ai" { .Unready } else { .Ready }
+}
+
+// Deterministic synthetic readiness probe selector for the CLI demo. Unknown
+// selectors fail closed. Real deployments replace the probe adapter.
+priv fn select_probe(spec: str) -> providers.ReadinessProbe {
+    match spec {
+        "" => providers.ReadinessProbe { probe: probe_all_ready },
+        "ready" => providers.ReadinessProbe { probe: probe_all_ready },
+        "ok" => providers.ReadinessProbe { probe: probe_all_ready },
+        "fail" => providers.ReadinessProbe { probe: probe_all_unready },
+        "fail:search" => providers.ReadinessProbe { probe: probe_search_unready },
+        "fail:documents" => providers.ReadinessProbe { probe: probe_documents_unready },
+        "fail:embeddings" => providers.ReadinessProbe { probe: probe_embeddings_unready },
+        "fail:search,documents" => providers.ReadinessProbe { probe: probe_search_documents_unready },
+        "fail:ai" => providers.ReadinessProbe { probe: probe_ai_unready },
+        _ => providers.ReadinessProbe { probe: probe_all_unready }
+    }
+}
+
+priv fn default_provider_diagnostics() -> providers.Diagnostics {
+    providers.Diagnostics {
+        capabilities: [],
+        validation: providers.ValidationView { is_valid: false, errors: [], warnings: [] },
+        hot_reload_supported: false,
+        restart_requirements: []
+    }
+}
+
+priv fn provider_failure_report(errors: Vec<str>) -> ProviderReport {
+    ProviderReport {
+        schema_version: 1,
+        config_ok: false,
+        config_errors: errors.clone(),
+        startup_ok: false,
+        protected_work: false,
+        diagnostics: default_provider_diagnostics(),
+        runtime: providers.RuntimeView {
+            startup_ok: false,
+            protected_work: false,
+            capabilities: [],
+            errors: errors.clone(),
+            warnings: [],
+            probed: [],
+            secrets_resolved: []
+        },
+        services: [],
+        log_line: "provider configuration rejected"
+    }
+}
+
+priv fn provider_service_requirements() -> Vec<providers.ServiceRequirement> {
+    [
+        providers.ServiceRequirement { service: "local_ai", requires_capabilities: ["ai", "embeddings"] },
+        providers.ServiceRequirement { service: "search", requires_capabilities: ["search"] },
+        providers.ServiceRequirement { service: "documents", requires_capabilities: ["documents"] },
+        providers.ServiceRequirement { service: "semantic_search", requires_capabilities: ["ai", "embeddings", "search"] },
+        providers.ServiceRequirement { service: "document_search", requires_capabilities: ["search", "documents"] }
+    ]
+}
+
+priv fn build_provider_report(resolved: providers.ResolvedConfig, secret_provider: providers.SecretProvider, probe: providers.ReadinessProbe) -> ProviderReport {
+    let diagnostics = providers.provider_diagnostics(resolved)
+    let log_line = providers.diagnostics_log_line(diagnostics)
+    let runtime = providers.start(resolved, secret_provider, probe)
+    let view = providers.runtime_view(runtime)
+    let services = providers.service_statuses(runtime, provider_service_requirements())
+    let protected = providers.protected_work_allowed(runtime)
+    ProviderReport {
+        schema_version: 1,
+        config_ok: true,
+        config_errors: [],
+        startup_ok: view.startup_ok,
+        protected_work: protected,
+        diagnostics,
+        runtime: view,
+        services,
+        log_line
+    }
+}
+
+priv fn provider_demo() -> ProviderReport {
+    let text = "[ai]\nenabled = true\nprovider = \"ollama\"\n\n[ai.ollama]\nurl = \"http://localhost:11434\"\n\n[providers.ai]\nmode = \"local\"\nrequired = true\n\n[providers.embeddings]\nmode = \"local\"\n\n[providers.search]\nmode = \"remote\"\nremote_url = \"https://search.example.com\"\nsecret_ref = \"env:SIP_SEARCH_PROVIDER_TOKEN\"\nrequired = true\n\n[providers.documents]\nmode = \"disabled\"\n"
+    let loaded = providers.load(text, [])
+    if !loaded.ok { return provider_failure_report(loaded.errors) }
+    let secret_provider = providers.synthetic_secret_provider([
+        providers.SecretEntry {
+            reference: "env:SIP_SEARCH_PROVIDER_TOKEN",
+            outcome: .Found { value: "synthetic-demo-secret-marker" }
+        }
+    ])
+    build_provider_report(loaded.resolved, secret_provider, providers.ReadinessProbe { probe: probe_all_ready })
+}
+
+priv fn provider_report_from_file(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let read_result: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = read_result else {
+        print_line(std.json.encode(provider_failure_report(["unable to read provider configuration"])))?
+        return 2
+    }
+    let env_vars = std.sys.Env.vars()
+    let loaded = providers.load(raw, env_vars)
+    if !loaded.ok {
+        print_line(std.json.encode(provider_failure_report(loaded.errors)))?
+        return 2
+    }
+    let secret_provider = provider_secret_provider(loaded.resolved.providers)
+    let probe_spec = std.sys.Env.var("SIP_PROVIDER_PROBE") ?? ""
+    let probe = select_probe(probe_spec)
+    let report = build_provider_report(loaded.resolved, secret_provider, probe)
+    print_line(std.json.encode(report))?
+    if report.startup_ok { return 0 }
+    1
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 2 && args[0] == "inspect" {
@@ -1386,6 +1580,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
                 return 1
             }
         }
+    }
+    if args.len() == 1 && args[0] == "providers-demo" {
+        let report = provider_demo()
+        print_line(std.json.encode(report))?
+        if report.startup_ok { return 0 }
+        return 1
+    }
+    if args.len() == 2 && args[0] == "providers-config" {
+        let status = provider_report_from_file(args[1])?
+        return status
     }
     if args.len() == 1 && args[0] == "conform" {
         let assets_result = conform_result(assets.binding())

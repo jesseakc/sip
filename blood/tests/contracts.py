@@ -29,7 +29,8 @@ CONTROLLED_ENV = (
 
 
 def run_bin(binary, *args, cwd=ROOT, rc=0, env=None):
-    merged = {k: v for k, v in os.environ.items() if k not in CONTROLLED_ENV}
+    merged = {k: v for k, v in os.environ.items()
+              if k not in CONTROLLED_ENV and not k.startswith("SIP_")}
     if env:
         merged.update(env)
     p = subprocess.run([binary, *args], capture_output=True, text=True, cwd=cwd,
@@ -980,6 +981,228 @@ class Contracts(unittest.TestCase):
             self.assertEqual(huge.stderr.strip(),
                              "bundle rejected: unreadable_or_too_large")
 
+    def test_providers_demo_is_redacted_and_ready(self):
+        proc = run("providers-demo")
+        report = json.loads(proc.stdout)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(report["schema_version"], 1)
+        self.assertTrue(report["config_ok"])
+        self.assertTrue(report["startup_ok"])
+        self.assertTrue(report["protected_work"])
+        diagnostics = report["diagnostics"]
+        modes = {c["capability"]: c["mode"] for c in diagnostics["capabilities"]}
+        self.assertEqual(modes, {"ai": "local", "embeddings": "local",
+                                 "search": "remote", "documents": "disabled"})
+        self.assertTrue(diagnostics["validation"]["is_valid"])
+        self.assertFalse(diagnostics["hot_reload_supported"])
+        restart_keys = {r["key"] for r in diagnostics["restart_requirements"]}
+        self.assertIn("providers.search.mode", restart_keys)
+        self.assertIn("providers.ai.required", restart_keys)
+        self.assertNotIn("providers.embeddings.mode", restart_keys)
+        runtime = report["runtime"]
+        states = {c["capability"]: (c["state"], c["reason"])
+                  for c in runtime["capabilities"]}
+        self.assertEqual(states["search"], ("operational", "ready"))
+        self.assertEqual(states["documents"], ("disabled", "disabled"))
+        self.assertIn("search", runtime["probed"])
+        self.assertNotIn("documents", runtime["probed"])
+        self.assertEqual(runtime["secrets_resolved"], ["search"])
+        services = {s["service"]: s["available"] for s in report["services"]}
+        self.assertTrue(services["local_ai"])
+        self.assertTrue(services["search"])
+        self.assertTrue(services["semantic_search"])
+        self.assertFalse(services["documents"])
+        self.assertFalse(services["document_search"])
+        self.assertIn("env:SIP_SEARCH_PROVIDER_TOKEN", proc.stdout)
+        self.assertNotIn("synthetic-demo-secret-marker", proc.stdout)
+        self.assertTrue(report["log_line"].startswith(
+            "provider configuration (effective, redacted):"))
+
+    def test_providers_config_resolves_env_and_file_secrets_without_leaks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            token_path = tmp / "private-mount-marker" / "documents-token"
+            token_path.parent.mkdir(parents=True)
+            token_path.write_text("file-secret-value-marker\n")
+            config = tmp / "Sip.toml"
+            config.write_text(
+                "[ai]\nenabled = true\nprovider = \"ollama\"\n"
+                "[ai.ollama]\nurl = \"http://localhost:11434\"\n"
+                "[providers.ai]\nmode = \"local\"\nrequired = true\n"
+                "[providers.search]\nmode = \"remote\"\n"
+                "remote_url = \"https://user-marker:pass-marker@search.example.com/"
+                "path-marker?token=query-marker\"\n"
+                "secret_ref = \"env:SIP_TEST_PROVIDER_TOKEN\"\n"
+                "[providers.documents]\nmode = \"remote\"\n"
+                "remote_url = \"https://documents.example.com\"\n"
+                f"secret_ref = \"file:{token_path}\"\n")
+            env = {"SIP_TEST_PROVIDER_TOKEN": "env-secret-value-marker"}
+            proc = run("providers-config", str(config), env=env)
+            report = json.loads(proc.stdout)
+            self.assertEqual(proc.stderr, "")
+            self.assertTrue(report["config_ok"])
+            self.assertTrue(report["startup_ok"])
+            self.assertTrue(report["protected_work"])
+            caps = {c["capability"]: c for c in report["runtime"]["capabilities"]}
+            self.assertTrue(caps["search"]["secret_resolved"])
+            self.assertTrue(caps["documents"]["secret_resolved"])
+            self.assertEqual(caps["search"]["state"], "operational")
+            self.assertEqual(caps["documents"]["state"], "operational")
+            self.assertEqual(report["runtime"]["secrets_resolved"],
+                             ["search", "documents"])
+            secrets = {c["capability"]: c["secret_ref"]
+                       for c in report["diagnostics"]["capabilities"]}
+            self.assertEqual(secrets["search"], "env:SIP_TEST_PROVIDER_TOKEN")
+            self.assertEqual(secrets["documents"], "file:[REDACTED]")
+            services = {s["service"]: s["available"] for s in report["services"]}
+            self.assertTrue(services["local_ai"])
+            self.assertTrue(services["search"])
+            self.assertTrue(services["documents"])
+            self.assertTrue(services["semantic_search"])
+            self.assertTrue(services["document_search"])
+            for leaked in ("env-secret-value-marker", "file-secret-value-marker",
+                           "user-marker", "pass-marker", "path-marker", "query-marker",
+                           "private-mount-marker", str(tmp)):
+                self.assertNotIn(leaked, proc.stdout)
+                self.assertNotIn(leaked, proc.stderr)
+
+            # Environment overrides win over the file and record their source.
+            override = run("providers-config", str(config), env={
+                **env,
+                "SIP_PROVIDERS__SEARCH__REMOTE_URL":
+                    "https://env-search.example.com",
+                "SIP_PROVIDER_PROBE": "fail:search",
+            })
+            overridden = json.loads(override.stdout)
+            self.assertEqual(override.returncode, 0)
+            self.assertTrue(overridden["startup_ok"])
+            self.assertTrue(overridden["protected_work"])
+            caps = {c["capability"]: c for c in overridden["runtime"]["capabilities"]}
+            self.assertEqual(caps["search"]["mode"], "remote")
+            self.assertEqual(caps["search"]["remote_url"],
+                             "https://env-search.example.com")
+            self.assertEqual(caps["search"]["state"], "failed")
+            self.assertEqual(caps["search"]["reason"], "probe_failed")
+            self.assertTrue(caps["search"]["probed"])
+            sources = {s["key"]: s["source"] for c in
+                       overridden["diagnostics"]["capabilities"]
+                       if c["capability"] == "search" for s in c["sources"]}
+            self.assertEqual(sources["remote_url"], "environment")
+            services = {s["service"]: s["available"]
+                        for s in overridden["services"]}
+            self.assertFalse(services["search"])
+            self.assertFalse(services["semantic_search"])
+            self.assertFalse(services["document_search"])
+            self.assertTrue(services["local_ai"])
+            self.assertTrue(services["documents"])
+            self.assertNotIn("env-secret-value-marker", override.stdout)
+            self.assertIn("no fallback", " ".join(overridden["runtime"]["warnings"]))
+
+    def test_providers_config_required_failures_and_validation_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            config = tmp / "Sip.toml"
+            config.write_text(
+                "[ai]\nenabled = true\n[ai.ollama]\n"
+                "url = \"http://localhost:11434\"\n"
+                "[providers.ai]\nmode = \"local\"\nrequired = true\n"
+                "[providers.search]\nmode = \"remote\"\n"
+                "remote_url = \"https://search.example.com\"\n"
+                "secret_ref = \"env:SIP_REQUIRED_PROVIDER_TOKEN\"\n"
+                "required = true\n")
+            missing = run("providers-config", str(config), rc=1, env={
+                "SIP_PROVIDER_PROBE": "ready"})
+            self.assertEqual(missing.returncode, 1)
+            report = json.loads(missing.stdout)
+            self.assertTrue(report["config_ok"])
+            self.assertFalse(report["startup_ok"])
+            self.assertFalse(report["protected_work"])
+            caps = {c["capability"]: c for c in report["runtime"]["capabilities"]}
+            self.assertEqual(caps["search"]["state"], "failed")
+            self.assertEqual(caps["search"]["reason"], "secret_unresolved")
+            self.assertFalse(caps["search"]["probed"])
+            self.assertTrue(caps["ai"]["state"] == "operational")
+            errors = "\n".join(report["runtime"]["errors"])
+            self.assertIn("providers.search.secret_ref", errors)
+            self.assertIn("SIP_REQUIRED_PROVIDER_TOKEN", errors)
+            self.assertNotIn(str(tmp), missing.stdout)
+            self.assertEqual(missing.stderr, "")
+
+            probe_fail = run("providers-config", str(config), rc=1, env={
+                "SIP_REQUIRED_PROVIDER_TOKEN": "required-secret-marker",
+                "SIP_PROVIDER_PROBE": "fail:search"})
+            self.assertEqual(probe_fail.returncode, 1)
+            failed = json.loads(probe_fail.stdout)
+            self.assertFalse(failed["startup_ok"])
+            self.assertFalse(failed["protected_work"])
+            caps = {c["capability"]: c for c in failed["runtime"]["capabilities"]}
+            self.assertEqual(caps["search"]["reason"], "probe_failed")
+            self.assertTrue(caps["search"]["probed"])
+            self.assertIn("readiness probe failed for required capability",
+                          " ".join(failed["runtime"]["errors"]))
+            self.assertNotIn("required-secret-marker", probe_fail.stdout)
+
+            # Optional probe failure degrades dependents only and exits zero.
+            optional_config = tmp / "optional.toml"
+            optional_config.write_text(
+                "[ai]\nenabled = true\n[ai.ollama]\n"
+                "url = \"http://localhost:11434\"\n"
+                "[providers.search]\nmode = \"remote\"\n"
+                "remote_url = \"https://search.example.com\"\n"
+                "secret_ref = \"env:SIP_REQUIRED_PROVIDER_TOKEN\"\n")
+            optional = run("providers-config", str(optional_config), env={
+                "SIP_REQUIRED_PROVIDER_TOKEN": "optional-secret-marker",
+                "SIP_PROVIDER_PROBE": "fail:search"})
+            self.assertEqual(optional.returncode, 0)
+            report = json.loads(optional.stdout)
+            self.assertTrue(report["startup_ok"])
+            self.assertTrue(report["protected_work"])
+            caps = {c["capability"]: c for c in report["runtime"]["capabilities"]}
+            self.assertEqual(caps["search"]["state"], "failed")
+            self.assertEqual(caps["search"]["reason"], "probe_failed")
+            self.assertEqual(caps["ai"]["state"], "operational")
+            services = {s["service"]: s["available"] for s in report["services"]}
+            self.assertFalse(services["search"])
+            self.assertFalse(services["semantic_search"])
+            self.assertTrue(services["local_ai"])
+            self.assertNotIn("optional-secret-marker", optional.stdout)
+
+            # Validation errors fail startup closed before probing.
+            invalid = tmp / "invalid.toml"
+            invalid.write_text("[providers.search]\nmode = \"remote\"\n")
+            bad = run("providers-config", str(invalid), rc=1)
+            self.assertEqual(bad.returncode, 1)
+            report = json.loads(bad.stdout)
+            self.assertTrue(report["config_ok"])
+            self.assertFalse(report["startup_ok"])
+            self.assertFalse(report["protected_work"])
+            self.assertEqual(report["runtime"]["probed"], [])
+            self.assertIn("providers.search", " ".join(report["runtime"]["errors"]))
+
+            # Malformed TOML returns rc 2 without echoing input or private path.
+            broken = tmp / "private-config-path-marker.toml"
+            broken.write_text("[providers.search\nmode = 'remote'\n")
+            load_fail = run("providers-config", str(broken), rc=2)
+            self.assertEqual(load_fail.returncode, 2)
+            report = json.loads(load_fail.stdout)
+            self.assertFalse(report["config_ok"])
+            self.assertIn("configuration is not valid TOML", report["config_errors"])
+            self.assertNotIn("private-config-path-marker", load_fail.stdout)
+            self.assertNotIn(str(tmp), load_fail.stderr)
+
+            # A pasted credential in secret_ref fails load without echo.
+            marker = "pasted-credential-marker-contract"
+            pasted = tmp / "pasted.toml"
+            pasted.write_text(
+                "[providers.search]\nmode = \"remote\"\n"
+                "remote_url = \"https://search.example.com\"\n"
+                f"secret_ref = \"{marker}\"\n")
+            rejected = run("providers-config", str(pasted), rc=2)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertNotIn(marker, rejected.stdout)
+            self.assertNotIn(marker, rejected.stderr)
+            self.assertIn("secret_ref", rejected.stdout)
+
     def test_plugin_packages_depend_only_on_sdk(self):
         for folder in [ROOT / "kernel", *sorted((ROOT / "plugins").glob("*"))]:
             if not folder.is_dir():
@@ -1230,6 +1453,13 @@ class Contracts(unittest.TestCase):
             self.assertEqual(failed["ok"], False)
             self.assertEqual(failed["code"], "state_corrupt")
             self.assertEqual(path.read_text(), "{broken")
+        providers_package = (ROOT / "providers/package.blood").read_text()
+        self.assertEqual(
+            re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', providers_package),
+            ["toml"])
+        self.assertRegex(providers_package, r'caps:\s*\[\s*\]')
+        app_package = (ROOT / "app/package.blood").read_text()
+        self.assertRegex(app_package, r'Dep\s*\{\s*name:\s*"providers"')
 
 
 if __name__ == "__main__":

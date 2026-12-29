@@ -1,0 +1,304 @@
+namespace providers
+
+// Effective, redacted provider diagnostics and restart surface. Reports are
+// built from the parsed configuration and redacted references; no credential
+// value or private file path can enter them.
+
+@derive(std.Json)
+pub struct SourceEntry {
+    pub key: str,
+    pub source: str
+}
+
+@derive(std.Json)
+pub struct RestartRequirement {
+    pub key: str,
+    pub source: str,
+    pub value: str,
+    pub reason: str,
+    pub required: bool,
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct ValidationView {
+    pub is_valid: bool,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CapabilityDiagnostics {
+    pub capability: str,
+    pub mode: str,
+    pub required: bool,
+    pub remote_url: Option<str>,
+    pub secret_ref: Option<str>,
+    pub sources: Vec<SourceEntry>,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Diagnostics {
+    pub capabilities: Vec<CapabilityDiagnostics>,
+    pub validation: ValidationView,
+    pub hot_reload_supported: bool,
+    pub restart_requirements: Vec<RestartRequirement>
+}
+
+priv fn validation_for_prefix(items: Vec<str>, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if item.starts_with(prefix) { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn restart_detail(reason: str, changed: bool) -> str {
+    match reason {
+        "provider_mode_changed" => if changed {
+            "provider mode changed; the selected mode is read at start-up, so a restart is required"
+        } else {
+            "provider mode unchanged; no restart required"
+        },
+        "listener_changed" => if changed {
+            "the API listener address changed; restart to bind the new address"
+        } else {
+            "the API listener address is unchanged; no restart required"
+        },
+        "tls_config_changed" => if changed {
+            "TLS configuration changed; restart to apply the new transport security settings"
+        } else {
+            "TLS configuration is unchanged; no restart required"
+        },
+        _ => if changed {
+            "a start-up-only provider setting changed; restart to apply it"
+        } else {
+            "provider settings are unchanged; no restart required"
+        }
+    }
+}
+
+priv fn push_restart(
+    mut out: Vec<RestartRequirement>,
+    key: str,
+    source: SettingSource,
+    value: str,
+    reason: str,
+    changed: bool
+) {
+    out.push(RestartRequirement {
+        key: key.clone(),
+        source: setting_source_text(source),
+        value: value.clone(),
+        reason: reason.clone(),
+        required: changed,
+        detail: restart_detail(reason, changed)
+    })
+}
+
+priv fn redacted_reference_option(reference: Option<SecretReference>) -> Option<str> {
+    match reference {
+        .Some(value) => .Some(secret_reference_redacted(value)),
+        .None => .None
+    }
+}
+
+priv fn redacted_url_option(url: Option<str>) -> Option<str> {
+    match url {
+        .Some(value) => .Some(redacted_remote_url(value)),
+        .None => .None
+    }
+}
+
+priv fn required_text(flag: bool) -> str {
+    if flag { "true" } else { "false" }
+}
+
+pub fn provider_diagnostics(config: ResolvedConfig) -> Diagnostics {
+    let validation = validate_providers(config)
+    let capabilities: Vec<CapabilityDiagnostics> = []
+    let restart_requirements: Vec<RestartRequirement> = []
+
+    for capability in capability_names() {
+        let item = provider_for(config.providers, capability)
+        let sources = capability_sources(config.sources, capability)
+        let mode_value = mode_text(item.mode)
+        let redacted_url = redacted_url_option(item.remote_url)
+        let url_value = match redacted_url {
+            .Some(value) => value.clone(),
+            .None => "none"
+        }
+        let redacted_ref = redacted_reference_option(item.secret_ref)
+        let ref_value = match redacted_ref {
+            .Some(value) => value.clone(),
+            .None => "none"
+        }
+        let source_entries: Vec<SourceEntry> = [
+            SourceEntry { key: "mode", source: setting_source_text(sources.mode) },
+            SourceEntry { key: "remote_url", source: setting_source_text(sources.remote_url) },
+            SourceEntry { key: "secret_ref", source: setting_source_text(sources.secret_ref) },
+            SourceEntry { key: "required", source: setting_source_text(sources.required) }
+        ]
+
+        let settings: Vec<(str, bool, str, SettingSource)> = [
+            ("mode", item.mode != .Local, mode_value.clone(), sources.mode),
+            ("remote_url", item.remote_url.is_some(), url_value, sources.remote_url),
+            ("secret_ref", item.secret_ref.is_some(), ref_value, sources.secret_ref),
+            ("required", item.required, required_text(item.required), sources.required)
+        ]
+        for setting in settings {
+            let key = setting.0
+            let explicitly = setting.1
+            let value = setting.2
+            let source = setting.3
+            let from_outer_layer = source != .FileOrDefault
+            if from_outer_layer || explicitly {
+                let reason = if key == "mode" { "provider_mode_changed" } else { "other" }
+                push_restart(
+                    mut restart_requirements,
+                    "providers.$capability.$key",
+                    source,
+                    value,
+                    reason,
+                    true
+                )
+            }
+        }
+
+        let prefix = "providers.$capability"
+        capabilities.push(CapabilityDiagnostics {
+            capability: capability.clone(),
+            mode: mode_value,
+            required: item.required,
+            remote_url: redacted_url,
+            secret_ref: redacted_ref,
+            sources: source_entries,
+            errors: validation_for_prefix(validation.errors, prefix),
+            warnings: validation_for_prefix(validation.warnings, prefix)
+        })
+    }
+
+    // Listener and TLS settings are read once at start-up too.
+    let host_explicit = config.listener.host != "0.0.0.0" ||
+        config.listener_sources.host != .FileOrDefault
+    if host_explicit {
+        push_restart(
+            mut restart_requirements,
+            "server.host",
+            config.listener_sources.host,
+            config.listener.host,
+            "listener_changed",
+            true
+        )
+    }
+    let port_explicit = config.listener.port != 8000 ||
+        config.listener_sources.port != .FileOrDefault
+    if port_explicit {
+        push_restart(
+            mut restart_requirements,
+            "server.port",
+            config.listener_sources.port,
+            "${config.listener.port}",
+            "listener_changed",
+            true
+        )
+    }
+    let https_explicit = config.listener.require_https ||
+        config.listener_sources.require_https != .FileOrDefault
+    if https_explicit {
+        push_restart(
+            mut restart_requirements,
+            "security.require_https",
+            config.listener_sources.require_https,
+            required_text(config.listener.require_https),
+            "tls_config_changed",
+            true
+        )
+    }
+
+    Diagnostics {
+        capabilities,
+        validation: ValidationView {
+            is_valid: validation_valid(validation),
+            errors: validation.errors,
+            warnings: validation.warnings
+        },
+        hot_reload_supported: false,
+        restart_requirements
+    }
+}
+
+pub fn diagnostics_log_line(diagnostics: Diagnostics) -> str {
+    let modes: Vec<str> = []
+    for capability in diagnostics.capabilities {
+        let rendered = "${capability.capability}=${capability.mode}"
+        match capability.remote_url {
+            .Some(url) => { rendered = "${rendered}(${url})" }
+            .None => {}
+        }
+        if capability.required {
+            rendered = "${rendered}[required]"
+        }
+        match capability.secret_ref {
+            .Some(reference) => { rendered = "${rendered} secret_ref=${reference}" }
+            .None => {}
+        }
+        modes.push(rendered)
+    }
+    let keys: Vec<str> = []
+    for requirement in diagnostics.restart_requirements {
+        keys.push(requirement.key.clone())
+    }
+    let mode_summary = std.text.join(modes, ", ")
+    let restart_summary = if keys.is_empty() {
+        "nothing configured"
+    } else {
+        std.text.join(keys, ", ")
+    }
+    let validation_text = if diagnostics.validation.is_valid { "ok" } else { "failed" }
+    "provider configuration (effective, redacted): $mode_summary; validation=$validation_text; hot_reload=${diagnostics.hot_reload_supported}; restart required to change: $restart_summary"
+}
+
+pub fn diagnostics_render(diagnostics: Diagnostics) -> str {
+    let lines: Vec<str> = ["Effective provider configuration (redacted)"]
+    for capability in diagnostics.capabilities {
+        lines.push("")
+        lines.push("  ${capability.capability}")
+        lines.push("    mode: ${capability.mode}")
+        lines.push("    required: ${capability.required}")
+        match capability.remote_url {
+            .Some(url) => lines.push("    remote_url: ${url}"),
+            .None => {}
+        }
+        match capability.secret_ref {
+            .Some(reference) => lines.push("    secret_ref: ${reference} (reference only)"),
+            .None => {}
+        }
+        let sources: Vec<str> = []
+        for entry in capability.sources {
+            sources.push("${entry.key}=${entry.source}")
+        }
+        lines.push("    sources: ${std.text.join(sources, " ")}")
+        for warning in capability.warnings {
+            lines.push("    warning: ${warning}")
+        }
+        for error in capability.errors {
+            lines.push("    error: ${error}")
+        }
+    }
+    let valid_text = if diagnostics.validation.is_valid { "ok" } else { "failed" }
+    lines.push("")
+    lines.push("validation: ${valid_text}")
+    lines.push("hot reload supported: ${diagnostics.hot_reload_supported}")
+    lines.push("")
+    lines.push("Restart requirements (provider configuration is read once at start-up):")
+    if diagnostics.restart_requirements.is_empty() {
+        lines.push("  nothing configured — defaults are in use")
+    }
+    for requirement in diagnostics.restart_requirements {
+        lines.push("  ${requirement.key} = ${requirement.value} (source: ${requirement.source}) — ${requirement.detail} (restart required: ${requirement.required})")
+    }
+    std.text.join(lines, "\n")
+}
