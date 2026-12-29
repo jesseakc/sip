@@ -1,0 +1,151 @@
+namespace sdk
+
+// Host-enforced write/mutation contract. A mutation binding is additive to the
+// read binding; the published eight-field plugin descriptor is unchanged.
+// Tenant and actor identity never appear in a request: the host supplies them
+// from the trusted session when it builds MutationContext.
+
+pub const MAX_MUTATION_PAYLOAD_BYTES: u64 = 2048
+pub const MAX_MUTATION_TEXT_BYTES: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum ApprovalNeed { None, Required, InvalidPayload }
+
+@derive(Copy, Eq)
+pub enum ProposalStatus { Applied, InvalidTransition, Rejected }
+
+@derive(Eq, std.Json)
+pub struct ApprovalToken {
+    pub id: str
+    pub operation: str
+    pub resource_key: str
+    pub proposed_version: u64
+    pub actor_ref: u64
+    pub expires_at: str
+}
+
+@derive(Eq, std.Json)
+pub struct MutationRequest {
+    pub capability: str
+    pub operation: str
+    pub resource_key: str
+    pub expected_version: u64
+    pub idempotency_key: str
+    pub payload: str
+    pub payload_digest: str
+    pub approval: Option<ApprovalToken> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct MutationRecord {
+    pub version: u64
+    pub state: str
+}
+
+@derive(Eq)
+pub struct MutationContext {
+    pub tenant_ref: u64
+    pub actor_ref: u64
+    pub capability: str
+    pub operation: str
+    pub resource_key: str
+    pub expected_version: u64
+    pub payload_digest: str
+    pub request_digest: str
+    pub approved: bool
+}
+
+@derive(Eq)
+pub struct MutationProposal {
+    pub status: ProposalStatus
+    pub next_state: str
+    pub output: str
+    pub event_type: str
+    pub event_data: str
+}
+
+@derive(Eq, std.Json)
+pub struct IdempotencyRecord {
+    pub schema_version: u64
+    pub tenant_ref: u64
+    pub operation: str
+    pub idempotency_key: str
+    pub resource_key: str
+    pub request_digest: str
+    pub payload_digest: str
+    pub record_version: u64
+    pub output: str
+    pub event_id: str
+}
+
+@derive(Eq, std.Json)
+pub struct OutboxEntry {
+    pub schema_version: u64
+    pub event_id: str
+    pub tenant_ref: u64
+    pub actor_ref: u64
+    pub operation: str
+    pub resource_key: str
+    pub record_version: u64
+    pub event_type: str
+    pub data: str
+    pub request_digest: str
+}
+
+pub struct MutationBinding {
+    pub capability: str
+    pub operation: str
+    pub permission: str
+    pub approval_policy: fn(MutationRequest) -> ApprovalNeed
+    pub handle: fn(MutationContext, MutationRecord, MutationRequest) -> MutationProposal
+}
+
+pub fn mutation_binding_valid(m: MutationBinding) -> bool {
+    stable_code_valid(m.capability) &&
+        stable_code_valid(m.operation) &&
+        stable_code_valid(m.permission)
+}
+
+priv fn mutation_sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+pub fn mutation_payload_digest(payload: str) -> str {
+    mutation_sha256_hex(payload)
+}
+
+pub fn mutation_request_digest(
+    operation: str, resource_key: str, expected_version: u64, payload_digest: str
+) -> str {
+    mutation_sha256_hex("mutation-v1\n$operation\n$resource_key\n$expected_version\n$payload_digest")
+}
+
+pub fn mutation_event_id(tenant_ref: u64, operation: str, idempotency_key: str) -> str {
+    let digest = mutation_sha256_hex("event-v1\n$tenant_ref\n$operation\n$idempotency_key")
+    "evt_${digest[0..32].clone()}"
+}
+
+// Stable, non-sensitive audit reference derived from the operation/resource.
+// Raw lookup keys and payloads never enter security audit records.
+pub fn mutation_resource_ref(operation: str, resource_key: str) -> str {
+    let digest = mutation_sha256_hex("resource-v1\n$operation\n$resource_key")
+    "res_${digest[0..32].clone()}"
+}
+
+pub fn idempotency_record_valid(record: IdempotencyRecord) -> bool {
+    record.schema_version == 1 && record.tenant_ref > 0 &&
+        stable_code_valid(record.operation) &&
+        !record.idempotency_key.is_empty() && record.idempotency_key.len() <= 128 &&
+        !record.resource_key.is_empty() && record.resource_key.len() <= 128 &&
+        record.request_digest.len() == 64 && record.payload_digest.len() == 64 &&
+        record.record_version > 0 && !record.event_id.is_empty() &&
+        record.output.len() <= MAX_MUTATION_TEXT_BYTES
+}
+
+pub fn outbox_entry_valid(entry: OutboxEntry) -> bool {
+    entry.schema_version == 1 && entry.tenant_ref > 0 && entry.actor_ref > 0 &&
+        stable_code_valid(entry.operation) && stable_code_valid(entry.event_type) &&
+        !entry.event_id.is_empty() && !entry.resource_key.is_empty() &&
+        entry.record_version > 0 && entry.request_digest.len() == 64 &&
+        entry.data.len() <= MAX_MUTATION_TEXT_BYTES
+}

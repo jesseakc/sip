@@ -1,0 +1,471 @@
+namespace kernel
+
+// Host-enforced writes. Authorization, readiness, idempotency and approval
+// checks happen before the domain handler runs. The handler returns a pure
+// proposal; only the caller-supplied atomic commit adapter can apply state,
+// idempotency, required audit and outbox together.
+
+@derive(Copy, Eq)
+pub enum MutationOutcome {
+    Committed,
+    InvalidRequest,
+    InvalidTransition,
+    Rejected,
+    NotFound,
+    Conflict,
+    ApprovalRequired,
+    ApprovalExpired,
+    ApprovalMismatch,
+    PayloadMismatch,
+    Denied,
+    StaleSession,
+    DependencyDisabled,
+    Unavailable,
+    CommitFailed
+}
+
+@derive(Eq)
+pub struct MutationReply {
+    pub outcome: MutationOutcome
+    pub replayed: bool
+    pub data: Option<str>
+    pub record_version: u64
+}
+
+@derive(Eq)
+pub struct MutationCommit {
+    pub schema_version: u64
+    pub tenant_ref: u64
+    pub actor_ref: u64
+    pub capability: str
+    pub operation: str
+    pub resource_key: str
+    pub expected_version: u64
+    pub new_version: u64
+    pub next_state: str
+    pub idempotency_key: str
+    pub request_digest: str
+    pub payload_digest: str
+    pub output: str
+    pub idempotency: sdk.IdempotencyRecord
+    pub audit: AuditDraft
+    pub outbox: sdk.OutboxEntry
+}
+
+pub fn mutation_outcome_code(outcome: MutationOutcome) -> str {
+    match outcome {
+        .Committed => "committed",
+        .InvalidRequest => "invalid_request",
+        .InvalidTransition => "invalid_transition",
+        .Rejected => "rejected",
+        .NotFound => "not_found",
+        .Conflict => "version_conflict",
+        .ApprovalRequired => "approval_required",
+        .ApprovalExpired => "approval_expired",
+        .ApprovalMismatch => "approval_mismatch",
+        .PayloadMismatch => "payload_mismatch",
+        .Denied => "denied",
+        .StaleSession => "stale_session",
+        .DependencyDisabled => "dependency_disabled",
+        .Unavailable => "unavailable",
+        .CommitFailed => "commit_failed"
+    }
+}
+
+// Every refusal is indistinguishable through the public mutation entry point.
+pub fn public_mutation_outcome(outcome: MutationOutcome) -> Outcome {
+    match outcome {
+        .Committed => .Found,
+        _ => .Unavailable
+    }
+}
+
+pub fn mutation_commit_valid(commit: MutationCommit) -> bool {
+    if commit.schema_version != 1 || commit.tenant_ref == 0 || commit.actor_ref == 0 {
+        return false
+    }
+    if commit.expected_version == 0 || commit.new_version != commit.expected_version + 1 {
+        return false
+    }
+    if !sdk.stable_code_valid(commit.capability) ||
+        !sdk.stable_code_valid(commit.operation) ||
+        commit.resource_key.is_empty() || commit.resource_key.len() > 128 ||
+        commit.idempotency_key.is_empty() || commit.idempotency_key.len() > 128 {
+        return false
+    }
+    if commit.request_digest.len() != 64 || commit.payload_digest.len() != 64 {
+        return false
+    }
+    if commit.output.len() > sdk.MAX_MUTATION_TEXT_BYTES ||
+        commit.next_state.is_empty() || commit.next_state.len() > sdk.MAX_MUTATION_TEXT_BYTES {
+        return false
+    }
+    if !audit_draft_valid(commit.audit) ||
+        !sdk.idempotency_record_valid(commit.idempotency) ||
+        !sdk.outbox_entry_valid(commit.outbox) {
+        return false
+    }
+    commit.audit.tenant_ref == commit.tenant_ref &&
+        commit.audit.actor_ref == commit.actor_ref &&
+        commit.audit.action == commit.operation &&
+        commit.audit.resource_ref == sdk.mutation_resource_ref(commit.operation, commit.resource_key) &&
+        commit.audit.outcome == "committed" &&
+        commit.idempotency.tenant_ref == commit.tenant_ref &&
+        commit.idempotency.operation == commit.operation &&
+        commit.idempotency.idempotency_key == commit.idempotency_key &&
+        commit.idempotency.resource_key == commit.resource_key &&
+        commit.idempotency.request_digest == commit.request_digest &&
+        commit.idempotency.payload_digest == commit.payload_digest &&
+        commit.idempotency.record_version == commit.new_version &&
+        commit.idempotency.output == commit.output &&
+        commit.idempotency.event_id == commit.outbox.event_id &&
+        commit.outbox.tenant_ref == commit.tenant_ref &&
+        commit.outbox.actor_ref == commit.actor_ref &&
+        commit.outbox.operation == commit.operation &&
+        commit.outbox.resource_key == commit.resource_key &&
+        commit.outbox.record_version == commit.new_version &&
+        commit.outbox.request_digest == commit.request_digest
+}
+
+priv fn mutation_refused(outcome: MutationOutcome) -> MutationReply {
+    MutationReply { outcome, replayed: false, data: .None, record_version: 0 }
+}
+
+priv fn mutation_session_stale(policy: Policy, session: Session) -> bool {
+    stale(policy, session) || session.tenant_ref == 0 || session.actor_ref == 0
+}
+
+priv fn mutation_slot_unique(host: Host, i: u64) -> bool {
+    if ambiguous(host, i) { return false }
+    let item = host.installed[i]
+    let .Some(binding) = item.binding.mutation else { return false }
+    for j in 0..host.installed.len() {
+        if j == i { continue }
+        let other_item = host.installed[j]
+        match other_item.binding.mutation {
+            .Some(other) => {
+                if other.capability == binding.capability ||
+                    other.operation == binding.operation { return false }
+            }
+            .None => {}
+        }
+    }
+    true
+}
+
+priv fn mutation_refusal(
+    host: Host, policy: Policy, session: Session, capability: str
+) -> MutationOutcome {
+    if mutation_session_stale(policy, session) { return .StaleSession }
+    let matches: Vec<u64> = []
+    for i in 0..host.installed.len() {
+        let item = host.installed[i]
+        if item.binding.mutation is .Some(binding) {
+            if binding.capability == capability { matches.push(i) }
+        }
+    }
+    if matches.len() != 1 { return .Unavailable }
+    let i = matches[0]
+    let item = host.installed[i]
+    let expected = item.binding.expected
+    if !mutation_slot_unique(host, i) { return .Unavailable }
+    let .Some(binding) = item.binding.mutation else { return .Unavailable }
+    if !sdk.mutation_binding_valid(binding) { return .DependencyDisabled }
+    let .Some(discovered) = item.discovered else { return .DependencyDisabled }
+    if !item.healthy || discovered != expected ||
+        !sdk.plugin_descriptor_valid(discovered) ||
+        !sdk.telemetry_usable(item.binding.telemetry.clone()) ||
+        !required_providers_ready(host) ||
+        !plugin_providers_ready(host, item) { return .DependencyDisabled }
+    if !host.enabled.contains(expected.id) { return .DependencyDisabled }
+    if !policy.enabled.contains(expected.id) { return .Denied }
+    if !permits(session.permissions, expected.permissions) { return .Denied }
+    let required: Vec<str> = [binding.permission.clone()]
+    if !permits(session.permissions, required) { return .Denied }
+    .DependencyDisabled
+}
+
+priv fn request_shape_valid(request: sdk.MutationRequest, binding: sdk.MutationBinding) -> bool {
+    if request.capability != binding.capability || request.operation != binding.operation {
+        return false
+    }
+    if !token_valid(request.resource_key) || !token_valid(request.idempotency_key) {
+        return false
+    }
+    if request.expected_version == 0 || request.expected_version == std.u64.MAX {
+        return false
+    }
+    if request.payload.len() > sdk.MAX_MUTATION_PAYLOAD_BYTES {
+        return false
+    }
+    if !hash_hex_valid(request.payload_digest) ||
+        request.payload_digest != sdk.mutation_payload_digest(request.payload) {
+        return false
+    }
+    match request.approval {
+        .Some(approval) => {
+            token_valid(approval.id) &&
+                approval.operation == binding.operation &&
+                token_valid(approval.resource_key) &&
+                approval.proposed_version > 0 &&
+                approval.actor_ref > 0 &&
+                !approval.expires_at.is_empty() &&
+                approval.expires_at.len() <= 64
+        }
+        .None => true
+    }
+}
+
+// None means the token is valid for this request; Some(outcome) is a refusal.
+priv fn approval_refusal(
+    approval: sdk.ApprovalToken, binding: sdk.MutationBinding,
+    request: sdk.MutationRequest, session: Session, now: std.time.Timestamp
+) -> Option<MutationOutcome> {
+    if approval.operation != binding.operation ||
+        approval.resource_key != request.resource_key ||
+        approval.proposed_version != request.expected_version + 1 ||
+        approval.actor_ref != session.actor_ref {
+        return .Some(.ApprovalMismatch)
+    }
+    let parsed = try std.time.parse_rfc3339(approval.expires_at)
+    let .Ok(expires) = parsed else { return .Some(.ApprovalMismatch) }
+    if now.ns > expires.ns { return .Some(.ApprovalExpired) }
+    .None
+}
+
+// Public entry point: returns only the coarse public outcome and committed data.
+// Detailed policy/domain reasons are available only through the trusted API.
+pub fn invoke_mutation(
+    host: Host, policy: Policy, session: Session,
+    request: sdk.MutationRequest, now: std.time.Timestamp,
+    load: (u64, str, str) -> Option<sdk.MutationRecord>,
+    find_idempotency: (u64, str, str) -> Option<sdk.IdempotencyRecord>,
+    commit: MutationCommit -> bool
+) -> Reply {
+    let detailed = invoke_mutation_detailed(
+        host, policy, session, request, now, load, find_idempotency, commit
+    )
+    let outcome = public_mutation_outcome(detailed.outcome)
+    let data: Option<str> = if outcome == .Found { detailed.data } else { .None }
+    Reply { outcome, data }
+}
+
+pub fn invoke_mutation_detailed(
+    host: Host, policy: Policy, session: Session,
+    request: sdk.MutationRequest, now: std.time.Timestamp,
+    load: (u64, str, str) -> Option<sdk.MutationRecord>,
+    find_idempotency: (u64, str, str) -> Option<sdk.IdempotencyRecord>,
+    commit: MutationCommit -> bool
+) -> MutationReply {
+    if mutation_session_stale(policy, session) {
+        return mutation_refused(.StaleSession)
+    }
+    let ids = ready(host, policy, session)
+    let found: Option<u64> = .None
+    for i in 0..host.installed.len() {
+        let item = host.installed[i]
+        if item.binding.mutation is .Some(binding) {
+            let required: Vec<str> = [binding.permission.clone()]
+            if binding.capability == request.capability &&
+                ids.contains(item.binding.expected.id) &&
+                mutation_slot_unique(host, i) &&
+                sdk.mutation_binding_valid(binding) &&
+                permits(session.permissions, required) {
+                found = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(index) = found else {
+        return mutation_refused(mutation_refusal(host, policy, session, request.capability))
+    }
+    let item = host.installed[index]
+    let .Some(binding) = item.binding.mutation else {
+        return mutation_refused(.Unavailable)
+    }
+    if request.operation != binding.operation || !request_shape_valid(request, binding) {
+        return mutation_refused(.InvalidRequest)
+    }
+    let request_digest = sdk.mutation_request_digest(
+        binding.operation, request.resource_key,
+        request.expected_version, request.payload_digest
+    )
+    match find_idempotency(session.tenant_ref, binding.operation, request.idempotency_key) {
+        .Some(existing) => {
+            if !sdk.idempotency_record_valid(existing) {
+                return mutation_refused(.Unavailable)
+            }
+            if existing.tenant_ref != session.tenant_ref ||
+                existing.operation != binding.operation ||
+                existing.idempotency_key != request.idempotency_key ||
+                existing.resource_key != request.resource_key {
+                return mutation_refused(.Unavailable)
+            }
+            if existing.request_digest != request_digest ||
+                existing.payload_digest != request.payload_digest {
+                return mutation_refused(.PayloadMismatch)
+            }
+            return MutationReply {
+                outcome: .Committed, replayed: true,
+                data: .Some(existing.output.clone()),
+                record_version: existing.record_version
+            }
+        }
+        .None => {}
+    }
+
+    // Plugin callbacks never receive the approval token; the host validates it
+    // and passes only the trusted approved flag in MutationContext.
+    let plugin_request = sdk.MutationRequest {
+        capability: request.capability.clone(),
+        operation: request.operation.clone(),
+        resource_key: request.resource_key.clone(),
+        expected_version: request.expected_version,
+        idempotency_key: request.idempotency_key.clone(),
+        payload: request.payload.clone(),
+        payload_digest: request.payload_digest.clone(),
+        approval: .None
+    }
+    let policy_fn = binding.approval_policy
+    let need = policy_fn(plugin_request.clone())
+    if need == .InvalidPayload { return mutation_refused(.InvalidRequest) }
+    let approved: bool = match request.approval {
+        .Some(approval) => {
+            match approval_refusal(approval, binding, request, session, now) {
+                .Some(outcome) => return mutation_refused(outcome),
+                .None => true
+            }
+        }
+        .None => false
+    }
+    if need == .Required && !approved {
+        return mutation_refused(.ApprovalRequired)
+    }
+
+    let .Some(record) = load(session.tenant_ref, binding.operation, request.resource_key) else {
+        return mutation_refused(.NotFound)
+    }
+    if record.version != request.expected_version {
+        return mutation_refused(.Conflict)
+    }
+    if record.state.is_empty() || record.state.len() > sdk.MAX_MUTATION_TEXT_BYTES {
+        return mutation_refused(.Rejected)
+    }
+
+    let context = sdk.MutationContext {
+        tenant_ref: session.tenant_ref,
+        actor_ref: session.actor_ref,
+        capability: binding.capability.clone(),
+        operation: binding.operation.clone(),
+        resource_key: request.resource_key.clone(),
+        expected_version: request.expected_version,
+        payload_digest: request.payload_digest.clone(),
+        request_digest: request_digest.clone(),
+        approved
+    }
+    let handle = binding.handle
+    let proposal = handle(context, record.clone(), plugin_request.clone())
+    match proposal.status {
+        .InvalidTransition => return mutation_refused(.InvalidTransition),
+        .Rejected => return mutation_refused(.Rejected),
+        .Applied => {}
+    }
+    if proposal.next_state.is_empty() ||
+        proposal.next_state.len() > sdk.MAX_MUTATION_TEXT_BYTES ||
+        proposal.output.len() > sdk.MAX_MUTATION_TEXT_BYTES ||
+        proposal.event_data.len() > sdk.MAX_MUTATION_TEXT_BYTES ||
+        !sdk.stable_code_valid(proposal.event_type) {
+        return mutation_refused(.Rejected)
+    }
+
+    let new_version = request.expected_version + 1
+    let event_id = sdk.mutation_event_id(
+        session.tenant_ref, binding.operation, request.idempotency_key
+    )
+    let outbox = sdk.OutboxEntry {
+        schema_version: 1,
+        event_id: event_id.clone(),
+        tenant_ref: session.tenant_ref,
+        actor_ref: session.actor_ref,
+        operation: binding.operation.clone(),
+        resource_key: request.resource_key.clone(),
+        record_version: new_version,
+        event_type: proposal.event_type.clone(),
+        data: proposal.event_data.clone(),
+        request_digest: request_digest.clone()
+    }
+    let idempotency = sdk.IdempotencyRecord {
+        schema_version: 1,
+        tenant_ref: session.tenant_ref,
+        operation: binding.operation.clone(),
+        idempotency_key: request.idempotency_key.clone(),
+        resource_key: request.resource_key.clone(),
+        request_digest: request_digest.clone(),
+        payload_digest: request.payload_digest.clone(),
+        record_version: new_version,
+        output: proposal.output.clone(),
+        event_id: event_id.clone()
+    }
+    let audit = AuditDraft {
+        schema_version: 1,
+        tenant_ref: session.tenant_ref,
+        actor_ref: session.actor_ref,
+        action: binding.operation.clone(),
+        resource_ref: sdk.mutation_resource_ref(binding.operation, request.resource_key),
+        outcome: "committed",
+        observed_at: std.time.format_rfc3339(now),
+        traceparent: .None
+    }
+    let transaction = MutationCommit {
+        schema_version: 1,
+        tenant_ref: session.tenant_ref,
+        actor_ref: session.actor_ref,
+        capability: binding.capability.clone(),
+        operation: binding.operation.clone(),
+        resource_key: request.resource_key.clone(),
+        expected_version: request.expected_version,
+        new_version,
+        next_state: proposal.next_state.clone(),
+        idempotency_key: request.idempotency_key.clone(),
+        request_digest: request_digest.clone(),
+        payload_digest: request.payload_digest.clone(),
+        output: proposal.output.clone(),
+        idempotency,
+        audit,
+        outbox
+    }
+    if !mutation_commit_valid(transaction.clone()) {
+        return mutation_refused(.CommitFailed)
+    }
+    if !commit(transaction) {
+        return mutation_refused(.CommitFailed)
+    }
+    MutationReply {
+        outcome: .Committed, replayed: false,
+        data: .Some(proposal.output.clone()),
+        record_version: new_version
+    }
+}
+
+// Mutation capabilities are discovered separately so the existing read
+// capability catalog and discovery output stay unchanged.
+pub fn discover_mutations(host: Host, policy: Policy, session: Session) -> Vec<str> {
+    let names: Vec<str> = []
+    if mutation_session_stale(policy, session) { return names }
+    let ids = ready(host, policy, session)
+    for i in 0..host.installed.len() {
+        let item = host.installed[i]
+        if item.binding.mutation is .Some(binding) {
+            let required: Vec<str> = [binding.permission.clone()]
+            if ids.contains(item.binding.expected.id) &&
+                mutation_slot_unique(host, i) &&
+                sdk.mutation_binding_valid(binding) &&
+                permits(session.permissions, required) &&
+                !names.contains(binding.capability) {
+                names.push(binding.capability.clone())
+            }
+        }
+    }
+    names.sort()
+    names
+}

@@ -38,3 +38,19 @@ pub fn can_transition(current: Status, next: Status) -> bool {
         .Cancelled => false
     }
 }
+
+pub fn parse_wire(text: str) -> Option<Status> {
+    match text {
+        "DRAFT" => .Some(.Draft),
+        "OPEN" => .Some(.Open),
+        "ASSIGNED" => .Some(.Assigned),
+        "ACCEPTED" => .Some(.Accepted),
+        "IN_PROGRESS" => .Some(.InProgress),
+        "ON_HOLD" => .Some(.OnHold),
+        "COMPLETED" => .Some(.Completed),
+        "REVIEWED" => .Some(.Reviewed),
+        "CLOSED" => .Some(.Closed),
+        "CANCELLED" => .Some(.Cancelled),
+        _ => .None
+    }
+}
