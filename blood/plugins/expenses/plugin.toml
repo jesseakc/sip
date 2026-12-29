@@ -1,0 +1,9 @@
+id = "sip-expenses"
+name = "SIP Expenses"
+version = "0.1.0"
+sip_version = "0.1.0"
+plugin_type = "functional"
+enabled_by_default = false
+permissions = ["expense:read"]
+capabilities = ["sip_expenses_get"]
+dependencies = []

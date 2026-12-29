@@ -1,0 +1,1521 @@
+namespace expenses
+
+// SIP Expenses foundation: exact money, bounded expense lines, allocations with
+// cross-tenant target resolution, an audited approval state machine, receipt
+// evidence metadata and advisory-only extraction suggestions. This package is a
+// pure domain layer plus one read-only SDK binding; it depends only on the SDK.
+
+pub const MAX_MONEY_MINOR: u64 = 1_000_000_000_000_000
+pub const MAX_MERCHANT_LEN: u64 = 120
+pub const MAX_REASON_LEN: u64 = 256
+pub const MAX_ALLOCATIONS: u64 = 32
+pub const MAX_ID_LEN: u64 = 64
+pub const MAX_REFERENCE_LEN: u64 = 256
+pub const MAX_RECEIPT_BYTES: u64 = 5_242_880
+pub const HARD_MAX_RECEIPT_BYTES: u64 = 10_485_760
+pub const SCHEMA_VERSION: u64 = 1
+
+// ---------------------------------------------------------------------------
+// SDK binding and synthetic north/south fixtures
+// ---------------------------------------------------------------------------
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-expenses", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["expense:read"], capabilities: ["sip_expenses_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+@derive(std.Json)
+priv struct FixtureLink {
+    target_type: str
+    target_id: str
+}
+
+// Bounded fixture projection: exact minor-unit amount, ISO currency, no raw
+// receipt content and no unneeded financial detail.
+@derive(std.Json)
+priv struct FixtureExpense {
+    id: str
+    report_id: str
+    category: str
+    merchant: str
+    amount_minor: u64
+    currency: str
+    payment_source: str
+    reimbursable: bool
+    billable: bool
+    status: str
+    occurred_at: str
+    created_at: str
+    updated_at: str
+    linked_refs: Vec<FixtureLink>
+}
+
+@derive(std.Json)
+priv struct Detail { data: FixtureExpense }
+
+// Deliberately reuse an ID across synthetic organizations.
+priv fn find(organization: str, key: str) -> Option<str> {
+    if key != "E1" { return .None }
+    let fixture = match organization {
+        "north" => FixtureExpense {
+            id: key.clone(), report_id: "ER1", category: "lodging",
+            merchant: "North Lodge", amount_minor: 18450, currency: "USD",
+            payment_source: "employee_paid", reimbursable: true, billable: true,
+            status: "submitted",
+            occurred_at: "2026-02-03T00:00:00Z",
+            created_at: "2026-02-03T12:00:00Z",
+            updated_at: "2026-02-04T09:00:00Z",
+            linked_refs: [
+                FixtureLink { target_type: "work_order", target_id: "W1" },
+                FixtureLink { target_type: "asset", target_id: "A1" }
+            ]
+        },
+        "south" => FixtureExpense {
+            id: key.clone(), report_id: "ER1", category: "fuel",
+            merchant: "South Fuel Co", amount_minor: 6790, currency: "AUD",
+            payment_source: "company_card", reimbursable: false, billable: true,
+            status: "draft",
+            occurred_at: "2026-02-05T00:00:00Z",
+            created_at: "2026-02-05T08:30:00Z",
+            updated_at: "2026-02-05T08:30:00Z",
+            linked_refs: [
+                FixtureLink { target_type: "work_order", target_id: "W2" }
+            ]
+        },
+        _ => { return .None }
+    }
+    .Some(std.json.encode(Detail { data: fixture }))
+}
+
+// ---------------------------------------------------------------------------
+// Stable error codes (never contain raw content or financial details)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ExpenseError {
+    InvalidMoney,
+    InvalidCurrency,
+    AmountNotPositive,
+    AmountOutOfRange,
+    InvalidDecimal,
+    InvalidRate,
+    MissingRateProvenance,
+    RateCurrencyMismatch,
+    InvalidMerchant,
+    InvalidIdentifier,
+    InvalidTimestamp,
+    InvalidLink,
+    LineNotEditable,
+    InvalidReport,
+    InvalidTransition,
+    Unauthorized,
+    CrossTenantDenied,
+    ReasonRequired,
+    FinanceReasonRequired,
+    IdempotencyKeyRequired,
+    IdempotencyConflict,
+    EmptyAllocations,
+    TooManyAllocations,
+    InvalidPercentage,
+    OverAllocated,
+    DuplicateTarget,
+    TargetDenied,
+    CrossTenantTarget,
+    InvalidReceipt,
+    ReceiptEmpty,
+    ReceiptTooLarge,
+    ReceiptLimitInvalid,
+    UnsupportedReceiptType,
+    InvalidExtraction
+}
+
+pub fn error_code(err: ExpenseError) -> str {
+    match err {
+        .InvalidMoney => "invalid_money",
+        .InvalidCurrency => "invalid_currency",
+        .AmountNotPositive => "amount_not_positive",
+        .AmountOutOfRange => "amount_out_of_range",
+        .InvalidDecimal => "invalid_decimal",
+        .InvalidRate => "invalid_rate",
+        .MissingRateProvenance => "missing_rate_provenance",
+        .RateCurrencyMismatch => "rate_currency_mismatch",
+        .InvalidMerchant => "invalid_merchant",
+        .InvalidIdentifier => "invalid_identifier",
+        .InvalidTimestamp => "invalid_timestamp",
+        .InvalidLink => "invalid_link",
+        .LineNotEditable => "line_not_editable",
+        .InvalidReport => "invalid_report",
+        .InvalidTransition => "invalid_transition",
+        .Unauthorized => "unauthorized",
+        .CrossTenantDenied => "cross_tenant_denied",
+        .ReasonRequired => "reason_required",
+        .FinanceReasonRequired => "finance_reason_required",
+        .IdempotencyKeyRequired => "idempotency_key_required",
+        .IdempotencyConflict => "idempotency_conflict",
+        .EmptyAllocations => "empty_allocations",
+        .TooManyAllocations => "too_many_allocations",
+        .InvalidPercentage => "invalid_percentage",
+        .OverAllocated => "over_allocated",
+        .DuplicateTarget => "duplicate_target",
+        .TargetDenied => "target_denied",
+        .CrossTenantTarget => "cross_tenant_target",
+        .InvalidReceipt => "invalid_receipt",
+        .ReceiptEmpty => "receipt_empty",
+        .ReceiptTooLarge => "receipt_too_large",
+        .ReceiptLimitInvalid => "receipt_limit_invalid",
+        .UnsupportedReceiptType => "unsupported_receipt_type",
+        .InvalidExtraction => "invalid_extraction"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact money, ISO currency validation and conversion provenance
+// ---------------------------------------------------------------------------
+
+@derive(Eq, std.Json)
+pub struct Money {
+    pub amount_minor: u64
+    pub currency: str
+}
+
+@derive(Eq)
+pub struct ExchangeRate {
+    pub source_currency: str
+    pub target_currency: str
+    pub rate_micros: u64
+    pub effective_date: str
+    pub source: str
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_alpha_num(b: u8) -> bool {
+    is_ascii_upper(b) || is_ascii_lower(b) || is_digit(b)
+}
+
+priv fn iso_codes() -> Vec<str> {
+    [
+        "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN",
+        "BAM", "BBD", "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BOV",
+        "BRL", "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", "CDF", "CHE", "CHF",
+        "CHW", "CLF", "CLP", "CNY", "COP", "COU", "CRC", "CUC", "CUP", "CVE",
+        "CZK", "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD",
+        "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD",
+        "HNL", "HTG", "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", "JMD",
+        "JOD", "JPY", "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD",
+        "KZT", "LAK", "LBP", "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA",
+        "MKD", "MMK", "MNT", "MOP", "MRU", "MUR", "MVR", "MWK", "MXN", "MXV",
+        "MYR", "MZN", "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB",
+        "PEN", "PGK", "PHP", "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB",
+        "RWF", "SAR", "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SLL",
+        "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL", "THB", "TJS", "TMT",
+        "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "USN",
+        "UYI", "UYU", "UYW", "UZS", "VED", "VES", "VND", "VUV", "WST", "XAF",
+        "XAG", "XAU", "XBA", "XBB", "XBC", "XBD", "XCD", "XDR", "XOF", "XPD",
+        "XPF", "XPT", "XSU", "XUA", "YER", "ZAR", "ZMW", "ZWL"
+    ]
+}
+
+pub fn currency_exponent(code: str) -> Option<u64> {
+    if !iso_codes().contains(code) { return .None }
+    if code == "CLF" || code == "UYW" || code == "UYI" { return .Some(4) }
+    if code == "BHD" || code == "IQD" || code == "JOD" || code == "KWD" ||
+        code == "LYD" || code == "OMR" || code == "TND" {
+        return .Some(3)
+    }
+    if code == "BIF" || code == "CLP" || code == "DJF" || code == "GNF" ||
+        code == "ISK" || code == "JPY" || code == "KMF" || code == "KRW" ||
+        code == "PYG" || code == "RWF" || code == "UGX" || code == "VND" ||
+        code == "VUV" || code == "XAF" || code == "XOF" || code == "XPF" {
+        return .Some(0)
+    }
+    .Some(2)
+}
+
+pub fn valid_currency(code: str) -> bool {
+    currency_exponent(code).is_some()
+}
+
+pub fn money_valid(money: Money) -> bool {
+    valid_currency(money.currency) && money.amount_minor > 0 &&
+        money.amount_minor <= MAX_MONEY_MINOR
+}
+
+pub fn minor_units(code: str) -> Option<u64> {
+    let .Some(exp) = currency_exponent(code) else { return .None }
+    let scale: u64 = 1
+    for _ in 0..exp { scale *= 10 }
+    .Some(scale)
+}
+
+// Parse an exact non-negative decimal string into minor units without floats.
+// Excess precision, signs, exponent notation and values above the bound fail.
+pub fn parse_decimal_minor(text: str, currency: str) -> Result<u64, ExpenseError> {
+    let .Some(exp) = currency_exponent(currency) else {
+        return .Err(.InvalidCurrency)
+    }
+    if text.is_empty() || text.len() > 64 { return .Err(.InvalidDecimal) }
+    let dot: Option<u64> = .None
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let saw_digit = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 46 {
+            if dot.is_some() || i == 0 { return .Err(.InvalidDecimal) }
+            dot = .Some(i)
+            continue
+        }
+        if !is_digit(b) { return .Err(.InvalidDecimal) }
+        saw_digit = true
+        let digit = (b - 48).to_u64()
+        if dot.is_none() {
+            if whole > MAX_MONEY_MINOR / 10 { return .Err(.InvalidDecimal) }
+            whole = whole * 10 + digit
+            if whole > MAX_MONEY_MINOR { return .Err(.InvalidDecimal) }
+        } else {
+            if frac_digits >= exp { return .Err(.InvalidDecimal) }
+            frac = frac * 10 + digit
+            frac_digits += 1
+        }
+    }
+    if !saw_digit { return .Err(.InvalidDecimal) }
+    if dot.is_some() && frac_digits == 0 { return .Err(.InvalidDecimal) }
+    let scale = minor_units(currency) ?? 1
+    if whole > MAX_MONEY_MINOR / scale { return .Err(.InvalidDecimal) }
+    let value = whole * scale
+    let pad = frac_digits
+    let padded = frac
+    while pad < exp {
+        padded *= 10
+        pad += 1
+    }
+    if value > MAX_MONEY_MINOR - padded { return .Err(.InvalidDecimal) }
+    value += padded
+    .Ok(value)
+}
+
+priv fn canonical_date(value: str) -> bool {
+    if value.len() != 10 { return false }
+    for i in 0..10 {
+        let b = value.byte(i)
+        if i == 4 || i == 7 {
+            if b != 45 { return false }
+        } else if !is_digit(b) { return false }
+    }
+    let iso = "${value}T00:00:00Z"
+    let parsed = try std.time.parse_rfc3339(iso)
+    let .Ok(ts) = parsed else { return false }
+    std.time.format_rfc3339(ts) == iso
+}
+
+priv fn rate_provenance_valid(rate: ExchangeRate) -> bool {
+    if !valid_currency(rate.source_currency) || !valid_currency(rate.target_currency) {
+        return false
+    }
+    if rate.rate_micros == 0 || rate.rate_micros > 1_000_000_000_000 {
+        return false
+    }
+    if !canonical_date(rate.effective_date) { return false }
+    rate_source_valid(rate.source)
+}
+
+priv fn rate_source_valid(source: str) -> bool {
+    if source.is_empty() || source.len() > 64 || source.trim() != source {
+        return false
+    }
+    for i in 0..source.len() {
+        let b = source.byte(i)
+        if !(is_alpha_num(b) || b == 95 || b == 45 || b == 46 || b == 58) {
+            return false
+        }
+    }
+    true
+}
+
+// Convert using an explicit source currency, integer micros rate and effective
+// date. Rate is target major units per source major unit scaled by 1e6. The
+// result is rounded half-up in target minor units; no floating point is used.
+pub fn convert_money(
+    money: Money,
+    rate: ExchangeRate
+) -> Result<Money, ExpenseError> {
+    if !money_valid(money) { return .Err(.InvalidMoney) }
+    let .Some(source_exp) = currency_exponent(money.currency) else {
+        return .Err(.InvalidCurrency)
+    }
+    if rate.source_currency.is_empty() || rate.target_currency.is_empty() ||
+        rate.effective_date.is_empty() || rate.source.is_empty() ||
+        rate.rate_micros == 0 {
+        return .Err(.MissingRateProvenance)
+    }
+    if !rate_provenance_valid(rate) { return .Err(.InvalidRate) }
+    if rate.source_currency != money.currency {
+        return .Err(.RateCurrencyMismatch)
+    }
+    let .Some(target_exp) = currency_exponent(rate.target_currency) else {
+        return .Err(.InvalidCurrency)
+    }
+    let num = rate.rate_micros
+    for _ in 0..target_exp {
+        if num > std.u64.MAX / 10 { return .Err(.InvalidRate) }
+        num *= 10
+    }
+    let den = 1_000_000
+    for _ in 0..source_exp {
+        if den > std.u64.MAX / 10 { return .Err(.InvalidRate) }
+        den *= 10
+    }
+    // Reduce powers of ten so common same-exponent conversions avoid overflow.
+    while num % 10 == 0 && den % 10 == 0 {
+        num /= 10
+        den /= 10
+    }
+    if num > std.u64.MAX / money.amount_minor {
+        return .Err(.AmountOutOfRange)
+    }
+    let product = money.amount_minor * num
+    let half = den / 2
+    if product > std.u64.MAX - half { return .Err(.AmountOutOfRange) }
+    let rounded = (product + half) / den
+    if rounded == 0 || rounded > MAX_MONEY_MINOR {
+        return .Err(.AmountOutOfRange)
+    }
+    .Ok(Money { amount_minor: rounded, currency: rate.target_currency.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Expense lines and reports
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ExpenseCategory {
+    Airfare, Lodging, Meals, Mileage, RentalCar, Fuel, Tolls, Parking,
+    PerDiem, Parts, Miscellaneous
+}
+
+@derive(Copy, Eq)
+pub enum PaymentSource { EmployeePaid, CompanyCard, VendorPaid }
+
+@derive(Copy, Eq)
+pub enum Role { Technician, Reviewer, Finance }
+
+@derive(Copy, Eq)
+pub enum Action { Read, Write, Submit, Review, Export, Reconcile, Override }
+
+@derive(Copy, Eq)
+pub enum ExpenseStatus {
+    Draft, Submitted, Approved, Rejected, Exported, Reconciled
+}
+
+pub fn category_wire(category: ExpenseCategory) -> str {
+    match category {
+        .Airfare => "airfare",
+        .Lodging => "lodging",
+        .Meals => "meals",
+        .Mileage => "mileage",
+        .RentalCar => "rental_car",
+        .Fuel => "fuel",
+        .Tolls => "tolls",
+        .Parking => "parking",
+        .PerDiem => "per_diem",
+        .Parts => "parts",
+        .Miscellaneous => "miscellaneous"
+    }
+}
+
+pub fn parse_category(text: str) -> Option<ExpenseCategory> {
+    match text {
+        "airfare" => .Some(.Airfare),
+        "lodging" => .Some(.Lodging),
+        "meals" => .Some(.Meals),
+        "mileage" => .Some(.Mileage),
+        "rental_car" => .Some(.RentalCar),
+        "fuel" => .Some(.Fuel),
+        "tolls" => .Some(.Tolls),
+        "parking" => .Some(.Parking),
+        "per_diem" => .Some(.PerDiem),
+        "parts" => .Some(.Parts),
+        "miscellaneous" => .Some(.Miscellaneous),
+        _ => .None
+    }
+}
+
+pub fn payment_source_wire(source: PaymentSource) -> str {
+    match source {
+        .EmployeePaid => "employee_paid",
+        .CompanyCard => "company_card",
+        .VendorPaid => "vendor_paid"
+    }
+}
+
+pub fn parse_payment_source(text: str) -> Option<PaymentSource> {
+    match text {
+        "employee_paid" => .Some(.EmployeePaid),
+        "company_card" => .Some(.CompanyCard),
+        "vendor_paid" => .Some(.VendorPaid),
+        _ => .None
+    }
+}
+
+pub fn status_wire(status: ExpenseStatus) -> str {
+    match status {
+        .Draft => "draft",
+        .Submitted => "submitted",
+        .Approved => "approved",
+        .Rejected => "rejected",
+        .Exported => "exported",
+        .Reconciled => "reconciled"
+    }
+}
+
+pub fn role_wire(role: Role) -> str {
+    match role {
+        .Technician => "technician",
+        .Reviewer => "reviewer",
+        .Finance => "finance"
+    }
+}
+
+pub fn permitted(role: Role, action: Action) -> bool {
+    match role {
+        .Technician => action is .Read | .Write | .Submit,
+        .Reviewer => action is .Read | .Write | .Submit | .Review,
+        .Finance => action is .Read | .Write | .Submit | .Review | .Export |
+            .Reconcile | .Override
+    }
+}
+
+pub fn stable_id(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len { return false }
+    let first = value.byte(0)
+    if !(is_alpha_num(first) || first == 95 || first == 45) { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(is_alpha_num(b) || b == 95 || b == 45 || b == 46) { return false }
+    }
+    true
+}
+
+pub fn valid_merchant(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_MERCHANT_LEN { return false }
+    if value.trim() != value { return false }
+    let has_visible = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+        if b != 32 { has_visible = true }
+    }
+    has_visible
+}
+
+pub fn canonical_utc(value: str) -> bool {
+    if value.is_empty() || value.len() > 40 || !value.ends_with("Z") {
+        return false
+    }
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(ts) = parsed else { return false }
+    std.time.format_rfc3339(ts) == value
+}
+
+pub fn valid_link(link: LinkedRef) -> bool {
+    stable_id(link.target_type, 32) && stable_id(link.target_id, MAX_ID_LEN)
+}
+
+@derive(Eq)
+pub struct LinkedRef {
+    pub target_type: str
+    pub target_id: str
+}
+
+@derive(Eq)
+pub struct ExpenseLine {
+    pub id: str
+    pub tenant_id: str
+    pub owner_id: str
+    pub report_id: Option<str>
+    pub category: ExpenseCategory
+    pub merchant: str
+    pub amount: Money
+    pub payment_source: PaymentSource
+    pub reimbursable: bool
+    pub billable: bool
+    pub status: ExpenseStatus
+    pub occurred_at: str
+    pub created_at: str
+    pub updated_at: str
+    pub linked_refs: Vec<LinkedRef>
+}
+
+@derive(Eq)
+pub struct ExpenseReport {
+    pub id: str
+    pub tenant_id: str
+    pub owner_id: str
+    pub team_id: str
+    pub status: ExpenseStatus
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub fn validate_line(line: ExpenseLine) -> Result<(), ExpenseError> {
+    if !stable_id(line.id, MAX_ID_LEN) || !stable_id(line.tenant_id, MAX_ID_LEN) ||
+        !stable_id(line.owner_id, MAX_ID_LEN) {
+        return .Err(.InvalidIdentifier)
+    }
+    if line.report_id is .Some(report_id) {
+        if !stable_id(report_id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+    }
+    if !valid_merchant(line.merchant) { return .Err(.InvalidMerchant) }
+    if !valid_currency(line.amount.currency) { return .Err(.InvalidCurrency) }
+    if line.amount.amount_minor == 0 { return .Err(.AmountNotPositive) }
+    if !money_valid(line.amount) { return .Err(.AmountOutOfRange) }
+    if !canonical_utc(line.occurred_at) || !canonical_utc(line.created_at) ||
+        !canonical_utc(line.updated_at) {
+        return .Err(.InvalidTimestamp)
+    }
+    if line.linked_refs.len() > 16 { return .Err(.InvalidLink) }
+    for link in line.linked_refs {
+        if !valid_link(link) { return .Err(.InvalidLink) }
+    }
+    .Ok(())
+}
+
+pub fn validate_report(report: ExpenseReport) -> Result<(), ExpenseError> {
+    if !stable_id(report.id, MAX_ID_LEN) || !stable_id(report.tenant_id, MAX_ID_LEN) ||
+        !stable_id(report.owner_id, MAX_ID_LEN) || !stable_id(report.team_id, MAX_ID_LEN) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !canonical_utc(report.created_at) || !canonical_utc(report.updated_at) {
+        return .Err(.InvalidTimestamp)
+    }
+    .Ok(())
+}
+
+// Draft lines are editable only by their owner in the same tenant; confirmed
+// lines cannot be changed through the draft edit path.
+pub fn edit_line(
+    current: ExpenseLine,
+    updated: ExpenseLine,
+    actor: Actor
+) -> Result<ExpenseLine, ExpenseError> {
+    if actor.tenant_id != current.tenant_id { return .Err(.CrossTenantDenied) }
+    if actor.id != current.owner_id || !permitted(actor.role, .Write) {
+        return .Err(.Unauthorized)
+    }
+    if current.status != .Draft || updated.status != .Draft {
+        return .Err(.LineNotEditable)
+    }
+    if updated.id != current.id || updated.tenant_id != current.tenant_id ||
+        updated.owner_id != current.owner_id ||
+        updated.created_at != current.created_at {
+        return .Err(.InvalidIdentifier)
+    }
+    match validate_line(updated) {
+        .Ok(()) => .Ok(updated.clone()),
+        .Err(e) => .Err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Allocations and cost rollups
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum AllocationMethod { Fixed, Percentage }
+
+@derive(Eq)
+pub struct AllocationRequest {
+    pub tenant_id: str
+    pub target: LinkedRef
+    pub method: AllocationMethod
+    // Fixed: minor units. Percentage: basis points (10000 == 100%).
+    pub value: u64
+}
+
+@derive(Eq, std.Json)
+pub struct Allocation {
+    pub tenant_id: str
+    pub target_type: str
+    pub target_id: str
+    pub method: str
+    pub requested_value: u64
+    pub allocated_minor: u64
+    pub currency: str
+}
+
+@derive(Eq, std.Json)
+pub struct AllocationPlan {
+    pub expense_total_minor: u64
+    pub currency: str
+    pub allocations: Vec<Allocation>
+    pub allocated_total_minor: u64
+    pub unallocated_minor: u64
+}
+
+// The resolver callback is the authorization boundary for polymorphic cost
+// targets. It must verify the target belongs to the supplied tenant and return
+// false or trap on any lookup it cannot prove. Requests for another tenant fail
+// before the resolver runs; same-tenant references to foreign targets fail
+// closed when the resolver returns false.
+pub fn allocate(
+    total: Money,
+    actor_tenant: str,
+    requests: Vec<AllocationRequest>,
+    resolver: fn(str, str, str) -> bool
+) -> Result<AllocationPlan, ExpenseError> {
+    if !money_valid(total) { return .Err(.InvalidMoney) }
+    if !stable_id(actor_tenant, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+    if requests.is_empty() { return .Err(.EmptyAllocations) }
+    if requests.len() > MAX_ALLOCATIONS { return .Err(.TooManyAllocations) }
+
+    let allocations: Vec<Allocation> = []
+    let seen: Vec<str> = []
+    let fixed_total: u64 = 0
+    let percentage_bp: u64 = 0
+    let percentage_floor: u64 = 0
+
+    for request in requests {
+        if request.tenant_id != actor_tenant { return .Err(.CrossTenantTarget) }
+        if !valid_link(request.target) { return .Err(.InvalidLink) }
+        if !resolver(actor_tenant, request.target.target_type, request.target.target_id) {
+            return .Err(.TargetDenied)
+        }
+        let key = "${request.tenant_id}|${request.target.target_type}|${request.target.target_id}"
+        if seen.contains(key) { return .Err(.DuplicateTarget) }
+        seen.push(key)
+        let method_name = match request.method {
+            .Fixed => "fixed",
+            .Percentage => "percentage"
+        }
+        let allocated: u64 = 0
+        match request.method {
+            .Fixed => {
+                if request.value == 0 { return .Err(.AmountNotPositive) }
+                if request.value > total.amount_minor { return .Err(.OverAllocated) }
+                if fixed_total > total.amount_minor - request.value {
+                    return .Err(.OverAllocated)
+                }
+                fixed_total += request.value
+                allocated = request.value
+            }
+            .Percentage => {
+                if request.value == 0 || request.value > 10_000 {
+                    return .Err(.InvalidPercentage)
+                }
+                if percentage_bp > 10_000 - request.value {
+                    return .Err(.OverAllocated)
+                }
+                let product = total.amount_minor * request.value
+                allocated = product / 10_000
+                percentage_floor += allocated
+                percentage_bp += request.value
+            }
+        }
+        allocations.push(Allocation {
+            tenant_id: request.tenant_id.clone(),
+            target_type: request.target.target_type.clone(),
+            target_id: request.target.target_id.clone(),
+            method: method_name.clone(),
+            requested_value: request.value,
+            allocated_minor: allocated,
+            currency: total.currency.clone()
+        })
+    }
+
+    // Reject fixed plus percentage requests whose requested value exceeds the
+    // expense total even when floor rounding hides a fraction of a minor unit.
+    if fixed_total > 0 && percentage_bp > 0 {
+        let product = total.amount_minor * percentage_bp
+        let pct_ceiling = product / 10_000
+        if product % 10_000 != 0 { pct_ceiling += 1 }
+        if fixed_total > total.amount_minor - pct_ceiling {
+            return .Err(.OverAllocated)
+        }
+    }
+    if fixed_total + percentage_floor > total.amount_minor {
+        return .Err(.OverAllocated)
+    }
+
+    let allocated_total = fixed_total + percentage_floor
+    // Distribute the exact minor-unit remainder for a complete percentage
+    // split. Partial splits keep their unapportioned balance reported.
+    if fixed_total == 0 && percentage_bp == 10_000 {
+        let remainder = total.amount_minor - allocated_total
+        for i in 0..allocations.len() {
+            if remainder == 0 { break }
+            allocations[i].allocated_minor += 1
+            allocated_total += 1
+            remainder -= 1
+        }
+    }
+    if allocated_total > total.amount_minor { return .Err(.OverAllocated) }
+
+    .Ok(AllocationPlan {
+        expense_total_minor: total.amount_minor,
+        currency: total.currency.clone(),
+        allocations,
+        allocated_total_minor: allocated_total,
+        unallocated_minor: total.amount_minor - allocated_total
+    })
+}
+
+@derive(Eq, std.Json)
+pub struct CostEntry {
+    pub tenant_id: str
+    pub target_type: str
+    pub target_id: str
+    pub currency: str
+    pub total_minor: u64
+    pub allocation_count: u64
+}
+
+@derive(Eq, std.Json)
+pub struct CostRollup {
+    pub entries: Vec<CostEntry>
+}
+
+// Each allocation contributes exactly once. The expense source amount is never
+// added separately, so an expense split across targets cannot be double-counted.
+pub fn rollup_plans(plans: Vec<AllocationPlan>) -> CostRollup {
+    let entries: Vec<CostEntry> = []
+    for plan in plans {
+        for allocation in plan.allocations {
+            if allocation.allocated_minor == 0 { continue }
+            let found = for i in 0..entries.len() {
+                if entries[i].tenant_id == allocation.tenant_id &&
+                    entries[i].target_type == allocation.target_type &&
+                    entries[i].target_id == allocation.target_id &&
+                    entries[i].currency == allocation.currency {
+                    entries[i].total_minor += allocation.allocated_minor
+                    entries[i].allocation_count += 1
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                entries.push(CostEntry {
+                    tenant_id: allocation.tenant_id.clone(),
+                    target_type: allocation.target_type.clone(),
+                    target_id: allocation.target_id.clone(),
+                    currency: allocation.currency.clone(),
+                    total_minor: allocation.allocated_minor,
+                    allocation_count: 1
+                })
+            }
+        }
+    }
+    CostRollup { entries }
+}
+
+@derive(Eq)
+pub struct CostTarget {
+    pub tenant_id: str
+    pub target_type: str
+    pub target_id: str
+    pub currency: str
+}
+
+pub fn rollup_target_total(rollup: CostRollup, target: CostTarget) -> u64 {
+    let total: u64 = 0
+    for entry in rollup.entries {
+        if entry.tenant_id == target.tenant_id &&
+            entry.target_type == target.target_type &&
+            entry.target_id == target.target_id &&
+            entry.currency == target.currency {
+            total += entry.total_minor
+        }
+    }
+    total
+}
+
+pub fn rollup_currency_total(rollup: CostRollup, currency: str) -> u64 {
+    let total: u64 = 0
+    for entry in rollup.entries {
+        if entry.currency == currency { total += entry.total_minor }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Actors, roles and scoped authorization
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct Actor {
+    pub id: str
+    pub tenant_id: str
+    pub team_id: str
+    pub role: Role
+}
+
+pub fn actor_can(actor: Actor, action: Action, report: ExpenseReport) -> bool {
+    if actor.tenant_id != report.tenant_id { return false }
+    if !permitted(actor.role, action) { return false }
+    match action {
+        .Read => match actor.role {
+            .Finance => true,
+            .Reviewer => actor.team_id == report.team_id,
+            .Technician => actor.id == report.owner_id
+        },
+        .Write | .Submit => actor.id == report.owner_id,
+        .Review => actor.id != report.owner_id &&
+            (actor.role == .Finance ||
+                (actor.role == .Reviewer && actor.team_id == report.team_id)),
+        .Export => actor.role == .Finance,
+        .Reconcile => actor.role == .Finance,
+        .Override => actor.role == .Finance
+    }
+}
+
+pub fn authorize(
+    actor: Actor,
+    action: Action,
+    report: ExpenseReport
+) -> Result<(), ExpenseError> {
+    if actor.tenant_id != report.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, action) { return .Err(.Unauthorized) }
+    if !actor_can(actor, action, report) { return .Err(.Unauthorized) }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Approval state machine with immutable audit history and idempotency
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct AuditEvent {
+    pub seq: u64
+    pub action: str
+    pub actor_id: str
+    pub actor_role: str
+    pub from: ExpenseStatus
+    pub to: ExpenseStatus
+    pub reason: Option<str>
+    pub idempotency_key: Option<str>
+    pub occurred_at: str
+}
+
+@derive(Eq)
+pub struct IdempotencyEntry {
+    pub key: str
+    pub action: str
+    pub actor_id: str
+    pub target_status: ExpenseStatus
+    pub event_seq: u64
+}
+
+@derive(Eq)
+pub struct ReportState {
+    pub report: ExpenseReport
+    pub history: Vec<AuditEvent>
+    pub idempotency: Vec<IdempotencyEntry>
+}
+
+pub fn can_transition(current: ExpenseStatus, next: ExpenseStatus) -> bool {
+    match current {
+        .Draft => next == .Submitted,
+        .Submitted => next is .Approved | .Rejected | .Draft,
+        .Approved => next is .Exported | .Draft,
+        .Rejected => next == .Draft,
+        .Exported => next == .Reconciled,
+        .Reconciled => false
+    }
+}
+
+pub fn override_allowed(current: ExpenseStatus, next: ExpenseStatus) -> bool {
+    if current == .Reconciled || current == next { return false }
+    next is .Approved | .Rejected | .Exported | .Reconciled
+}
+
+pub fn new_report_state(report: ExpenseReport) -> Result<ReportState, ExpenseError> {
+    match validate_report(report) {
+        .Ok(()) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    if report.status != .Draft { return .Err(.InvalidReport) }
+    let history: Vec<AuditEvent> = []
+    let idempotency: Vec<IdempotencyEntry> = []
+    .Ok(ReportState { report: report.clone(), history, idempotency })
+}
+
+priv fn valid_reason(reason: str) -> bool {
+    if reason.is_empty() || reason.len() > MAX_REASON_LEN ||
+        reason.trim() != reason {
+        return false
+    }
+    for i in 0..reason.len() {
+        let b = reason.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_idempotency_key(key: str) -> bool {
+    stable_id(key, 128)
+}
+
+priv fn find_idempotency(state: ReportState, key: str) -> Option<IdempotencyEntry> {
+    for entry in state.idempotency {
+        if entry.key == key { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn append_event(
+    state: ReportState,
+    actor: Actor,
+    action: str,
+    next: ExpenseStatus,
+    reason: Option<str>,
+    key: Option<str>,
+    occurred_at: str
+) -> ReportState {
+    let report = state.report.clone()
+    report.status = next
+    report.updated_at = occurred_at.clone()
+    let seq = state.history.len() + 1
+    let event = AuditEvent {
+        seq,
+        action: action.clone(),
+        actor_id: actor.id.clone(),
+        actor_role: role_wire(actor.role),
+        from: state.report.status,
+        to: next,
+        reason: reason.clone(),
+        idempotency_key: key.clone(),
+        occurred_at: occurred_at.clone()
+    }
+    let history = state.history.clone()
+    history.push(event)
+    let idempotency = state.idempotency.clone()
+    match key {
+        .Some(value) => {
+            idempotency.push(IdempotencyEntry {
+                key: value.clone(), action: action.clone(), actor_id: actor.id.clone(),
+                target_status: next, event_seq: seq
+            })
+        },
+        .None => {}
+    }
+    ReportState { report, history, idempotency }
+}
+
+priv fn expected_action(from: ExpenseStatus, to: ExpenseStatus) -> str {
+    match from {
+        .Draft => if to == .Submitted { "submit" } else { "" },
+        .Submitted => if to == .Approved {
+            "approve"
+        } else if to == .Rejected {
+            "reject"
+        } else if to == .Draft {
+            "return_for_correction"
+        } else {
+            ""
+        },
+        .Approved => if to == .Exported {
+            "export"
+        } else if to == .Draft {
+            "return_for_correction"
+        } else {
+            ""
+        },
+        .Rejected => if to == .Draft { "return_for_correction" } else { "" },
+        .Exported => if to == .Reconciled { "reconcile" } else { "" },
+        .Reconciled => ""
+    }
+}
+
+priv fn history_event_valid(event: AuditEvent) -> bool {
+    if event.actor_id.is_empty() || !canonical_utc(event.occurred_at) {
+        return false
+    }
+    if event.action == "finance_override" {
+        if event.actor_role != "finance" ||
+            !override_allowed(event.from, event.to) {
+            return false
+        }
+        return match event.reason {
+            .Some(reason) => valid_reason(reason),
+            .None => false
+        }
+    }
+    if !can_transition(event.from, event.to) ||
+        event.action != expected_action(event.from, event.to) {
+        return false
+    }
+    if event.action == "submit" || event.action == "approve" {
+        return match event.idempotency_key {
+            .Some(key) => valid_idempotency_key(key),
+            .None => false
+        }
+    }
+    if event.action == "reject" || event.action == "return_for_correction" {
+        return match event.reason {
+            .Some(reason) => valid_reason(reason),
+            .None => false
+        }
+    }
+    event.idempotency_key.is_none()
+}
+
+pub fn history_valid(state: ReportState) -> bool {
+    let expected_seq: u64 = 1
+    let previous: Option<ExpenseStatus> = .None
+    for event in state.history {
+        if event.seq != expected_seq { return false }
+        if !history_event_valid(event) { return false }
+        if previous is .Some(before) {
+            if before != event.from { return false }
+        }
+        previous = .Some(event.to)
+        expected_seq += 1
+    }
+    if state.history.is_empty() {
+        return state.report.status == .Draft
+    }
+    if state.history[0].from != .Draft { return false }
+    let last = state.history[state.history.len() - 1]
+    last.to == state.report.status &&
+        state.report.updated_at == last.occurred_at
+}
+
+pub fn submit(
+    state: ReportState,
+    actor: Actor,
+    key: str,
+    occurred_at: str
+) -> Result<ReportState, ExpenseError> {
+    if !valid_idempotency_key(key) { return .Err(.IdempotencyKeyRequired) }
+    if actor.tenant_id != state.report.tenant_id {
+        return .Err(.CrossTenantDenied)
+    }
+    match find_idempotency(state, key) {
+        .Some(entry) => {
+            if entry.actor_id == actor.id && entry.action == "submit" &&
+                entry.target_status == .Submitted {
+                return .Ok(state.clone())
+            }
+            return .Err(.IdempotencyConflict)
+        },
+        .None => {}
+    }
+    if !actor_can(actor, .Submit, state.report) { return .Err(.Unauthorized) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    if !can_transition(state.report.status, .Submitted) {
+        return .Err(.InvalidTransition)
+    }
+    let next = append_event(
+        state,
+        actor,
+        "submit",
+        .Submitted,
+        .None,
+        .Some(key.clone()),
+        occurred_at
+    )
+    .Ok(next)
+}
+
+pub fn approve(
+    state: ReportState,
+    actor: Actor,
+    key: str,
+    occurred_at: str
+) -> Result<ReportState, ExpenseError> {
+    if !valid_idempotency_key(key) { return .Err(.IdempotencyKeyRequired) }
+    if actor.tenant_id != state.report.tenant_id {
+        return .Err(.CrossTenantDenied)
+    }
+    match find_idempotency(state, key) {
+        .Some(entry) => {
+            if entry.actor_id == actor.id && entry.action == "approve" &&
+                entry.target_status == .Approved {
+                return .Ok(state.clone())
+            }
+            return .Err(.IdempotencyConflict)
+        },
+        .None => {}
+    }
+    if !actor_can(actor, .Review, state.report) { return .Err(.Unauthorized) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    if !can_transition(state.report.status, .Approved) {
+        return .Err(.InvalidTransition)
+    }
+    let next = append_event(
+        state,
+        actor,
+        "approve",
+        .Approved,
+        .None,
+        .Some(key.clone()),
+        occurred_at
+    )
+    .Ok(next)
+}
+
+pub fn reject(
+    state: ReportState,
+    actor: Actor,
+    reason: str,
+    occurred_at: str
+) -> Result<ReportState, ExpenseError> {
+    if actor.tenant_id != state.report.tenant_id {
+        return .Err(.CrossTenantDenied)
+    }
+    if !valid_reason(reason) { return .Err(.ReasonRequired) }
+    if !actor_can(actor, .Review, state.report) { return .Err(.Unauthorized) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    if !can_transition(state.report.status, .Rejected) {
+        return .Err(.InvalidTransition)
+    }
+    let next = append_event(
+        state, actor, "reject", .Rejected, .Some(reason.clone()), .None, occurred_at
+    )
+    .Ok(next)
+}
+
+pub fn return_for_correction(
+    state: ReportState,
+    actor: Actor,
+    reason: str,
+    occurred_at: str
+) -> Result<ReportState, ExpenseError> {
+    if actor.tenant_id != state.report.tenant_id {
+        return .Err(.CrossTenantDenied)
+    }
+    if !valid_reason(reason) { return .Err(.ReasonRequired) }
+    let status = state.report.status
+    if !can_transition(status, .Draft) { return .Err(.InvalidTransition) }
+    let allowed = actor_can(actor, .Review, state.report)
+    if status == .Rejected {
+        allowed = allowed ||
+            (actor.id == state.report.owner_id && permitted(actor.role, .Submit))
+    }
+    if !allowed { return .Err(.Unauthorized) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    let next = append_event(
+        state, actor, "return_for_correction", .Draft, .Some(reason.clone()),
+        .None, occurred_at
+    )
+    .Ok(next)
+}
+
+pub fn export_report(
+    state: ReportState,
+    actor: Actor,
+    occurred_at: str
+) -> Result<ReportState, ExpenseError> {
+    if actor.tenant_id != state.report.tenant_id {
+        return .Err(.CrossTenantDenied)
+    }
+    if !actor_can(actor, .Export, state.report) { return .Err(.Unauthorized) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    if !can_transition(state.report.status, .Exported) {
+        return .Err(.InvalidTransition)
+    }
+    let next = append_event(
+        state, actor, "export", .Exported, .None, .None, occurred_at
+    )
+    .Ok(next)
+}
+
+pub fn reconcile_report(
+    state: ReportState,
+    actor: Actor,
+    occurred_at: str
+) -> Result<ReportState, ExpenseError> {
+    if actor.tenant_id != state.report.tenant_id {
+        return .Err(.CrossTenantDenied)
+    }
+    if !actor_can(actor, .Reconcile, state.report) { return .Err(.Unauthorized) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    if !can_transition(state.report.status, .Reconciled) {
+        return .Err(.InvalidTransition)
+    }
+    let next = append_event(
+        state, actor, "reconcile", .Reconciled, .None, .None, occurred_at
+    )
+    .Ok(next)
+}
+
+// Finance override requires both the finance role and an explicit bounded
+// reason. Every override is recorded with the action name in history.
+pub fn finance_override(
+    state: ReportState,
+    actor: Actor,
+    next_status: ExpenseStatus,
+    reason: str,
+    occurred_at: str
+) -> Result<ReportState, ExpenseError> {
+    if actor.tenant_id != state.report.tenant_id {
+        return .Err(.CrossTenantDenied)
+    }
+    if actor.role != .Finance || !permitted(actor.role, .Override) {
+        return .Err(.Unauthorized)
+    }
+    if !valid_reason(reason) { return .Err(.FinanceReasonRequired) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    if !override_allowed(state.report.status, next_status) {
+        return .Err(.InvalidTransition)
+    }
+    let next = append_event(
+        state, actor, "finance_override", next_status, .Some(reason.clone()),
+        .None, occurred_at
+    )
+    .Ok(next)
+}
+
+// ---------------------------------------------------------------------------
+// Receipt evidence metadata and advisory extraction suggestions
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ExtractionStatus { NotRequested, Suggested, Confirmed, Failed }
+
+pub fn extraction_wire(status: ExtractionStatus) -> str {
+    match status {
+        .NotRequested => "not_requested",
+        .Suggested => "suggested",
+        .Confirmed => "confirmed",
+        .Failed => "failed"
+    }
+}
+
+@derive(Eq)
+pub struct ReceiptUpload {
+    pub id: str
+    pub tenant_id: str
+    pub expense_line_id: str
+    pub document_reference: str
+    pub content_type: str
+    pub content: Vec<u8>
+}
+
+@derive(Eq)
+pub struct ReceiptEvidence {
+    pub id: str
+    pub tenant_id: str
+    pub expense_line_id: str
+    pub document_reference: str
+    pub content_type: str
+    pub byte_size: u64
+    pub sha256: str
+    pub captured_at: str
+    pub extraction_status: ExtractionStatus
+    pub provenance: str
+}
+
+priv fn supported_receipt_type(content_type: str) -> bool {
+    content_type == "application/pdf" || content_type == "image/png" ||
+        content_type == "image/jpeg" || content_type == "image/webp"
+}
+
+priv fn valid_document_reference(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_REFERENCE_LEN ||
+        value.trim() != value {
+        return false
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let punctuation = b == 47 || b == 58 || b == 46 || b == 95 || b == 45
+        if !(is_alpha_num(b) || punctuation) { return false }
+    }
+    true
+}
+
+pub fn hash_hex_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(is_digit(b) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+// Hash and size checks run before metadata is returned. No raw content, hash
+// input, merchant, amount or other financial details enter errors.
+pub fn receipt_evidence_limited(
+    upload: ReceiptUpload,
+    captured_at: str,
+    max_bytes: u64
+) -> Result<ReceiptEvidence, ExpenseError> {
+    if max_bytes == 0 || max_bytes > HARD_MAX_RECEIPT_BYTES {
+        return .Err(.ReceiptLimitInvalid)
+    }
+    if !stable_id(upload.id, MAX_ID_LEN) ||
+        !stable_id(upload.tenant_id, MAX_ID_LEN) ||
+        !stable_id(upload.expense_line_id, MAX_ID_LEN) {
+        return .Err(.InvalidReceipt)
+    }
+    if !valid_document_reference(upload.document_reference) {
+        return .Err(.InvalidReceipt)
+    }
+    if upload.content.is_empty() { return .Err(.ReceiptEmpty) }
+    if upload.content.len() > max_bytes { return .Err(.ReceiptTooLarge) }
+    if !supported_receipt_type(upload.content_type) {
+        return .Err(.UnsupportedReceiptType)
+    }
+    if !canonical_utc(captured_at) { return .Err(.InvalidTimestamp) }
+    let digest = std.crypto.sha256(upload.content.view_of())
+    let sha = std.enc.hex_32(digest)
+    .Ok(ReceiptEvidence {
+        id: upload.id.clone(),
+        tenant_id: upload.tenant_id.clone(),
+        expense_line_id: upload.expense_line_id.clone(),
+        document_reference: upload.document_reference.clone(),
+        content_type: upload.content_type.clone(),
+        byte_size: upload.content.len(),
+        sha256: sha,
+        captured_at: captured_at.clone(),
+        extraction_status: .NotRequested,
+        provenance: "manual_upload"
+    })
+}
+
+pub fn receipt_evidence(
+    upload: ReceiptUpload,
+    captured_at: str
+) -> Result<ReceiptEvidence, ExpenseError> {
+    receipt_evidence_limited(upload, captured_at, MAX_RECEIPT_BYTES)
+}
+
+pub fn receipt_valid(evidence: ReceiptEvidence) -> bool {
+    !evidence.id.is_empty() && !evidence.tenant_id.is_empty() &&
+        !evidence.expense_line_id.is_empty() &&
+        valid_document_reference(evidence.document_reference) &&
+        supported_receipt_type(evidence.content_type) &&
+        evidence.byte_size > 0 && evidence.byte_size <= HARD_MAX_RECEIPT_BYTES &&
+        hash_hex_valid(evidence.sha256) && canonical_utc(evidence.captured_at)
+}
+
+pub fn record_extraction_result(
+    evidence: ReceiptEvidence,
+    suggested: bool
+) -> ReceiptEvidence {
+    // Confirmed evidence is never overwritten by an optional extractor.
+    if evidence.extraction_status == .Confirmed { return evidence.clone() }
+    let next = evidence.clone()
+    next.extraction_status = if suggested { .Suggested } else { .Failed }
+    next
+}
+
+pub fn confirm_extraction(evidence: ReceiptEvidence) -> ReceiptEvidence {
+    let next = evidence.clone()
+    next.extraction_status = .Confirmed
+    next
+}
+
+@derive(Eq)
+pub struct ExtractionSuggestion {
+    pub receipt_id: str
+    pub category: Option<ExpenseCategory>
+    pub amount: Option<Money>
+    pub merchant: Option<str>
+    pub confidence_basis_points: u64,
+    pub provenance: str
+}
+
+pub fn suggestion_valid(suggestion: ExtractionSuggestion) -> bool {
+    if !stable_id(suggestion.receipt_id, MAX_ID_LEN) { return false }
+    if suggestion.confidence_basis_points > 10_000 { return false }
+    if !stable_id(suggestion.provenance, 64) { return false }
+    if suggestion.category is .None && suggestion.amount is .None &&
+        suggestion.merchant is .None {
+        return false
+    }
+    if suggestion.amount is .Some(money) {
+        if !money_valid(money) { return false }
+    }
+    if suggestion.merchant is .Some(merchant) {
+        if !valid_merchant(merchant) { return false }
+    }
+    true
+}
+
+// Suggestions are advisory. Applying one requires an explicit human acceptance
+// flag, the owning actor in the same tenant and a draft line. Status and audit
+// state are never changed by an extractor, and confirmed lines are immutable.
+pub fn apply_extraction_suggestion(
+    line: ExpenseLine,
+    suggestion: ExtractionSuggestion,
+    explicit_accept: bool,
+    actor: Actor
+) -> Result<ExpenseLine, ExpenseError> {
+    if !suggestion_valid(suggestion) { return .Err(.InvalidExtraction) }
+    if actor.tenant_id != line.tenant_id { return .Err(.CrossTenantDenied) }
+    if actor.id != line.owner_id || !permitted(actor.role, .Write) {
+        return .Err(.Unauthorized)
+    }
+    if !explicit_accept { return .Ok(line.clone()) }
+    if line.status != .Draft { return .Err(.LineNotEditable) }
+    let updated = line.clone()
+    match suggestion.category {
+        .Some(category) => { updated.category = category },
+        .None => {}
+    }
+    match suggestion.amount {
+        .Some(amount) => { updated.amount = amount.clone() },
+        .None => {}
+    }
+    match suggestion.merchant {
+        .Some(merchant) => { updated.merchant = merchant.clone() },
+        .None => {}
+    }
+    match validate_line(updated) {
+        .Ok(()) => .Ok(updated.clone()),
+        .Err(e) => .Err(e)
+    }
+}
