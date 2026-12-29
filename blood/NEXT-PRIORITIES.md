@@ -92,6 +92,14 @@ manifest/permission negative gates and recovery rehearsal all pass.
   existing PRs: #22 (consumables/lifecycle maintenance), #34 (jobs/outbox),
   #45/#46 (notifications/email approvals); no prior PR covered the full workflow.
   Blood foundation started in `blood/plugin-schedules`.
+- **Dispatch board and technician availability plugin (top P1; proposal PR #110):**
+  standalone removable dispatch plugin for receptionists/dispatchers: at-a-glance
+  who-is-available grid by date/time window, quick candidate fit/ranking with
+  explainable reasons (skills, territory, workload, travel, parts, calendar
+  free/busy), quick assign/reassign/hold/reschedule with conflict prevention,
+  customer confirmation handoff and role-minimized receptionist mode. Scheduling
+  plugin owns authoritative visits/assignments; dispatch plugin owns board views,
+  availability projection and quick-dispatch workflows.
 - Inspections: checklist definitions, typed items (PASS_FAIL, NUMERIC, TEXT,
   PHOTO), response validation and history (#8–#10 in the reference PRD).
 - Service history/activity: immutable asset/work-order timeline fed by domain events.
