@@ -1,0 +1,44 @@
+name: Blood verification
+on: [push, pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: blood-verify-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    name: Blood 0.0.23 clean Linux runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      BLOOD_NO_VERDICT_CACHE: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4 pinned
+      - name: Record runner toolchain (no services or credentials)
+        run: |
+          uname -a
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+          python3 --version
+          git --version
+          # This job requires no SIP/DATABASE/cloud credentials.
+          for name in SIP_DATABASE__URL DATABASE_URL SIP_AUTH__JWT_SECRET OPENAI_API_KEY AWS_SECRET_ACCESS_KEY; do
+            if [ -n "$(printenv "$name" || true)" ]; then
+              echo "unexpected service credential in Blood verification job: $name" >&2
+              exit 1
+            fi
+          done
+      - name: Install pinned Blood 0.0.23 release (SHA-256 verified)
+        run: ./blood/scripts/install-blood.sh
+      - name: Verify toolchain, lockfile, manifests, permissions, identity and recovery
+        run: ./blood/verify.sh
+      - name: Verify build artifact against recorded identity
+        run: |
+          cat blood/out/build-identity.json
+          python3 blood/tests/build_checks.py verify-artifact \
+            --identity blood/out/build-identity.json --binary blood/out/sip

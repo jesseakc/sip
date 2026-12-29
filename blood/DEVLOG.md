@@ -2,6 +2,35 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 28 December 2026 · Build verification and local-state recovery rehearsal
+
+Implemented roadmap section 2 build verification ([#57](https://github.com/jesseakc/sip/pull/57)) and the feasible Blood/prototype pieces of the deployment/recovery proposals ([#29](https://github.com/jesseakc/sip/pull/29), [#40](https://github.com/jesseakc/sip/pull/40), [#41](https://github.com/jesseakc/sip/pull/41)). This is build and operational tooling around the existing prototype; no Blood host contract or stored audit format changed, so compatibility and rollback are the existing CLI/kernel behavior.
+
+- [blood-verify.yml](../.github/workflows/blood-verify.yml) runs on a clean Linux runner with `permissions: contents: read`, no secrets and no service credentials, separate from [migration-integrity.yml](../.github/workflows/migration-integrity.yml). [install-blood.sh](scripts/install-blood.sh) downloads the pinned Blood 0.0.23 release and verifies its per-architecture SHA-256 before extraction and smoke-testing `blood --version`.
+- [verify.sh](verify.sh) checks the workspace toolchain pin, verifies the lockfile with `pkg fetch`/`pkg update --dry-run`, guards its SHA-256 unchanged and runs `--frozen` lint/native tests/build. [build_checks.py](tests/build_checks.py) adds manifest verification, broken-manifest negative cases, a mutated-permission negative test that must fail the native permission test, and reproducible build identity/artifact verification via a byte-identical rebuild.
+- [recovery_rehearsal.py](scripts/recovery_rehearsal.py) backs up synthetic audit, collector and selection fixtures into a deterministic checksummed archive, restores into a clean target after deleting the source, and repeats audit restart/tamper, collector invariant, tenant discovery/read and denied/partial/stale/inactive/foreign session tests. Restore rejects dirty targets, tampered archives and traversal entries.
+- [VERIFICATION.md](VERIFICATION.md) documents pinned toolchain/lockfile, clean-runner steps, negative gates, build identity and the recovery rehearsal including its deployment limits.
+
+### What we tested
+
+Tested revision: working tree based on `79cefa6` on `blood/build-verification-ci`, using Blood 0.0.23 (`#304e45c1`), Clang 21.1.8 and Python 3.14.4 on Linux x86-64. From the repository root:
+
+```sh
+./blood/verify.sh
+```
+
+| Evidence | Result |
+| --- | --- |
+| Toolchain and lockfile | `blood 0.0.23` matches `workspace.blood`; 1 locked dependency verified; `pkg update --dry-run` unchanged; `package.lock` SHA-256 unchanged |
+| Native tests | 53 passed (`--frozen`, verdict cache bypassed) |
+| [Contract tests](tests/contracts.py) | 19 passed |
+| Manifest gate | 2 shipped manifests verified; 6 broken-manifest cases rejected |
+| Permission negative gate | Mutated kernel permission check failed targeted native test (`picked=1 passed=0 failed=1`) with non-zero exit |
+| Build identity | Rebuilt `out/sip` byte-identical (`sha256=a29b8e8730000be85ee6ecb3f9e5e461af649e9f475b3653ca55911867a8b659`, 960,848 bytes); artifact verification passed; a full `./blood/verify.sh` with an isolated empty `BLOOD_CACHE_DIR` also passed (14 s) with the identical artifact hash |
+| Recovery rehearsal | Deterministic 5-artifact backup; clean-room restore after source deletion; audit restart to 3 records, tamper rejection; collector fixture matched fresh bounds; restored selection kept tenant reads and all denied session checks; dirty/tampered/traversal restores rejected |
+
+Limitations: the GitHub workflow itself has not been executed on github.com from this worktree yet; local verification exercised the same commands. The rehearsal covers only synthetic Blood prototype artifacts (in-memory collector fixture, compiled selection fixture, local single-tenant audit adapter), not PostgreSQL/object-storage backup or production staging isolation. SQL migration integrity and secret scanning remain separate checks.
+
 ## 26 December 2026 · OBS-005 durable security audit
 
 Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable

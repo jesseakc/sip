@@ -1,6 +1,6 @@
 # SIP in Blood
 
-[Development log](DEVLOG.md) · [Event contract](EVENTS.md) · [Current runtime](../docs/architecture.md#blood-runtime) · [Roadmap](ROADMAP.md) · [PR register](MIGRATION.md#pr-register)
+[Development log](DEVLOG.md) · [Build verification](VERIFICATION.md) · [Event contract](EVENTS.md) · [Current runtime](../docs/architecture.md#blood-runtime) · [Roadmap](ROADMAP.md) · [PR register](MIGRATION.md#pr-register)
 
 The [SIPcore decision](SIPCORE.md) puts the host and native SDK entirely in Blood. See the [plugin contract plan](PLUGIN-CONTRACT.md) for execution models and [contributor guidance](AGENTS.md) for the rule on adding features to the core.
 
@@ -10,9 +10,9 @@ This native CLI demonstrates a plugin host with two read-only operations. The sa
 
 ## Build on Linux
 
-Use [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Clang 16 or newer with a working linker, Git and Python 3.11 or newer. Put `blood`, `clang` and `python3` on your `PATH`. The [workspace](workspace.blood) pins the compiler. The first run fetches the [locked TOML package](package.lock) from GitHub.
+Use [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Clang 16 or newer with a working linker, Git and Python 3.11 or newer. Put `blood`, `clang` and `python3` on your `PATH`. The [workspace](workspace.blood) pins the compiler. The first run fetches the [locked TOML package](package.lock) from GitHub. On a clean Linux runner, [scripts/install-blood.sh](scripts/install-blood.sh) downloads that exact release and verifies its SHA-256 digest before adding it to `PATH`.
 
-For a fresh checkout, run the following commands. If you already have this branch, start in its `blood/` directory and run `./verify.sh`.
+For a fresh checkout, run the following commands. If you already have this branch, run `./blood/verify.sh` from the repository root (or `./verify.sh` from `blood/`).
 
 ```sh
 git clone --branch blood/plugin-foundation --single-branch https://github.com/jesseakc/sip.git sip-blood
@@ -20,7 +20,7 @@ cd sip-blood/blood
 ./verify.sh
 ```
 
-The [verification script](verify.sh) fetches dependencies, checks types and ownership, runs lint and native tests, builds `out/sip` and runs [Python contract tests](tests/contracts.py). Keep the full checkout. Those tests read three existing plugin manifests and the Rust work-order source. They require neither a Rust build nor running services.
+The [verification script](verify.sh) checks the pinned toolchain, verifies `package.lock` with `pkg fetch`/`pkg update --dry-run` and leaves it unchanged, runs `--frozen` type/ownership checks, lint, native tests and the build, then runs [Python contract tests](tests/contracts.py), manifest and permission negative gates, reproducible build identity/artifact verification and a local-state backup/restore rehearsal. Keep the full checkout: those tests read three existing web plugin manifests and the Rust work-order source, but need neither a Rust build nor running services. See [build verification](VERIFICATION.md) for the clean runner, negative gates, build identity and recovery steps. The [Blood workflow](../.github/workflows/blood-verify.yml) runs this on a clean Linux runner without service credentials; SQL migrations and secret checks remain separate.
 
 ## Try the demo
 
