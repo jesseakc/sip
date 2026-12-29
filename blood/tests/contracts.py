@@ -718,6 +718,47 @@ class Contracts(unittest.TestCase):
             self.assertNotIn("unknown-role-marker", unknown.stdout + unknown.stderr)
             self.assertFalse((Path(tmp1) / "unknown").exists())
 
+    def test_diagnostics_demo_scoped_pagination_and_trace_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "diagnostics"
+            first = run("diagnostics-demo", str(base))
+            self.assertEqual(first.stderr, "")
+            report = json.loads(first.stdout)
+            self.assertEqual(report["schema_version"], 1)
+            self.assertEqual(report["status"], "ok")
+            self.assertEqual(report["timeline_pages"], 3)
+            self.assertEqual(report["timeline_items"], 5)
+            self.assertEqual(report["timeline_order"], [
+                "audit:1:1", "event:1:1", "event:1:2", "event:1:3",
+                "audit:1:2"])
+            for key in ("denied_unavailable", "stale_unavailable",
+                        "foreign_unavailable", "cross_tenant_indistinguishable",
+                        "other_tenant_hidden", "pagination_bounded",
+                        "trace_linked", "trace_paginated", "trace_isolated",
+                        "audit_separated", "no_payload_fields"):
+                self.assertTrue(report[key], key)
+            self.assertEqual(report["trace_spans"], 2)
+            self.assertEqual(report["trace_records"], 3)
+
+            # Running the explicit demo again is deterministic and rewrites
+            # only synthetic tenant fixtures.
+            second = run("diagnostics-demo", str(base))
+            self.assertEqual(second.stdout, first.stdout)
+
+            north_events = (base / "events-tenant-1.jsonl").read_text()
+            north_audit = (base / "audit-tenant-1.jsonl").read_text()
+            south_events = (base / "events-tenant-2.jsonl").read_text()
+            south_audit = (base / "audit-tenant-2.jsonl").read_text()
+            for text in (north_events, north_audit, south_events, south_audit):
+                for forbidden in ("payload", "credential", "secret"):
+                    self.assertNotIn(forbidden, text)
+            for line in north_events.splitlines():
+                self.assertEqual(set(json.loads(line)), set(EVENTS["allowed_fields"]))
+            for text in (north_events, north_audit):
+                self.assertNotIn("event:2:", text)
+                self.assertNotIn("audit:2:", text)
+                self.assertNotIn("work_order_9", text)
+
     def test_plugin_packages_depend_only_on_sdk(self):
         for folder in [ROOT / "kernel", *sorted((ROOT / "plugins").glob("*"))]:
             if not folder.is_dir():
@@ -743,6 +784,11 @@ class Contracts(unittest.TestCase):
             re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', bundle_package),
             ["sdk", "kernel"])
         self.assertRegex(bundle_package, r'caps:\s*\[\.Fs\]')
+        diagnostics_package = (ROOT / "diagnostics/package.blood").read_text()
+        self.assertEqual(
+            re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', diagnostics_package),
+            ["sdk", "kernel", "audit_store"])
+        self.assertRegex(diagnostics_package, r'caps:\s*\[\.Fs\]')
 
 
 if __name__ == "__main__":

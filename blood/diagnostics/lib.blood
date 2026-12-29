@@ -1,0 +1,685 @@
+namespace diagnostics
+
+// OBS-007 scoped diagnostics and trace explorer.
+//
+// This package is an explicit, opt-in read API. It is disabled by default in
+// Config and is never called from core plugin dispatch or startup. It reads
+// tenant-local validated operational events (events-tenant-<ref>.jsonl) and
+// verified audit records through the replaceable local audit adapter. Every
+// response is bounded, deterministic, tenant-scoped and contains only the
+// allowlisted fields from the shared kernel event and audit contracts.
+
+priv const MAX_EVENT_LOG_BYTES: u64 = 4194304
+
+@derive(Copy, Eq)
+pub struct Config {
+    pub enabled: bool
+    pub max_page_size: u64
+    pub max_records: u64
+    pub max_cursor_len: u64
+}
+
+// Diagnostics are disabled until an operator explicitly enables an API
+// instance. Defaults bound both input scanning and response size.
+pub fn default_config() -> Config {
+    Config {
+        enabled: false,
+        max_page_size: 20,
+        max_records: 1000,
+        max_cursor_len: 128
+    }
+}
+
+pub fn config_valid(config: Config) -> bool {
+    config.max_page_size >= 1 && config.max_page_size <= 100 &&
+        config.max_records >= 1 && config.max_records <= 10000 &&
+        config.max_cursor_len >= 80 && config.max_cursor_len <= 256
+}
+
+@derive(Eq)
+pub struct TimelineFilter {
+    pub kind: Option<str>
+    pub code: Option<str>
+    pub operation: Option<str>
+    pub trace_id: Option<str>
+    pub since: Option<str>
+    pub until: Option<str>
+}
+
+pub fn empty_filter() -> TimelineFilter {
+    TimelineFilter {
+        kind: .None, code: .None, operation: .None,
+        trace_id: .None, since: .None, until: .None
+    }
+}
+
+@derive(Eq)
+pub struct TimelineRequest {
+    pub limit: u64
+    pub cursor: Option<str>
+    pub filter: TimelineFilter
+}
+
+@derive(Eq, std.Json)
+pub struct TimelineItem {
+    pub event_id: str
+    pub kind: str
+    pub observed_at: str
+    pub actor_ref: u64
+    pub operation: str
+    pub code: str
+    pub trace_id: Option<str>
+    pub span_id: Option<str>
+    pub duration_ns: Option<u64>
+    pub resource_ref: Option<str>
+    pub sequence: u64
+}
+
+@derive(Eq, std.Json)
+pub struct TimelineResponse {
+    pub schema_version: u64
+    pub status: str
+    pub items: Vec<TimelineItem>
+    pub next_cursor: Option<str>
+    pub has_more: bool
+    pub truncated: bool
+}
+
+@derive(Eq)
+pub struct TraceRequest {
+    pub trace_id: str
+    pub limit: u64
+    pub cursor: Option<str>
+    pub kind: Option<str>
+}
+
+@derive(Eq, std.Json)
+pub struct TraceRecord {
+    pub node_id: str
+    pub kind: str
+    pub event_id: str
+    pub observed_at: str
+    pub operation: str
+    pub code: str
+    pub actor_ref: u64
+    pub duration_ns: Option<u64>
+    pub resource_ref: Option<str>
+}
+
+@derive(Eq, std.Json)
+pub struct TraceSpan {
+    pub node_id: str
+    pub parent_id: str
+    pub span_id: str
+    pub trace_id: str
+    pub observed_at: str
+    pub records: Vec<TraceRecord>
+}
+
+@derive(Eq, std.Json)
+pub struct TraceTree {
+    pub root_id: str
+    pub trace_id: str
+    pub spans: Vec<TraceSpan>
+}
+
+@derive(Eq, std.Json)
+pub struct TraceResponse {
+    pub schema_version: u64
+    pub status: str
+    pub tree: Option<TraceTree>
+    pub next_cursor: Option<str>
+    pub has_more: bool,
+    pub truncated: bool
+}
+
+// Tenant access requires an active, non-stale session whose organization
+// matches the host policy, a dedicated diagnostics:read grant and a tenant
+// target identical to the host-resolved current tenant. Audit material is
+// additionally gated by kernel.audit_read_allowed (audit:read).
+pub fn access_allowed(
+    policy: kernel.Policy,
+    session: kernel.Session,
+    target_tenant_ref: u64,
+    current_tenant_ref: u64
+) -> bool {
+    if target_tenant_ref == 0 || current_tenant_ref == 0 ||
+        target_tenant_ref != current_tenant_ref { return false }
+    if !session.active || session.epoch != session.current_epoch { return false }
+    if session.actor.trim().is_empty() || session.organization.trim().is_empty() {
+        return false
+    }
+    if session.organization != policy.organization { return false }
+    session.permissions.contains("diagnostics:read")
+}
+
+priv fn unavailable_timeline() -> TimelineResponse {
+    let items: Vec<TimelineItem> = []
+    TimelineResponse {
+        schema_version: 1, status: "unavailable", items,
+        next_cursor: .None, has_more: false, truncated: false
+    }
+}
+
+priv fn unavailable_trace() -> TraceResponse {
+    TraceResponse {
+        schema_version: 1, status: "unavailable", tree: .None,
+        next_cursor: .None, has_more: false, truncated: false
+    }
+}
+
+priv fn compare_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_str(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less }
+    else if a.len() > b.len() { .Greater }
+    else { .Equal }
+}
+
+priv fn compare_items(a: TimelineItem, b: TimelineItem) -> Ordering {
+    let an = utc_ns(a.observed_at) ?? 0
+    let bn = utc_ns(b.observed_at) ?? 0
+    let time = compare_i64(an, bn)
+    if time != .Equal { return time }
+    let kind = compare_str(a.kind, b.kind)
+    if kind != .Equal { return kind }
+    let seq = compare_u64(a.sequence, b.sequence)
+    if seq != .Equal { return seq }
+    compare_str(a.event_id, b.event_id)
+}
+
+priv fn provenance_ok(value: str) -> bool {
+    if !value.ends_with("Z") { return false }
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(timestamp) = parsed else { return false }
+    std.time.format_rfc3339(timestamp) == value
+}
+
+priv fn utc_ns(value: str) -> Option<i64> {
+    if !provenance_ok(value) { return .None }
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(timestamp) = parsed else { return .None }
+    .Some(timestamp.ns)
+}
+
+priv fn valid_trace_id(value: str) -> bool {
+    if value.len() != 32 { return false }
+    sdk.validate_traceparent("00-$value-0000000000000001-00")
+}
+
+priv fn filter_valid(filter: TimelineFilter) -> bool {
+    if filter.kind.is_some() {
+        let kind = filter.kind ?? ""
+        if kind != "event" && kind != "audit" { return false }
+    }
+    if filter.code.is_some() && !sdk.stable_code_valid(filter.code ?? "") {
+        return false
+    }
+    if filter.operation.is_some() &&
+        !sdk.stable_code_valid(filter.operation ?? "") { return false }
+    if filter.trace_id.is_some() && !valid_trace_id(filter.trace_id ?? "") {
+        return false
+    }
+    if filter.since.is_some() && !provenance_ok(filter.since ?? "") {
+        return false
+    }
+    if filter.until.is_some() && !provenance_ok(filter.until ?? "") {
+        return false
+    }
+    if filter.since.is_some() && filter.until.is_some() {
+        let since = utc_ns(filter.since ?? "") ?? 0
+        let until = utc_ns(filter.until ?? "") ?? 0
+        if since > until { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct CursorBinding {
+    version: u64
+    scope: str
+    tenant_ref: u64
+    offset: u64
+    limit: u64
+    kind: Option<str>
+    code: Option<str>
+    operation: Option<str>
+    trace_id: Option<str>
+    since: Option<str>
+    until: Option<str>
+}
+
+priv fn cursor_digest(binding: CursorBinding) -> str {
+    let encoded = std.json.encode(binding)
+    let digest = std.crypto.sha256(std.bytes.of_str(encoded))
+    std.enc.hex_32(digest)
+}
+
+priv fn cursor_for(binding: CursorBinding) -> str {
+    let digest = cursor_digest(binding)
+    "v1:${binding.offset}:${binding.limit}:$digest"
+}
+
+priv fn parse_digits(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        let digit = (b - 48).to_u64()
+        if value > (std.u64.MAX - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+// Cursor tokens are bounded strings with a deterministic digest over the
+// tenant, scope, filter and page bounds. Tampered, oversized, cross-tenant or
+// out-of-bounds tokens fail closed.
+priv fn parse_cursor(
+    config: Config,
+    token: str,
+    template: CursorBinding
+) -> Option<(u64, u64)> {
+    if token.is_empty() || token.len() > config.max_cursor_len { return .None }
+    let parts = token.split(":")
+    if parts.len() != 4 || parts[0] != "v1" { return .None }
+    let .Some(offset) = parse_digits(parts[1]) else { return .None }
+    let .Some(limit) = parse_digits(parts[2]) else { return .None }
+    if offset > config.max_records || limit == 0 || limit > config.max_page_size {
+        return .None
+    }
+    let binding = CursorBinding {
+        version: 1, scope: template.scope.clone(),
+        tenant_ref: template.tenant_ref, offset, limit,
+        kind: template.kind.clone(), code: template.code.clone(),
+        operation: template.operation.clone(),
+        trace_id: template.trace_id.clone(),
+        since: template.since.clone(), until: template.until.clone()
+    }
+    if cursor_digest(binding) != parts[3] { return .None }
+    .Some((offset, limit))
+}
+
+priv fn resolve_page(
+    config: Config,
+    request_limit: u64,
+    cursor: Option<str>,
+    template: CursorBinding
+) -> Option<(u64, u64)> {
+    if cursor.is_some() {
+        let .Some((offset, cursor_limit)) = parse_cursor(config, cursor ?? "", template) else {
+            return .None
+        }
+        if request_limit != 0 && request_limit != cursor_limit { return .None }
+        .Some((offset, cursor_limit))
+    } else {
+        let limit = if request_limit == 0 { config.max_page_size } else { request_limit }
+        if limit == 0 || limit > config.max_page_size { return .None }
+        .Some((0, limit))
+    }
+}
+
+priv fn path_exists(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let result = try std.sys.Fs.exists(path)
+    let .Ok(value) = result else { return .None }
+    .Some(value)
+}
+
+priv fn read_text_bounded(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read_regular_bounded(path, MAX_EVENT_LOG_BYTES)
+    let .Ok(bytes) = read else { return .None }
+    let converted = try bytes.to_str()
+    let .Ok(text) = converted else { return .None }
+    .Some(text)
+}
+
+priv fn event_path(base_dir: str, tenant_ref: u64) -> str {
+    "$base_dir/events-tenant-$tenant_ref.jsonl"
+}
+
+priv struct TraceIds {
+    trace_id: Option<str>
+    span_id: Option<str>
+}
+
+priv fn trace_ids(traceparent: Option<str>) -> TraceIds {
+    match traceparent {
+        .Some(text) => {
+            if sdk.validate_traceparent(text) {
+                let parts = text.split("-")
+                TraceIds { trace_id: .Some(parts[1].clone()), span_id: .Some(parts[2].clone()) }
+            } else {
+                TraceIds { trace_id: .None, span_id: .None }
+            }
+        }
+        .None => TraceIds { trace_id: .None, span_id: .None }
+    }
+}
+
+priv struct Loaded {
+    items: Vec<TimelineItem>
+    truncated: bool
+}
+
+priv fn load_events(
+    base_dir: str,
+    tenant_ref: u64,
+    max_records: u64
+) -> Option<Loaded> needs { std.sys.Fs } {
+    if tenant_ref == 0 { return .None }
+    let path = event_path(base_dir, tenant_ref)
+    let .Some(present) = path_exists(path) else { return .None }
+    let items: Vec<TimelineItem> = []
+    if !present {
+        return .Some(Loaded { items, truncated: false })
+    }
+    let .Some(text) = read_text_bounded(path) else { return .None }
+    if !text.is_empty() && !text.ends_with("\n") { return .None }
+    let sequence: u64 = 0
+    let truncated = for line in text.lines() {
+        if line.is_empty() { continue }
+        if items.len() >= max_records { break true }
+        if !kernel.validate(line) { return .None }
+        let decoded = try std.json.decode<kernel.Event>(line)
+        let .Ok(event) = decoded else { return .None }
+        sequence += 1
+        let ids = trace_ids(event.traceparent)
+        items.push(TimelineItem {
+            event_id: "event:$tenant_ref:$sequence",
+            kind: "event",
+            observed_at: event.observed_at.clone(),
+            actor_ref: event.actor_ref,
+            operation: event.operation.clone(),
+            code: event.code.clone(),
+            trace_id: ids.trace_id,
+            span_id: ids.span_id,
+            duration_ns: .Some(event.duration_ns),
+            resource_ref: .None,
+            sequence
+        })
+    } else { false }
+    .Some(Loaded { items, truncated })
+}
+
+priv fn load_audit(
+    base_dir: str,
+    tenant_ref: u64,
+    include: bool,
+    max_records: u64
+) -> Option<Loaded> needs { std.sys.Fs } {
+    let items: Vec<TimelineItem> = []
+    if !include {
+        return .Some(Loaded { items, truncated: false })
+    }
+    let .Some(records) = audit_store.read_tenant(base_dir, tenant_ref) else {
+        return .None
+    }
+    let truncated = for record in records {
+        if items.len() >= max_records { break true }
+        let ids = trace_ids(record.traceparent)
+        items.push(TimelineItem {
+            event_id: record.event_id.clone(),
+            kind: "audit",
+            observed_at: record.observed_at.clone(),
+            actor_ref: record.actor_ref,
+            operation: record.action.clone(),
+            code: record.outcome.clone(),
+            trace_id: ids.trace_id,
+            span_id: ids.span_id,
+            duration_ns: .None,
+            resource_ref: .Some(record.resource_ref.clone()),
+            sequence: record.sequence
+        })
+    } else { false }
+    .Some(Loaded { items, truncated })
+}
+
+priv fn load_tenant_items(
+    config: Config,
+    base_dir: str,
+    policy: kernel.Policy,
+    session: kernel.Session,
+    current_tenant_ref: u64
+) -> Option<Loaded> needs { std.sys.Fs } {
+    let include_audit = kernel.audit_read_allowed(
+        policy, session, current_tenant_ref, current_tenant_ref)
+    let .Some(events) = load_events(base_dir, current_tenant_ref, config.max_records) else {
+        return .None
+    }
+    let .Some(audits) = load_audit(
+        base_dir, current_tenant_ref, include_audit, config.max_records) else {
+        return .None
+    }
+    let items: Vec<TimelineItem> = []
+    for item in events.items { items.push(item.clone()) }
+    for item in audits.items { items.push(item.clone()) }
+    items.sort_by { a, b => compare_items(a, b) }
+    .Some(Loaded {
+        items,
+        truncated: events.truncated || audits.truncated
+    })
+}
+
+priv fn matches_filter(item: TimelineItem, filter: TimelineFilter) -> bool {
+    if filter.kind.is_some() && item.kind != (filter.kind ?? "") { return false }
+    if filter.code.is_some() && item.code != (filter.code ?? "") { return false }
+    if filter.operation.is_some() &&
+        item.operation != (filter.operation ?? "") { return false }
+    if filter.trace_id.is_some() {
+        let .Some(expected) = filter.trace_id else { return false }
+        let .Some(actual) = item.trace_id else { return false }
+        if expected != actual { return false }
+    }
+    let observed = utc_ns(item.observed_at) ?? 0
+    if filter.since.is_some() {
+        let since = utc_ns(filter.since ?? "") ?? 0
+        if observed < since { return false }
+    }
+    if filter.until.is_some() {
+        let until = utc_ns(filter.until ?? "") ?? 0
+        if observed > until { return false }
+    }
+    true
+}
+
+pub fn timeline_query(
+    config: Config,
+    base_dir: str,
+    policy: kernel.Policy,
+    session: kernel.Session,
+    target_tenant_ref: u64,
+    current_tenant_ref: u64,
+    request: TimelineRequest
+) -> TimelineResponse needs { std.sys.Fs } {
+    if !config_valid(config) || !config.enabled { return unavailable_timeline() }
+    if !access_allowed(policy, session, target_tenant_ref, current_tenant_ref) {
+        return unavailable_timeline()
+    }
+    if !filter_valid(request.filter) { return unavailable_timeline() }
+    let template = CursorBinding {
+        version: 1, scope: "timeline",
+        tenant_ref: current_tenant_ref, offset: 0, limit: 0,
+        kind: request.filter.kind.clone(),
+        code: request.filter.code.clone(),
+        operation: request.filter.operation.clone(),
+        trace_id: request.filter.trace_id.clone(),
+        since: request.filter.since.clone(),
+        until: request.filter.until.clone()
+    }
+    let .Some((offset, limit)) = resolve_page(
+        config, request.limit, request.cursor, template) else {
+        return unavailable_timeline()
+    }
+    let .Some(loaded) = load_tenant_items(
+        config, base_dir, policy, session, current_tenant_ref) else {
+        return unavailable_timeline()
+    }
+    let filtered: Vec<TimelineItem> = []
+    for item in loaded.items {
+        if matches_filter(item, request.filter) { filtered.push(item.clone()) }
+    }
+    let items: Vec<TimelineItem> = []
+    let index = offset
+    while index < filtered.len() && items.len() < limit {
+        items.push(filtered[index].clone())
+        index += 1
+    }
+    let has_more = index < filtered.len()
+    let next_cursor: Option<str> = if has_more {
+        let binding = CursorBinding {
+            version: 1, scope: "timeline",
+            tenant_ref: current_tenant_ref, offset: index, limit,
+            kind: request.filter.kind.clone(),
+            code: request.filter.code.clone(),
+            operation: request.filter.operation.clone(),
+            trace_id: request.filter.trace_id.clone(),
+            since: request.filter.since.clone(),
+            until: request.filter.until.clone()
+        }
+        .Some(cursor_for(binding))
+    } else {
+        .None
+    }
+    TimelineResponse {
+        schema_version: 1, status: "ok", items,
+        next_cursor, has_more, truncated: loaded.truncated
+    }
+}
+
+priv struct SpanGroup {
+    span_id: str
+    observed_at: str
+    items: Vec<TimelineItem>
+}
+
+priv fn find_span(groups: Vec<SpanGroup>, span_id: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].span_id == span_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn trace_record(item: TimelineItem) -> TraceRecord {
+    TraceRecord {
+        node_id: item.event_id.clone(),
+        kind: item.kind.clone(),
+        event_id: item.event_id.clone(),
+        observed_at: item.observed_at.clone(),
+        operation: item.operation.clone(),
+        code: item.code.clone(),
+        actor_ref: item.actor_ref,
+        duration_ns: item.duration_ns,
+        resource_ref: item.resource_ref.clone()
+    }
+}
+
+pub fn trace_query(
+    config: Config,
+    base_dir: str,
+    policy: kernel.Policy,
+    session: kernel.Session,
+    target_tenant_ref: u64,
+    current_tenant_ref: u64,
+    request: TraceRequest
+) -> TraceResponse needs { std.sys.Fs } {
+    if !config_valid(config) || !config.enabled { return unavailable_trace() }
+    if !access_allowed(policy, session, target_tenant_ref, current_tenant_ref) {
+        return unavailable_trace()
+    }
+    if !valid_trace_id(request.trace_id) { return unavailable_trace() }
+    if request.kind.is_some() {
+        let kind = request.kind ?? ""
+        if kind != "event" && kind != "audit" { return unavailable_trace() }
+    }
+    let template = CursorBinding {
+        version: 1, scope: "trace",
+        tenant_ref: current_tenant_ref, offset: 0, limit: 0,
+        kind: request.kind.clone(), code: .None, operation: .None,
+        trace_id: .Some(request.trace_id.clone()),
+        since: .None, until: .None
+    }
+    let .Some((offset, limit)) = resolve_page(
+        config, request.limit, request.cursor, template) else {
+        return unavailable_trace()
+    }
+    let .Some(loaded) = load_tenant_items(
+        config, base_dir, policy, session, current_tenant_ref) else {
+        return unavailable_trace()
+    }
+    let groups: Vec<SpanGroup> = []
+    for item in loaded.items {
+        let .Some(item_trace) = item.trace_id else { continue }
+        if item_trace != request.trace_id { continue }
+        if request.kind.is_some() && item.kind != (request.kind ?? "") { continue }
+        let .Some(span_id) = item.span_id else { continue }
+        let found = find_span(groups, span_id)
+        match found {
+            .Some(index) => { groups[index].items.push(item.clone()) }
+            .None => {
+                let items: Vec<TimelineItem> = []
+                items.push(item.clone())
+                groups.push(SpanGroup {
+                    span_id: span_id.clone(), observed_at: item.observed_at.clone(), items
+                })
+            }
+        }
+    }
+    if groups.is_empty() {
+        return TraceResponse {
+            schema_version: 1, status: "ok", tree: .None,
+            next_cursor: .None, has_more: false, truncated: loaded.truncated
+        }
+    }
+    let spans: Vec<TraceSpan> = []
+    let index = offset
+    while index < groups.len() && spans.len() < limit {
+        let group = groups[index].clone()
+        let records: Vec<TraceRecord> = []
+        for item in group.items { records.push(trace_record(item)) }
+        spans.push(TraceSpan {
+            node_id: "span:${request.trace_id}:${group.span_id}",
+            parent_id: "trace:${request.trace_id}",
+            span_id: group.span_id.clone(),
+            trace_id: request.trace_id.clone(),
+            observed_at: group.observed_at.clone(),
+            records
+        })
+        index += 1
+    }
+    let has_more = index < groups.len()
+    let next_cursor: Option<str> = if has_more {
+        let binding = CursorBinding {
+            version: 1, scope: "trace",
+            tenant_ref: current_tenant_ref, offset: index, limit,
+            kind: request.kind.clone(), code: .None, operation: .None,
+            trace_id: .Some(request.trace_id.clone()),
+            since: .None, until: .None
+        }
+        .Some(cursor_for(binding))
+    } else {
+        .None
+    }
+    let tree = TraceTree {
+        root_id: "trace:${request.trace_id}",
+        trace_id: request.trace_id.clone(),
+        spans
+    }
+    TraceResponse {
+        schema_version: 1, status: "ok", tree: .Some(tree),
+        next_cursor, has_more, truncated: loaded.truncated
+    }
+}

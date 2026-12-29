@@ -115,6 +115,15 @@ tests assert another tenant's `audit:2:1` marker is absent and denied exports
 create no file. Tampered files remain byte-for-byte untouched and reads/appends
 fail closed, preserving incident evidence.
 
+## Scoped diagnostics reader
+
+Operational event timelines and audit evidence can also be queried through the
+separate, opt-in [diagnostics API](DIAGNOSTICS.md). Combined queries require
+`diagnostics:read`, and audit records remain separately gated by the
+`audit:read` check in `kernel.audit_read_allowed`; a session without
+`audit:read` receives operational events only. Refusals and foreign targets
+return no audit counts or existence information.
+
 ## Test evidence and limitations
 
 From `blood/`, `./verify.sh` runs 53 native tests and 19 contract checks,

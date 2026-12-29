@@ -13,7 +13,9 @@ synthetic clock-offset reporting under OBS-002 are documented in
 [TRACING.md](TRACING.md); plugin telemetry and conformance under OBS-003 are
 documented in [SDK.md](SDK.md); bounded telemetry collection under OBS-004 is
 documented in [COLLECTOR.md](COLLECTOR.md); durable security audit under
-OBS-005 is documented in [AUDIT.md](AUDIT.md).
+OBS-005 is documented in [AUDIT.md](AUDIT.md); the opt-in tenant-scoped
+timeline and trace explorer under OBS-007 is documented in
+[DIAGNOSTICS.md](DIAGNOSTICS.md).
 
 ## Envelope
 

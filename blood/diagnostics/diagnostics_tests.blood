@@ -1,0 +1,510 @@
+namespace diagnostics
+
+priv fn policy(org: str) -> kernel.Policy {
+    kernel.Policy { organization: org.clone(), enabled: ["sip-diagnostics"] }
+}
+
+priv fn session(org: str, permissions: Vec<str>) -> kernel.Session {
+    kernel.Session {
+        organization: org.clone(), actor: "demo", active: true,
+        epoch: 1, current_epoch: 1, permissions: permissions.clone()
+    }
+}
+
+priv fn reader(org: str) -> kernel.Session {
+    session(org, ["diagnostics:read", "audit:read"])
+}
+
+priv fn enabled_config(max_page: u64, max_records: u64) -> Config {
+    let config = default_config()
+    config.enabled = true
+    config.max_page_size = max_page
+    config.max_records = max_records
+    config
+}
+
+priv fn traceparent(trace: str, span: str) -> str {
+    "00-$trace-$span-01"
+}
+
+priv fn event_line(
+    tenant: u64,
+    observed: str,
+    trace: Option<str>,
+    code: str,
+    actor: u64
+) -> kernel.Event {
+    kernel.Event {
+        schema_version: 1,
+        traceparent: trace.clone(),
+        observed_at: observed.clone(),
+        duration_ns: 12,
+        tenant_ref: tenant,
+        actor_ref: actor,
+        operation: "plugin.lookup",
+        code: code.clone()
+    }
+}
+
+priv fn seed_events(base: str, tenant: u64, events: Vec<kernel.Event>) needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for event in events {
+        lines.push(std.json.encode(event))
+    }
+    let joined = std.text.join(lines, "\n")
+    let text = if joined.is_empty() { "" } else { "${joined}\n" }
+    std.sys.Fs.make_dir_all(base) ?? assert false
+    let path = "$base/events-tenant-$tenant.jsonl"
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable) ?? assert false
+}
+
+priv fn draft(
+    tenant: u64,
+    actor: u64,
+    action: str,
+    resource: str,
+    outcome: str,
+    observed: str,
+    trace: Option<str>
+) -> kernel.AuditDraft {
+    kernel.AuditDraft {
+        schema_version: 1, tenant_ref: tenant, actor_ref: actor,
+        action: action.clone(), resource_ref: resource.clone(),
+        outcome: outcome.clone(), observed_at: observed.clone(),
+        traceparent: trace.clone()
+    }
+}
+
+priv fn seed_audit(base: str, item: kernel.AuditDraft) needs { std.sys.Fs } {
+    assert audit_store.append_record(base, item)
+}
+
+priv fn timeline(
+    config: Config,
+    base: str,
+    policy_in: kernel.Policy,
+    session_in: kernel.Session,
+    target: u64,
+    current: u64,
+    filter: TimelineFilter,
+    limit: u64,
+    cursor: Option<str>
+) -> TimelineResponse needs { std.sys.Fs } {
+    timeline_query(config, base, policy_in, session_in, target, current, TimelineRequest {
+        limit, cursor: cursor.clone(), filter: filter.clone()
+    })
+}
+
+priv fn trace(
+    config: Config,
+    base: str,
+    policy_in: kernel.Policy,
+    session_in: kernel.Session,
+    target: u64,
+    current: u64,
+    trace_id: str,
+    kind: Option<str>,
+    limit: u64,
+    cursor: Option<str>
+) -> TraceResponse needs { std.sys.Fs } {
+    trace_query(config, base, policy_in, session_in, target, current, TraceRequest {
+        trace_id: trace_id.clone(), limit, cursor: cursor.clone(), kind: kind.clone()
+    })
+}
+
+priv fn ids(items: Vec<TimelineItem>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(item.event_id.clone()) }
+    out
+}
+
+test "diagnostics are disabled by default and reject invalid bounds" {
+    let defaults = default_config()
+    assert !defaults.enabled
+    assert config_valid(defaults)
+    assert access_allowed(policy("north"), reader("north"), 1, 1)
+    let blocked = defaults
+    blocked.enabled = true
+    blocked.max_page_size = 0
+    assert !config_valid(blocked)
+    let too_wide = defaults
+    too_wide.enabled = true
+    too_wide.max_page_size = 101
+    assert !config_valid(too_wide)
+    let too_many = defaults
+    too_many.enabled = true
+    too_many.max_records = 0
+    assert !config_valid(too_many)
+    let tiny_token = defaults
+    tiny_token.enabled = true
+    tiny_token.max_cursor_len = 40
+    assert !config_valid(tiny_token)
+
+    provide { std.sys.MemFs } {
+        let disabled = timeline(defaults, "/diag", policy("north"), reader("north"),
+            1, 1, empty_filter(), 0, .None)
+        assert disabled.status == "unavailable"
+        assert disabled.items.is_empty() && !disabled.has_more && disabled.next_cursor.is_none()
+        let trace_disabled = trace(defaults, "/diag", policy("north"), reader("north"),
+            1, 1, "11111111111111111111111111111111", .None, 0, .None)
+        assert trace_disabled.status == "unavailable" && trace_disabled.tree.is_none()
+    }
+}
+
+test "diagnostics enforce permit, stale, foreign and tenant access" {
+    provide { std.sys.MemFs } {
+        let base = "/diag"
+        let trace1 = traceparent("11111111111111111111111111111111", "aaaaaaaaaaaaaaaa")
+        seed_events(base, 1, [
+            event_line(1, "2026-12-26T12:00:01Z", .Some(trace1.clone()), "ok", 1),
+            event_line(1, "2026-12-26T12:00:03Z", .Some(trace1), "not_found", 1)
+        ])
+        seed_audit(base, draft(1, 1, "work_order.transition", "work_order_1",
+            "committed", "2026-12-26T12:00:02Z", .None))
+        let config = enabled_config(20, 100)
+        let allowed = timeline(config, base, policy("north"), reader("north"),
+            1, 1, empty_filter(), 0, .None)
+        assert allowed.status == "ok"
+        assert allowed.items.len() == 3
+        assert ids(allowed.items) == ["event:1:1", "audit:1:1", "event:1:2"]
+
+        let denied_session = session("north", ["asset:read"])
+        let denied = timeline(config, base, policy("north"), denied_session,
+            1, 1, empty_filter(), 0, .None)
+        assert denied.status == "unavailable" && denied.items.is_empty()
+
+        let events_only = timeline(config, base, policy("north"),
+            session("north", ["diagnostics:read"]), 1, 1, empty_filter(), 0, .None)
+        assert events_only.status == "ok"
+        assert ids(events_only.items) == ["event:1:1", "event:1:2"]
+
+        let stale_session = reader("north")
+        stale_session.current_epoch = 2
+        let stale = timeline(config, base, policy("north"), stale_session,
+            1, 1, empty_filter(), 0, .None)
+        assert stale.status == "unavailable" && stale.items.is_empty()
+
+        let inactive = reader("north")
+        inactive.active = false
+        let inactive_reply = timeline(config, base, policy("north"), inactive,
+            1, 1, empty_filter(), 0, .None)
+        assert inactive_reply.status == "unavailable"
+
+        let foreign = reader("south")
+        let foreign_reply = timeline(config, base, policy("north"), foreign,
+            1, 1, empty_filter(), 0, .None)
+        assert foreign_reply.status == "unavailable"
+
+        let wrong_target = timeline(config, base, policy("north"), reader("north"),
+            2, 1, empty_filter(), 0, .None)
+        assert wrong_target.status == "unavailable" && wrong_target.items.is_empty()
+
+        let trace_allowed = trace(config, base, policy("north"), reader("north"),
+            1, 1, "11111111111111111111111111111111", .None, 0, .None)
+        assert trace_allowed.status == "ok" && trace_allowed.tree.is_some()
+        let trace_foreign = trace(config, base, policy("north"), reader("south"),
+            1, 1, "11111111111111111111111111111111", .None, 0, .None)
+        assert trace_foreign.status == "unavailable" && trace_foreign.tree.is_none()
+        let trace_stale = trace(config, base, policy("north"), stale_session,
+            1, 1, "11111111111111111111111111111111", .None, 0, .None)
+        assert trace_stale.status == "unavailable"
+    }
+}
+
+test "timeline pagination is ordered bounded and token protected" {
+    provide { std.sys.MemFs } {
+        let base = "/diag"
+        let t1 = "11111111111111111111111111111111"
+        let s1 = "aaaaaaaaaaaaaaaa"
+        seed_events(base, 1, [
+            event_line(1, "2026-12-26T12:00:03Z", .Some(traceparent(t1, s1)), "ok", 1),
+            event_line(1, "2026-12-26T12:00:01Z", .None, "not_found", 1),
+            event_line(1, "2026-12-26T12:00:02Z", .None, "denied", 1)
+        ])
+        seed_audit(base, draft(1, 1, "work_order.transition", "work_order_1",
+            "committed", "2026-12-26T12:00:02Z", .None))
+        seed_audit(base, draft(1, 1, "work_order.transition", "work_order_2",
+            "allowed", "2026-12-26T12:00:04Z", .None))
+        let config = enabled_config(2, 100)
+        let p = policy("north")
+        let s = reader("north")
+        let first = timeline(config, base, p, s, 1, 1, empty_filter(), 2, .None)
+        assert first.status == "ok" && first.has_more
+        assert ids(first.items) == ["event:1:2", "audit:1:1"]
+        let first_cursor = first.next_cursor ?? return
+        assert first_cursor.len() <= config.max_cursor_len
+        let second = timeline(config, base, p, s, 1, 1, empty_filter(), 2,
+            .Some(first_cursor.clone()))
+        assert second.status == "ok" && second.has_more
+        assert ids(second.items) == ["event:1:3", "event:1:1"]
+        let second_cursor = second.next_cursor ?? return
+        assert second_cursor != first_cursor
+        let third = timeline(config, base, p, s, 1, 1, empty_filter(), 2,
+            .Some(second_cursor.clone()))
+        assert third.status == "ok" && !third.has_more && third.next_cursor.is_none()
+        assert ids(third.items) == ["audit:1:2"]
+
+        let mismatch = timeline(config, base, p, s, 1, 1, empty_filter(), 1,
+            .Some(first_cursor.clone()))
+        assert mismatch.status == "unavailable"
+        let tampered = "${first_cursor}0"
+        let tampered_reply = timeline(config, base, p, s, 1, 1, empty_filter(), 2,
+            .Some(tampered))
+        assert tampered_reply.status == "unavailable"
+        let oversized = "v1:0:2:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        let oversized_reply = timeline(config, base, p, s, 1, 1, empty_filter(), 2,
+            .Some(oversized))
+        assert oversized_reply.status == "unavailable"
+        let over_page = timeline(config, base, p, s, 1, 1, empty_filter(), 3, .None)
+        assert over_page.status == "unavailable"
+
+        // A token minted for tenant 1 does not work for tenant 2.
+        seed_events(base, 2, [event_line(2, "2026-12-26T12:00:01Z", .None, "ok", 2)])
+        let cross = timeline(config, base, policy("south"), reader("south"), 2, 2,
+            empty_filter(), 2, .Some(first_cursor))
+        assert cross.status == "unavailable"
+
+        let audits = timeline(config, base, p, s, 1, 1,
+            TimelineFilter { kind: .Some("audit"), code: .None, operation: .None,
+                trace_id: .None, since: .None, until: .None }, 0, .None)
+        assert ids(audits.items) == ["audit:1:1", "audit:1:2"]
+        let filtered = timeline(config, base, p, s, 1, 1,
+            TimelineFilter { kind: .Some("event"), code: .Some("denied"), operation: .None,
+                trace_id: .None, since: .Some("2026-12-26T12:00:00Z"),
+                until: .Some("2026-12-26T12:00:02Z") }, 0, .None)
+        assert ids(filtered.items) == ["event:1:3"]
+        let traced = timeline(config, base, p, s, 1, 1,
+            TimelineFilter { kind: .None, code: .None, operation: .None,
+                trace_id: .Some("11111111111111111111111111111111"),
+                since: .None, until: .None }, 0, .None)
+        assert ids(traced.items) == ["event:1:1"]
+    }
+}
+
+test "cross tenant queries cannot infer counts or existence" {
+    provide { std.sys.MemFs } {
+        let base = "/diag"
+        let north_trace = "11111111111111111111111111111111"
+        let south_trace = "22222222222222222222222222222222"
+        seed_events(base, 1, [
+            event_line(1, "2026-12-26T12:00:01Z",
+                .Some(traceparent(north_trace, "aaaaaaaaaaaaaaaa")), "ok", 1)
+        ])
+        seed_audit(base, draft(1, 1, "work_order.transition", "work_order_1",
+            "committed", "2026-12-26T12:00:02Z", .None))
+        seed_events(base, 2, [
+            event_line(2, "2026-12-26T12:00:01Z",
+                .Some(traceparent(south_trace, "bbbbbbbbbbbbbbbb")), "ok", 2),
+            event_line(2, "2026-12-26T12:00:03Z", .None, "denied", 2),
+            event_line(2, "2026-12-26T12:00:04Z", .None, "not_found", 2)
+        ])
+        seed_audit(base, draft(2, 2, "work_order.transition", "work_order_9",
+            "committed", "2026-12-26T12:00:05Z", .None))
+        let config = enabled_config(20, 100)
+
+        // Attempting another tenant's numeric scope is indistinguishable
+        // whether that tenant has many records or none.
+        let present = timeline(config, base, policy("north"), reader("north"),
+            2, 1, empty_filter(), 0, .None)
+        let absent = timeline(config, base, policy("north"), reader("north"),
+            99, 1, empty_filter(), 0, .None)
+        assert present.status == "unavailable" && absent.status == "unavailable"
+        assert std.json.encode(present) == std.json.encode(absent)
+
+        // Same-tenant output contains only that tenant's records and no count.
+        let own = timeline(config, base, policy("north"), reader("north"),
+            1, 1, empty_filter(), 0, .None)
+        let encoded = std.json.encode(own)
+        assert encoded.contains("event:1:1") && encoded.contains("audit:1:1")
+        assert !encoded.contains("event:2:") && !encoded.contains("audit:2:")
+        assert !encoded.contains("total") && !encoded.contains("count")
+        assert own.items.len() == 2
+
+        // Foreign trace IDs and unknown trace IDs look identical.
+        let foreign_trace = trace(config, base, policy("north"), reader("north"),
+            1, 1, south_trace, .None, 0, .None)
+        let missing_trace = trace(config, base, policy("north"), reader("north"),
+            1, 1, "99999999999999999999999999999999", .None, 0, .None)
+        assert foreign_trace.status == "ok" && foreign_trace.tree.is_none()
+        assert std.json.encode(foreign_trace) == std.json.encode(missing_trace)
+
+        // Filtering by a foreign trace also looks like an unknown trace.
+        let foreign_filter = timeline(config, base, policy("north"), reader("north"),
+            1, 1, TimelineFilter { kind: .None, code: .None, operation: .None,
+                trace_id: .Some(south_trace.clone()), since: .None, until: .None }, 0, .None)
+        let missing_filter = timeline(config, base, policy("north"), reader("north"),
+            1, 1, TimelineFilter { kind: .None, code: .None, operation: .None,
+                trace_id: .Some("99999999999999999999999999999999"), since: .None, until: .None },
+            0, .None)
+        assert foreign_filter.status == "ok" && foreign_filter.items.is_empty()
+        assert std.json.encode(foreign_filter) == std.json.encode(missing_filter)
+
+        let south = timeline(config, base, policy("south"), reader("south"),
+            2, 2, empty_filter(), 0, .None)
+        let south_encoded = std.json.encode(south)
+        assert south_encoded.contains("event:2:") && !south_encoded.contains("event:1:")
+        assert south.items.len() == 4
+    }
+}
+
+test "trace explorer links events and audit records deterministically" {
+    provide { std.sys.MemFs } {
+        let base = "/diag"
+        let t1 = "11111111111111111111111111111111"
+        let t2 = "22222222222222222222222222222222"
+        let s1 = "aaaaaaaaaaaaaaaa"
+        let s2 = "bbbbbbbbbbbbbbbb"
+        seed_events(base, 1, [
+            event_line(1, "2026-12-26T12:00:01Z", .Some(traceparent(t1, s1)), "ok", 1),
+            event_line(1, "2026-12-26T12:00:02Z", .Some(traceparent(t1, s2)), "not_found", 1),
+            event_line(1, "2026-12-26T12:00:05Z", .Some(traceparent(t1, s1)), "denied", 1),
+            event_line(1, "2026-12-26T11:59:59Z", .Some(traceparent(t2, s1)), "ok", 1)
+        ])
+        seed_audit(base, draft(1, 1, "work_order.transition", "work_order_1",
+            "committed", "2026-12-26T12:00:01Z", .Some(traceparent(t1, s1))))
+        seed_audit(base, draft(1, 1, "work_order.transition", "work_order_2",
+            "allowed", "2026-12-26T12:00:04Z", .Some(traceparent(t1, s2))))
+        let config = enabled_config(20, 100)
+        let p = policy("north")
+        let s = reader("north")
+        let first = trace(config, base, p, s, 1, 1, t1, .None, 1, .None)
+        assert first.status == "ok" && first.has_more
+        let tree = first.tree ?? return
+        assert tree.root_id == "trace:$t1" && tree.trace_id == t1
+        assert tree.spans.len() == 1
+        let span1 = tree.spans[0]
+        assert span1.node_id == "span:$t1:$s1"
+        assert span1.parent_id == "trace:$t1"
+        assert span1.records.len() == 3
+        assert span1.records[0].kind == "audit"
+        assert span1.records[0].event_id == "audit:1:1"
+        assert span1.records[1].event_id == "event:1:1"
+        assert span1.records[2].event_id == "event:1:3"
+        let cursor = first.next_cursor ?? return
+        let second = trace(config, base, p, s, 1, 1, t1, .None, 1, .Some(cursor))
+        assert second.status == "ok" && !second.has_more
+        let tree2 = second.tree ?? return
+        assert tree2.spans.len() == 1
+        let span2 = tree2.spans[0]
+        assert span2.span_id == s2 && span2.records.len() == 2
+        assert span2.records[0].event_id == "event:1:2"
+        assert span2.records[1].event_id == "audit:1:2"
+
+        let repeat = trace(config, base, p, s, 1, 1, t1, .None, 1, .None)
+        let repeat_again = trace(config, base, p, s, 1, 1, t1, .None, 1, .None)
+        assert std.json.encode(repeat) == std.json.encode(repeat_again)
+
+        let events_only = trace(config, base, p, s, 1, 1, t1, .Some("event"), 0, .None)
+        let events_tree = events_only.tree ?? return
+        assert events_tree.spans.len() == 2
+        assert events_tree.spans[0].records.len() == 2
+        let event_records = events_tree.spans[1].records
+        assert event_records.len() == 1 && event_records[0].kind == "event"
+
+        let audit_only = trace(config, base, p, s, 1, 1, t1, .Some("audit"), 0, .None)
+        let audit_tree = audit_only.tree ?? return
+        assert audit_tree.spans.len() == 2
+        assert audit_tree.spans[0].records.len() == 1
+        assert audit_tree.spans[0].records[0].kind == "audit"
+
+        let no_audit = trace(config, base, p,
+            session("north", ["diagnostics:read"]), 1, 1, t1, .None, 0, .None)
+        let no_audit_tree = no_audit.tree ?? return
+        assert no_audit_tree.spans[0].records.len() == 2
+        for record in no_audit_tree.spans[0].records {
+            assert record.kind == "event"
+        }
+
+        let other_trace = trace(config, base, p, s, 1, 1, t2, .None, 0, .None)
+        let other_tree = other_trace.tree ?? return
+        assert other_tree.spans.len() == 1 && other_tree.spans[0].span_id == s1
+        assert other_tree.spans[0].records.len() == 1
+        assert other_tree.spans[0].records[0].event_id == "event:1:4"
+    }
+}
+
+test "malformed logs tamper and marker payloads fail closed" {
+    provide { std.sys.MemFs } {
+        let base = "/diag"
+        let marker = "secret-marker-do-not-log"
+        seed_events(base, 1, [
+            event_line(1, "2026-12-26T12:00:01Z", .None, "ok", 1)
+        ])
+        seed_audit(base, draft(1, 1, "work_order.transition", "work_order_1",
+            "committed", "2026-12-26T12:00:02Z", .None))
+        let config = enabled_config(20, 100)
+        let p = policy("north")
+        let s = reader("north")
+
+        let invalid = timeline(config, base, p, s, 1, 1,
+            TimelineFilter { kind: .Some("invalid-code"), code: .None, operation: .None,
+                trace_id: .None, since: .None, until: .None }, 0, .None)
+        assert invalid.status == "unavailable"
+        let marker_filter = timeline(config, base, p, s, 1, 1,
+            TimelineFilter { kind: .Some(marker.clone()), code: .None, operation: .None,
+                trace_id: .None, since: .None, until: .None }, 0, .None)
+        assert marker_filter.status == "unavailable"
+        assert !std.json.encode(marker_filter).contains(marker)
+
+        // An extra payload field in the local event log is rejected as a whole.
+        let path = "/diag/events-tenant-1.jsonl"
+        let original = std.sys.Fs.read_text(path) ?? ""
+        let polluted_line = original.trim().replace("\"code\":\"ok\"",
+            "\"code\":\"ok\",\"payload\":\"$marker\"")
+        let polluted = "${polluted_line}\n"
+        std.sys.write_text(path, polluted)?
+        let rejected = timeline(config, base, p, s, 1, 1, empty_filter(), 0, .None)
+        assert rejected.status == "unavailable" && rejected.items.is_empty()
+        assert !std.json.encode(rejected).contains(marker)
+
+        // Truncated tail fails closed, and tampered audit evidence is not
+        // silently dropped or echoed.
+        std.sys.write_text(path, original.trim())?
+        let truncated = timeline(config, base, p, s, 1, 1, empty_filter(), 0, .None)
+        assert truncated.status == "unavailable"
+        std.sys.write_text(path, original)?
+        let audit_path = "/diag/audit-tenant-1.jsonl"
+        let audit_text = std.sys.Fs.read_text(audit_path) ?? ""
+        let tampered_text = audit_text.replace("\"outcome\":\"committed\"",
+            "\"outcome\":\"allowed\"")
+        std.sys.write_text(audit_path, "${tampered_text}${marker}")?
+        let tampered = timeline(config, base, p, s, 1, 1, empty_filter(), 0, .None)
+        assert tampered.status == "unavailable"
+        assert !std.json.encode(tampered).contains(marker)
+
+        // Without audit:read the operational event path does not inspect or
+        // depend on the tampered audit file.
+        let operational = timeline(config, base, p,
+            session("north", ["diagnostics:read"]), 1, 1, empty_filter(), 0, .None)
+        assert operational.status == "ok" && operational.items.len() == 1
+    }
+}
+
+test "scan limits truncate predictably and encoded fields stay allowlisted" {
+    provide { std.sys.MemFs } {
+        let base = "/diag"
+        seed_events(base, 1, [
+            event_line(1, "2026-12-26T12:00:01Z", .None, "ok", 1),
+            event_line(1, "2026-12-26T12:00:02Z", .None, "ok", 1),
+            event_line(1, "2026-12-26T12:00:03Z", .None, "ok", 1)
+        ])
+        let config = enabled_config(2, 2)
+        let p = policy("north")
+        let s = reader("north")
+        let limited = timeline(config, base, p, s, 1, 1, empty_filter(), 2, .None)
+        assert limited.status == "ok" && limited.truncated
+        assert limited.items.len() == 2 && !limited.has_more
+        assert limited.next_cursor.is_none()
+        let encoded = std.json.encode(limited)
+        assert encoded.contains("event:1:1") && encoded.contains("event:1:2")
+        assert !encoded.contains("event:1:3")
+        for forbidden in ["payload", "credential", "authorization", "raw_body"] {
+            assert !encoded.contains(forbidden)
+        }
+
+        let trace_limited = trace(config, base, p, s, 1, 1,
+            "11111111111111111111111111111111", .None, 0, .None)
+        assert trace_limited.status == "ok" && trace_limited.tree.is_none()
+        assert trace_limited.truncated
+    }
+}
