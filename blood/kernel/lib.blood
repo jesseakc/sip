@@ -8,6 +8,13 @@ pub struct Session {
     pub epoch: u64
     pub current_epoch: u64
     pub permissions: Vec<str>
+    // Defaulted host-owned fields keep older synthetic literals source
+    // compatible while letting the kernel reject unverified states too.
+    pub membership_active: bool = true
+    pub revoked: bool = false
+    pub purpose: str = "access"
+    pub tenant_ref: u64 = 0
+    pub actor_ref: u64 = 0
 }
 
 pub struct Policy {
@@ -56,7 +63,9 @@ priv fn ambiguous(host: Host, i: u64) -> bool {
 }
 
 priv fn stale(policy: Policy, session: Session) -> bool {
-    !session.active || session.epoch != session.current_epoch ||
+    !session.active || !session.membership_active || session.revoked ||
+        session.purpose != "access" ||
+        session.epoch != session.current_epoch ||
         session.actor.trim().is_empty() || session.organization.trim().is_empty() ||
         session.organization != policy.organization
 }
@@ -119,6 +128,15 @@ priv fn includes(grants: Vec<str>, required: Vec<str>) -> bool {
     true
 }
 
+// Permission grants honor the Admin-only wildcard from sip-auth RBAC. Dependency
+// IDs still use exact includes() above, so "*" can never select a plugin ID.
+priv fn permits(grants: Vec<str>, required: Vec<str>) -> bool {
+    for key in required {
+        if !grants.contains(key) && !grants.contains("*") { return false }
+    }
+    true
+}
+
 // Least fixed point. Missing, disabled and cyclic dependencies never enter
 // the ready set. Recompute at invocation so cached discovery cannot grant access.
 priv fn ready(host: Host, policy: Policy, session: Session) -> Vec<str> {
@@ -129,7 +147,7 @@ priv fn ready(host: Host, policy: Policy, session: Session) -> Vec<str> {
     let candidates: Vec<u64> = []
     for i in 0..host.installed.len() {
         let d = host.installed[i].binding.expected
-        if valid(host, i) && policy.enabled.contains(d.id) && includes(session.permissions, d.permissions) {
+        if valid(host, i) && policy.enabled.contains(d.id) && permits(session.permissions, d.permissions) {
             candidates.push(i)
         }
     }
@@ -175,7 +193,7 @@ priv fn refusal(host: Host, policy: Policy, session: Session, capability: str) -
         !plugin_providers_ready(host, item) { return .DependencyDisabled }
     if !host.enabled.contains(expected.id) { return .DependencyDisabled }
     if !policy.enabled.contains(expected.id) { return .Denied }
-    if !includes(session.permissions, expected.permissions) { return .Denied }
+    if !permits(session.permissions, expected.permissions) { return .Denied }
     // The plugin itself is selected and permitted; a dependency or cycle blocks it.
     .DependencyDisabled
 }
@@ -283,4 +301,9 @@ pub fn health(host: Host) -> HealthReport {
         providers,
         plugins
     }
+// Explicit direct-call entry point for adapters that already know a capability
+// name without discovery. It deliberately repeats the same policy, dependency
+// and session checks as dispatch; no transport gets a shortcut.
+pub fn invoke_direct(host: Host, policy: Policy, session: Session, capability: str, key: str) -> Reply {
+    invoke(host, policy, session, capability, key)
 }

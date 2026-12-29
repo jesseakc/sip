@@ -1,0 +1,105 @@
+namespace kernel
+
+// Host-owned result cache for read paths. A cached entry is never an
+// authorization decision: every request recomputes readiness from the current
+// session/policy and only then consults the cache. Entries are scoped to the
+// trusted tenant, actor, session epoch and references.
+
+priv struct CacheEntry {
+    organization: str
+    actor: str
+    epoch: u64
+    current_epoch: u64
+    tenant_ref: u64
+    actor_ref: u64
+    capability: str
+    key_text: str
+    present: bool
+    data: str
+}
+
+pub struct ResultCache {
+    entries: Vec<CacheEntry>
+}
+
+pub fn ResultCache.new() -> ResultCache {
+    ResultCache { entries: [] }
+}
+
+pub fn ResultCache.len(c: ResultCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn ResultCache.clear(mut c: ResultCache) {
+    c.entries.clear()
+}
+
+priv fn cache_index(c: ResultCache, session: Session, capability: str, key: str) -> Option<u64> {
+    for i in 0..c.entries.len() {
+        let e = c.entries[i]
+        if e.organization == session.organization && e.actor == session.actor &&
+            e.epoch == session.epoch && e.current_epoch == session.current_epoch &&
+            e.tenant_ref == session.tenant_ref && e.actor_ref == session.actor_ref &&
+            e.capability == capability && e.key_text == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn invoke_cached_detailed(
+    mut cache: ResultCache, host: Host, policy: Policy,
+    session: Session, capability: str, key: str
+) -> Reply {
+    let ids = ready(host, policy, session)
+    let target: Option<u64> = .None
+    for i in 0..host.installed.len() {
+        let d = host.installed[i].binding.expected
+        if ids.contains(d.id) && d.capabilities.contains(capability) {
+            target = .Some(i)
+            break
+        }
+    }
+    let .Some(index) = target else {
+        return Reply { outcome: refusal(host, policy, session, capability), data: .None }
+    }
+    let hit = cache_index(cache, session, capability, key)
+    if hit.is_some() {
+        let .Some(i) = hit else { return Reply { outcome: .Unavailable, data: .None } }
+        let entry = cache.entries[i]
+        if entry.present {
+            return Reply { outcome: .Found, data: .Some(entry.data.clone()) }
+        }
+        return Reply { outcome: .Missing, data: .None }
+    }
+    let item = host.installed[index]
+    let lookup = item.binding.lookup
+    let data = lookup(session.organization, key)
+    let present = data.is_some()
+    let stored = match data {
+        .Some(value) => value.clone(),
+        .None => ""
+    }
+    let outcome: Outcome = if present { .Found } else { .Missing }
+    cache.entries.push(CacheEntry {
+        organization: session.organization.clone(),
+        actor: session.actor.clone(),
+        epoch: session.epoch,
+        current_epoch: session.current_epoch,
+        tenant_ref: session.tenant_ref,
+        actor_ref: session.actor_ref,
+        capability: capability.clone(),
+        key_text: key.clone(),
+        present,
+        data: stored
+    })
+    Reply { outcome, data: data.clone() }
+}
+
+pub fn invoke_cached(
+    mut cache: ResultCache, host: Host, policy: Policy,
+    session: Session, capability: str, key: str
+) -> Reply {
+    let detailed = invoke_cached_detailed(mut cache, host, policy, session, capability, key)
+    Reply { outcome: public_outcome(detailed.outcome), data: detailed.data }
+}

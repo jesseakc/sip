@@ -19,11 +19,11 @@ flowchart TD
     I --> J["Record or not found"]
 ```
 
-The [app](../blood/app/main.blood) chooses linked handlers and supplies fixture permissions. The [TOML reader](../blood/manifest/parse.blood) projects eight fields. The [kernel](../blood/kernel/lib.blood) checks the session, tenant policy, compiled descriptor, health flag, permissions and dependencies. Health is a fixture value. No external probe runs.
+The [app](../blood/app/main.blood) chooses linked handlers, composes the replaceable local [identity adapter](../blood/identity/lib.blood) and supplies synthetic data. The [TOML reader](../blood/manifest/parse.blood) projects eight fields. The [kernel](../blood/kernel/lib.blood) checks the session, tenant policy, compiled descriptor, health flag, permissions and dependencies; it does not import the concrete identity provider. Health is a fixture value. No external probe runs.
 
-For example, `sip-work-orders` depends on `sip-assets` by ID. Withholding `asset:read` removes both lookups. Withholding only `work_order:read` leaves the asset lookup available. A caller cannot reuse an earlier discovery result to bypass an updated policy. [Host tests](../blood/app/host_tests.blood) exercise these cases.
+For example, `sip-work-orders` depends on `sip-assets` by ID. Withholding `asset:read` removes both lookups. Withholding only `work_order:read` leaves the asset lookup available. A caller cannot reuse an earlier discovery result to bypass an updated policy. [Host tests](../blood/app/host_tests.blood) exercise these cases. The [identity guide](../blood/IDENTITY.md) and [identity tests](../blood/identity/identity_tests.blood) cover active/stale/inactive accounts and memberships, RBAC roles, epochs, token purpose, logout/revocation and origin/proxy/bootstrap boundaries across dispatch, direct, cached and background-job paths; the `access TOKEN CAPABILITY KEY` CLI derives tenant/actor references from the verified session rather than a caller fixture.
 
-A successful lookup returns a minimal JSON projection. The CLI writes a separate diagnostic event for each lookup, including rejected ones. Persistent state, network authentication, cross-process traces and storage providers remain [planned work](../blood/ROADMAP.md).
+A successful lookup returns a minimal JSON projection. The CLI writes a separate diagnostic event for each lookup, including rejected ones. Persistent state, production network authentication, PostgreSQL RLS, cross-process traces and production storage providers remain [planned work](../blood/ROADMAP.md).
 
 ## Web application architecture
 

@@ -457,6 +457,47 @@ in the CLI are deterministic synthetic adapters; secrets resolve once at
 start-up so rotation needs a restart; listener/TLS settings are tracked only as
 restart requirements. No stored data or SQL migrations change.
 
+## 28 December 2026 · Identity, session and tenant boundaries
+
+Added the replaceable local [identity adapter](identity/lib.blood), composing
+with `kernel.Session`/`kernel.Policy` without kernel imports of concrete identity
+state. It verifies active accounts and memberships, the six-role RBAC matrix
+from `sip-auth` (Admin-only wildcard), session epochs, access/refresh token
+purpose, logout/revocation, restricted origins, trusted-proxy/HTTPS assumptions
+and single-use bootstrap configuration. Denials use stable internal reasons and
+one public `unavailable` code.
+
+Extended `kernel.Session` with defense-in-depth membership/revocation/purpose and
+trusted-reference fields, added wildcard-aware permission checks, an explicit
+direct entry point and a tenant/actor/epoch-scoped `ResultCache` consulted only
+after fresh readiness checks. Every guarded path (dispatch, direct, cached,
+background job) re-resolves identity state and selects the tenant policy from
+the verified session organization. The CLI adds `access TOKEN CAPABILITY KEY`
+and `identity-demo`; existing fixture commands remain compatible.
+
+### What we tested
+
+From `blood/`:
+
+```sh
+./verify.sh
+./out/sip identity-demo
+./out/sip access north-admin-access sip_assets_get A1
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 66 passed, including 13 identity tests: active/stale/inactive/wrong-purpose/foreign/wrong-role/logout/epoch-bump/revocation, all four access paths with trap zero-handler proof, tenant-scoped cache/no leakage, role changes, origin/proxy/bootstrap boundaries, duplicate-record/missing-policy denial |
+| [Contract tests](tests/contracts.py) | 20 passed, including `access` token-derived tenant/actor events, public refusal redaction and `identity-demo` path matrix |
+| `blood build app.main -o out/sip` | succeeded |
+
+Limitations: synthetic in-memory accounts/tokens only; no cryptographic JWT
+verification, password hashing, OIDC/Entra, refresh rotation/replay detection,
+HTTP/CORS middleware, PostgreSQL adapter, transaction-local RLS or staging
+deployment proof. Existing legacy `list`/`get` fixture selection remains
+synthetic and is not an authentication path.
+
 ## 26 December 2026 · OBS-005 durable security audit
 
 Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable
