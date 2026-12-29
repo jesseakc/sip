@@ -1,0 +1,437 @@
+namespace storage
+
+priv fn north() -> TenantContext {
+    TenantContext { tenant_ref: 1, organization: "north" }
+}
+
+priv fn south() -> TenantContext {
+    TenantContext { tenant_ref: 2, organization: "south" }
+}
+
+priv fn failed<T: ?Discard>(result: Result<T, StoreError>, code: StoreError) -> bool {
+    match result {
+        .Err(error) => error == code,
+        .Ok(_) => false
+    }
+}
+
+priv fn repeat_text(part: str, count: u64) -> str {
+    let out: str = ""
+    for i in 0..count {
+        out.push(part)
+    }
+    out
+}
+
+priv fn migration(version: u64, name: str, statement: str) -> Migration {
+    Migration { version, name: name.clone(), statement: statement.clone() }
+}
+
+test "tenant isolation, missing tenant denial, mismatch denial and shared store separation" {
+    provide { std.sys.MemFs } {
+        let base = "/store"
+        let created = put(base, north(), "items", "shared", "{\"owner\":\"north\"}", 0)?
+        assert created.version == 1 && created.tenant_ref == 1
+        let foreign = put(base, south(), "items", "shared", "{\"owner\":\"south\"}", 0)?
+        assert foreign.tenant_ref == 2
+
+        let north_loaded = get(base, north(), "items", "shared")?
+        let .Some(north_row) = north_loaded else { assert false; return }
+        assert north_row.value == "{\"owner\":\"north\"}" && north_row.tenant_ref == 1
+        let south_loaded = get(base, south(), "items", "shared")?
+        let .Some(south_row) = south_loaded else { assert false; return }
+        assert south_row.value == "{\"owner\":\"south\"}" && south_row.tenant_ref == 2
+
+        let _ = put(base, north(), "items", "north-2", "\"n2\"", 0)?
+        let _ = put(base, south(), "items", "south-2", "\"s2\"", 0)?
+        let north_scan = scan(base, north(), "items", "", 10)?
+        assert north_scan.len() == 2
+        for record in north_scan {
+            assert record.tenant_ref == 1
+            assert record.key != "south-2" && record.key != "shared-foreign"
+        }
+        let south_scan = scan(base, south(), "items", "", 10)?
+        assert south_scan.len() == 2
+        for record in south_scan {
+            assert record.tenant_ref == 2
+            assert record.key != "north-2"
+            assert !record.value.contains("north")
+        }
+
+        let missing = TenantContext { tenant_ref: 0, organization: "" }
+        let blank = TenantContext { tenant_ref: 1, organization: "   " }
+        assert failed(get(base, missing, "items", "shared"), .TenantRequired)
+        assert failed(get(base, blank, "items", "shared"), .TenantRequired)
+        assert failed(put(base, missing, "items", "x", "\"x\"", 0), .TenantRequired)
+        assert failed(delete(base, missing, "items", "shared", 1), .TenantRequired)
+        assert failed(scan(base, missing, "items", "", 10), .TenantRequired)
+        assert failed(transaction(base, missing, []), .TenantRequired)
+        assert failed(put(base, TenantContext { tenant_ref: 1, organization: "bad org" }, "items", "x", "\"x\"", 0), .InvalidTenant)
+
+        // Same tenant_ref with a different organization must not read or mutate
+        // the stored partition; the check fails closed like an RLS context error.
+        let wrong_org = TenantContext { tenant_ref: 1, organization: "south" }
+        assert failed(get(base, wrong_org, "items", "shared"), .TenantMismatch)
+        assert failed(put(base, wrong_org, "items", "x", "\"x\"", 0), .TenantMismatch)
+        assert failed(delete(base, wrong_org, "items", "shared", 1), .TenantMismatch)
+        assert failed(scan(base, wrong_org, "items", "", 10), .TenantMismatch)
+
+        let still = get(base, north(), "items", "shared")?
+        let .Some(row) = still else { assert false; return }
+        assert row.value == "{\"owner\":\"north\"}" && row.version == 1
+        let ghost = get(base, north(), "items", "x")?
+        assert ghost.is_none()
+    }
+}
+
+test "transaction rolls back all operations on conflict or validation error" {
+    provide { std.sys.MemFs } {
+        let base = "/tx"
+        let first = put(base, north(), "orders", "a", "{\"status\":\"new\"}", 0)?
+        assert first.version == 1
+
+        let conflicted = transaction(base, north(), [
+            TxOp.Put { collection: "orders", key: "b", value: "\"b\"", expected_version: 0 },
+            TxOp.Put { collection: "orders", key: "a", value: "\"stale\"", expected_version: 0 }
+        ])
+        assert failed(conflicted, .VersionConflict)
+        assert get(base, north(), "orders", "b")?.is_none()
+        let kept = get(base, north(), "orders", "a")?
+        let .Some(kept_row) = kept else { assert false; return }
+        assert kept_row.value == "{\"status\":\"new\"}" && kept_row.version == 1
+
+        let invalid_key_tx = transaction(base, north(), [
+            TxOp.Put { collection: "orders", key: "c", value: "\"c\"", expected_version: 0 },
+            TxOp.Put { collection: "orders", key: "bad key", value: "\"bad\"", expected_version: 0 }
+        ])
+        assert failed(invalid_key_tx, .InvalidKey)
+        assert get(base, north(), "orders", "c")?.is_none()
+
+        let missing_delete_tx = transaction(base, north(), [
+            TxOp.Put { collection: "orders", key: "d", value: "\"d\"", expected_version: 0 },
+            TxOp.Delete { collection: "orders", key: "missing", expected_version: 1 }
+        ])
+        assert failed(missing_delete_tx, .NotFound)
+        assert get(base, north(), "orders", "d")?.is_none()
+
+        // Sequential operations in one transaction see earlier in-memory writes.
+        let committed = transaction(base, north(), [
+            TxOp.Put { collection: "orders", key: "c", value: "\"first\"", expected_version: 0 },
+            TxOp.Put { collection: "orders", key: "c", value: "\"second\"", expected_version: 1 },
+            TxOp.Put { collection: "orders", key: "d", value: "\"d\"", expected_version: 0 }
+        ])?
+        assert committed.applied == 3 && committed.records.len() == 3 && committed.revision == 2
+        let updated = get(base, north(), "orders", "c")?
+        let .Some(c_row) = updated else { assert false; return }
+        assert c_row.value == "\"second\"" && c_row.version == 2
+
+        // A later failing delete rolls back the earlier delete in the same batch.
+        let failed_delete = transaction(base, north(), [
+            TxOp.Delete { collection: "orders", key: "c", expected_version: 2 },
+            TxOp.Delete { collection: "orders", key: "missing", expected_version: 1 }
+        ])
+        assert failed(failed_delete, .NotFound)
+        let c_again = get(base, north(), "orders", "c")?
+        let .Some(c_row2) = c_again else { assert false; return }
+        assert c_row2.value == "\"second\"" && c_row2.version == 2
+    }
+}
+
+test "optimistic record versions reject stale updates and deletes without mutation" {
+    provide { std.sys.MemFs } {
+        let base = "/concurrency"
+        let v1 = put(base, north(), "items", "a", "\"one\"", 0)?
+        assert v1.version == 1
+        let v2 = put(base, north(), "items", "a", "\"two\"", 1)?
+        assert v2.version == 2
+        assert failed(put(base, north(), "items", "a", "\"stale\"", 1), .VersionConflict)
+        assert failed(put(base, north(), "items", "a", "\"duplicate-create\"", 0), .VersionConflict)
+        let current = get(base, north(), "items", "a")?
+        let .Some(row) = current else { assert false; return }
+        assert row.value == "\"two\"" && row.version == 2
+
+        assert failed(put(base, north(), "items", "missing", "\"x\"", 4), .VersionConflict)
+        assert get(base, north(), "items", "missing")?.is_none()
+        assert failed(delete(base, north(), "items", "a", 1), .VersionConflict)
+        assert failed(delete(base, north(), "items", "a", 0), .VersionConflict)
+        assert failed(delete(base, north(), "items", "missing", 1), .NotFound)
+        let after_conflicts = get(base, north(), "items", "a")?
+        let .Some(expected) = after_conflicts else { assert false; return }
+        assert expected.value == "\"two\"" && expected.version == 2
+
+        let deleted = delete(base, north(), "items", "a", 2)
+        match deleted {
+            .Ok(()) => (),
+            .Err(_) => assert false
+        }
+        assert get(base, north(), "items", "a")?.is_none()
+        let recreated = put(base, north(), "items", "a", "\"three\"", 0)?
+        assert recreated.version == 1
+    }
+}
+
+test "durable local adapter survives reload and serializes deterministic JSON" {
+    provide { std.sys.MemFs } {
+        let base = "/durable"
+        let first = put(base, north(), "assets", "a2", "{ \"z\": 1, \"a\": [ 2, 1 ] }", 0)?
+        assert first.value == "{\"a\":[2,1],\"z\":1}"
+        let second = put(base, north(), "assets", "a1", "\"v1\"", 0)?
+        assert second.version == 1
+        let registry: Vec<Migration> = [
+            migration(1, "create_assets", "create table assets"),
+            migration(2, "index_assets", "create index assets_tenant")
+        ]
+        let report = migrate(base, registry)?
+        assert report.newly_applied == 2
+
+        // The adapter keeps no mutable cache: every call reloads from the durable file.
+        let loaded = get(base, north(), "assets", "a2")?
+        let .Some(row) = loaded else { assert false; return }
+        assert row.value == first.value && row.version == 1
+        let rows = scan(base, north(), "assets", "", 10)?
+        assert rows.len() == 2 && rows[0].key == "a1" && rows[1].key == "a2"
+        let applied = applied_migrations(base)?
+        assert applied.len() == 2
+        let rerun = migrate(base, registry)?
+        assert rerun.newly_applied == 0 && rerun.applied.len() == 2
+
+        // Insertion order and whitespace do not change persisted bytes.
+        let base2 = "/durable-other"
+        let _ = put(base2, north(), "assets", "a1", "\"v1\"", 0)?
+        let _ = put(base2, north(), "assets", "a2", "{\"z\":1,\"a\":[2,1]}", 0)?
+        let text1 = std.sys.Fs.read_text(tenant_path(base, 1))?
+        let text2 = std.sys.Fs.read_text(tenant_path(base2, 1))?
+        assert text1 == text2
+        assert text1.len() <= MAX_TENANT_FILE_BYTES
+    }
+}
+
+test "durable system-file backing persists across a fresh store call" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sip-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.join(temp, "store")?
+        let made = put(base, north(), "items", "persisted", "{\"ok\":true}", 0)?
+        assert made.version == 1
+        let registry: Vec<Migration> = [migration(1, "create_items", "create table items")]
+        let report = migrate(base, registry)?
+        assert report.newly_applied == 1
+        let loaded = get(base, north(), "items", "persisted")?
+        let .Some(row) = loaded else { assert false; return }
+        assert row.value == "{\"ok\":true}" && row.tenant_ref == 1
+        let on_disk = std.sys.Fs.read_text(tenant_path(base, 1))?
+        assert on_disk.contains("\"revision\":1")
+        assert on_disk.contains("\"checksum\":\"")
+    }
+}
+
+test "corrupt and tampered store documents fail closed without overwriting evidence" {
+    provide { std.sys.MemFs } {
+        let base = "/corrupt"
+        let _ = put(base, north(), "items", "a", "\"ok\"", 0)?
+        let path = tenant_path(base, 1)
+        let original = std.sys.Fs.read_text(path)?
+
+        std.sys.write_text(path, "{broken")?
+        assert failed(get(base, north(), "items", "a"), .CorruptStore)
+        assert failed(put(base, north(), "items", "b", "\"b\"", 0), .CorruptStore)
+        assert failed(scan(base, north(), "items", "", 10), .CorruptStore)
+        let preserved = std.sys.Fs.read_text(path)?
+        assert preserved == "{broken"
+
+        std.sys.write_text(path, original)?
+        let tampered = original.replace("\"revision\":1", "\"revision\":9")
+        std.sys.write_text(path, tampered)?
+        assert failed(get(base, north(), "items", "a"), .CorruptStore)
+
+        std.sys.write_text(path, original)?
+        let future = original.replace("\"schema_version\":1", "\"schema_version\":2")
+        std.sys.write_text(path, future)?
+        assert failed(get(base, north(), "items", "a"), .UnsupportedSchema)
+
+        std.sys.write_text(path, original)?
+        let _ = migrate(base, [migration(1, "m1", "select 1")])?
+        let meta = meta_path(base)
+        let meta_original = std.sys.Fs.read_text(meta)?
+        std.sys.write_text(meta, "{\"schema_version\":1}")?
+        assert failed(applied_migrations(base), .CorruptStore)
+        assert failed(get(base, north(), "items", "a"), .CorruptStore)
+        // A rejected migration leaves the existing metadata untouched.
+        std.sys.write_text(meta, meta_original)?
+        assert applied_migrations(base)?.len() == 1
+    }
+}
+
+test "migration registry enforces ordered versions, uniqueness, checksums and checksum drift" {
+    provide { std.sys.MemFs } {
+        let base = "/migrations"
+        let m1 = migration(1, "create_orders", "create table orders")
+        let m2 = migration(2, "index_orders", "create index orders_tenant")
+        let m3 = migration(3, "add_status", "alter table orders add status")
+
+        match validate_migrations([m1.clone(), m2.clone(), m3.clone()]) {
+            .Ok(()) => (),
+            .Err(_) => assert false
+        }
+        assert failed(validate_migrations([m1.clone(), m3.clone()]), .MigrationGap)
+        assert failed(validate_migrations([m2.clone(), m3.clone()]), .MigrationGap)
+        assert failed(validate_migrations([m1.clone(), m1.clone()]), .MigrationDuplicate)
+        let duplicate_name_1 = migration(1, "same", "a")
+        let duplicate_name_2 = migration(2, "same", "b")
+        assert failed(validate_migrations([duplicate_name_1, duplicate_name_2]), .MigrationDuplicate)
+        assert failed(validate_migrations([Migration { version: 1, name: "bad name", statement: "a" }]), .InvalidMigration)
+        assert failed(validate_migrations([Migration { version: 1, name: "empty", statement: "" }]), .InvalidMigration)
+
+        // Rejected registries do not create or change metadata.
+        assert failed(migrate(base, [m1.clone(), m3.clone()]), .MigrationGap)
+        let none = applied_migrations(base)?
+        assert none.len() == 0
+
+        let _ = put(base, north(), "orders", "o1", "{\"status\":\"new\"}", 0)?
+        let first = migrate(base, [m1.clone(), m2.clone()])?
+        assert first.newly_applied == 2 && first.applied.len() == 2
+        assert first.applied[0].version == 1
+        assert first.applied[0].checksum == migration_checksum(m1)
+        assert first.applied[0].checksum.len() == 64
+        let second = migrate(base, [m1.clone(), m2.clone()])?
+        assert second.newly_applied == 0 && second.applied.len() == 2
+        let third = migrate(base, [m1.clone(), m2.clone(), m3.clone()])?
+        assert third.newly_applied == 1 && third.applied.len() == 3
+        // Migrations are metadata-only here and never drop tenant records.
+        let order = get(base, north(), "orders", "o1")?
+        let .Some(order_row) = order else { assert false; return }
+        assert order_row.value == "{\"status\":\"new\"}"
+
+        let meta_before = std.sys.Fs.read_text(meta_path(base))?
+        let drifted2 = migration(2, "index_orders", "create index changed")
+        assert failed(migrate(base, [m1.clone(), drifted2, m3.clone()]), .MigrationChecksumMismatch)
+        let renamed1 = migration(1, "renamed_orders", "create table orders")
+        assert failed(migrate(base, [renamed1, m2.clone(), m3.clone()]), .MigrationChecksumMismatch)
+        // Removing an applied migration from the registry is also rejected.
+        assert failed(migrate(base, [m1.clone()]), .MigrationGap)
+        let meta_after = std.sys.Fs.read_text(meta_path(base))?
+        assert meta_before == meta_after
+        let listed = applied_migrations(base)?
+        assert listed.len() == 3 && listed[1].checksum == migration_checksum(m2)
+    }
+}
+
+test "keys, collections, values, queries and record totals stay bounded" {
+    provide { std.sys.MemFs } {
+        let base = "/bounds"
+        assert failed(put(base, north(), "", "k", "\"v\"", 0), .InvalidCollection)
+        assert failed(put(base, north(), "bad collection", "k", "\"v\"", 0), .InvalidCollection)
+        let long_collection = repeat_text("c", MAX_COLLECTION_BYTES + 1)
+        assert failed(put(base, north(), long_collection, "k", "\"v\"", 0), .BoundExceeded)
+        assert failed(put(base, north(), "items", "", "\"v\"", 0), .InvalidKey)
+        assert failed(put(base, north(), "items", "bad key", "\"v\"", 0), .InvalidKey)
+        let long_key = repeat_text("k", MAX_KEY_BYTES + 1)
+        assert failed(put(base, north(), "items", long_key, "\"v\"", 0), .BoundExceeded)
+        assert failed(put(base, north(), "items", "k", "not-json", 0), .InvalidValue)
+        assert failed(put(base, north(), "items", "k", "{\"a\":1,\"a\":2}", 0), .InvalidValue)
+        let body = repeat_text("a", MAX_VALUE_BYTES)
+        let huge_value = "\"${body}\""
+        assert failed(put(base, north(), "items", "k", huge_value, 0), .BoundExceeded)
+        assert get(base, north(), "items", "k")?.is_none()
+
+        assert failed(scan(base, north(), "items", "", 0), .InvalidQuery)
+        assert failed(scan(base, north(), "items", "", MAX_SCAN_LIMIT + 1), .InvalidQuery)
+        assert failed(scan(base, north(), "items", "bad prefix", 1), .InvalidKey)
+
+        let ops: Vec<TxOp> = []
+        for i in 0..MAX_RECORDS_PER_TENANT + 1 {
+            let key = "item-$i"
+            ops.push(TxOp.Put { collection: "bulk", key, value: "1", expected_version: 0 })
+        }
+        assert failed(transaction(base, north(), ops), .BoundExceeded)
+        let bulk = scan(base, north(), "bulk", "", 10)?
+        assert bulk.len() == 0
+
+        let _ = put(base, north(), "items", "a2", "2", 0)?
+        let _ = put(base, north(), "items", "b1", "3", 0)?
+        let _ = put(base, north(), "items", "a1", "1", 0)?
+        let _ = put(base, north(), "items", "a3", "4", 0)?
+        let limited = scan(base, north(), "items", "a", 2)?
+        assert limited.len() == 2 && limited[0].key == "a1" && limited[1].key == "a2"
+        let all = scan(base, north(), "items", "", 10)?
+        assert all.len() == 4
+        assert all[0].key == "a1" && all[1].key == "a2" && all[2].key == "a3" && all[3].key == "b1"
+    }
+}
+
+test "error codes are stable and error text carries no sensitive input" {
+    let errors: Vec<StoreError> = [
+        .TenantRequired, .TenantMismatch, .InvalidTenant, .InvalidKey,
+        .InvalidCollection, .InvalidValue, .InvalidQuery, .InvalidArgument,
+        .NotFound, .VersionConflict, .CorruptStore, .UnsupportedSchema,
+        .MigrationGap, .MigrationDuplicate, .MigrationOrder,
+        .MigrationChecksumMismatch, .InvalidMigration, .BoundExceeded,
+        .LockBusy, .IoFailure
+    ]
+    let codes: Vec<str> = []
+    for error in errors {
+        let code = error_code(error)
+        assert !code.is_empty()
+        assert !codes.contains(code)
+        codes.push(code)
+    }
+    assert error_code(.TenantRequired) == "tenant_required"
+    assert error_code(.TenantMismatch) == "tenant_mismatch"
+    assert error_code(.VersionConflict) == "version_conflict"
+    assert error_code(.CorruptStore) == "corrupt_store"
+    assert error_code(.MigrationChecksumMismatch) == "migration_checksum_mismatch"
+    assert error_code(.BoundExceeded) == "bound_exceeded"
+    assert error_code(.LockBusy) == "lock_busy"
+
+    provide { std.sys.MemFs } {
+        let base = "/errors"
+        let secret = "sentinel-secret-token-42"
+        let bad_key = put(base, north(), "items", "bad key $secret", "\"v\"", 0)
+        match bad_key {
+            .Err(error) => {
+                assert error == .InvalidKey
+                let code = error_code(error)
+                assert code == "invalid_key"
+                assert !code.contains(secret)
+            },
+            .Ok(_) => assert false
+        }
+        let oversized = repeat_text(secret, 3000)
+        let bad_value = put(base, north(), "items", "k", oversized, 0)
+        match bad_value {
+            .Err(error) => {
+                assert error == .BoundExceeded
+                let code = error_code(error)
+                assert code == "bound_exceeded"
+                assert !code.contains(secret)
+            },
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "single writer lock rejects a concurrent writer and releases afterwards" {
+    provide { std.sys.MemFs } {
+        let base = "/writer"
+        let _ = put(base, north(), "items", "a", "\"v\"", 0)?
+        let lock = write_lock_path(base)
+        let busy = std.sys.Fs.with_lock(lock, .Exclusive, || -> bool {
+            match put(base, north(), "items", "b", "\"b\"", 0) {
+                .Err(.LockBusy) => true,
+                _ => false
+            }
+        })?
+        assert busy
+        let after = put(base, north(), "items", "b", "\"b\"", 0)?
+        assert after.version == 1
+        let migration_busy = std.sys.Fs.with_lock(lock, .Exclusive, || -> bool {
+            match migrate(base, [migration(1, "m1", "select 1")]) {
+                .Err(.LockBusy) => true,
+                _ => false
+            }
+        })?
+        assert migration_busy
+        let report = migrate(base, [migration(1, "m1", "select 1")])?
+        assert report.newly_applied == 1
+    }
+}

@@ -1,0 +1,896 @@
+namespace storage
+
+// Provider-neutral, tenant-scoped transactional store contract plus a local
+// durable file-backed adapter. Every operation carries an explicit tenant
+// context and is denied fail-closed when the context is missing, malformed or
+// does not match the tenant partition on disk (the local equivalent of a
+// transaction-local organization filter plus row-level security).
+//
+// The local adapter stores one bounded, deterministic JSON document per tenant
+// under the store directory plus a checksummed migration metadata document.
+// Every write takes an exclusive writer lock, reloads the partition, applies
+// all operations in memory, validates concurrency expectations, then replaces
+// the file atomically with a durable fsync. A failed operation never writes.
+//
+// This adapter is a local single-writer reference. Production PostgreSQL/RLS
+// remains authoritative and must preserve the same contract and error codes.
+
+pub const SCHEMA_VERSION: u64 = 1
+pub const MAX_ORGANIZATION_BYTES: u64 = 128
+pub const MAX_COLLECTION_BYTES: u64 = 64
+pub const MAX_KEY_BYTES: u64 = 256
+pub const MAX_VALUE_BYTES: u64 = 65536
+pub const MAX_RECORDS_PER_TENANT: u64 = 1024
+pub const MAX_TENANT_FILE_BYTES: u64 = 2097152
+pub const MAX_META_BYTES: u64 = 262144
+pub const MAX_SCAN_LIMIT: u64 = 256
+pub const MAX_MIGRATION_NAME_BYTES: u64 = 128
+pub const MAX_MIGRATION_STATEMENT_BYTES: u64 = 8192
+pub const MAX_APPLIED_MIGRATIONS: u64 = 1024
+
+priv const META_FILE: str = "store-meta.json"
+priv const LOCK_FILE: str = ".storage.lock"
+
+// Stable, payload-free error codes. No variant carries a key, value, tenant
+// name, record or file contents, so error text can never disclose sensitive
+// input while callers still get deterministic programmatic outcomes.
+@derive(Copy, Eq, Show)
+pub enum StoreError {
+    TenantRequired,
+    TenantMismatch,
+    InvalidTenant,
+    InvalidKey,
+    InvalidCollection,
+    InvalidValue,
+    InvalidQuery,
+    InvalidArgument,
+    NotFound,
+    VersionConflict,
+    CorruptStore,
+    UnsupportedSchema,
+    MigrationGap,
+    MigrationDuplicate,
+    MigrationOrder,
+    MigrationChecksumMismatch,
+    InvalidMigration,
+    BoundExceeded,
+    LockBusy,
+    IoFailure
+}
+
+pub fn error_code(error: StoreError) -> str {
+    match error {
+        .TenantRequired => "tenant_required",
+        .TenantMismatch => "tenant_mismatch",
+        .InvalidTenant => "invalid_tenant",
+        .InvalidKey => "invalid_key",
+        .InvalidCollection => "invalid_collection",
+        .InvalidValue => "invalid_value",
+        .InvalidQuery => "invalid_query",
+        .InvalidArgument => "invalid_argument",
+        .NotFound => "not_found",
+        .VersionConflict => "version_conflict",
+        .CorruptStore => "corrupt_store",
+        .UnsupportedSchema => "unsupported_schema",
+        .MigrationGap => "migration_gap",
+        .MigrationDuplicate => "migration_duplicate",
+        .MigrationOrder => "migration_order",
+        .MigrationChecksumMismatch => "migration_checksum_mismatch",
+        .InvalidMigration => "invalid_migration",
+        .BoundExceeded => "bound_exceeded",
+        .LockBusy => "lock_busy",
+        .IoFailure => "io_failure"
+    }
+}
+
+// Host-constructed tenant context. Never derive tenant_ref or organization from
+// an untrusted payload at this boundary; the caller must pass the trusted
+// request context already resolved by identity/policy.
+@derive(Eq, std.Json)
+pub struct TenantContext {
+    pub tenant_ref: u64
+    pub organization: str
+}
+
+@derive(Eq, std.Json)
+pub struct StoredRecord {
+    pub tenant_ref: u64
+    pub collection: str
+    pub key: str
+    pub value: str
+    pub version: u64
+}
+
+@derive(Eq)
+pub enum TxOp {
+    Put { collection: str, key: str, value: str, expected_version: u64 },
+    Delete { collection: str, key: str, expected_version: u64 }
+}
+
+@derive(Eq, std.Json)
+pub struct CommitResult {
+    pub revision: u64
+    pub applied: u64
+    pub records: Vec<StoredRecord>
+}
+
+@derive(Eq, std.Json)
+pub struct Migration {
+    pub version: u64
+    pub name: str
+    pub statement: str
+}
+
+@derive(Eq, std.Json)
+pub struct AppliedMigration {
+    pub version: u64
+    pub name: str
+    pub checksum: str
+}
+
+@derive(Eq, std.Json)
+pub struct MigrationReport {
+    pub schema_version: u64
+    pub applied: Vec<AppliedMigration>
+    pub newly_applied: u64
+}
+
+// Internal durable document shapes. Field order is fixed and records are kept
+// sorted by (collection, key) so the same logical state always serializes to
+// the same bytes and checksum.
+@derive(Eq, std.Json)
+priv struct TenantPayload {
+    schema_version: u64
+    tenant_ref: u64
+    organization: str
+    revision: u64
+    records: Vec<StoredRecord>
+}
+
+@derive(Eq, std.Json)
+priv struct TenantFile {
+    schema_version: u64
+    tenant_ref: u64
+    organization: str
+    revision: u64
+    records: Vec<StoredRecord>
+    checksum: str
+}
+
+@derive(Eq, std.Json)
+priv struct MetaPayload {
+    schema_version: u64
+    applied: Vec<AppliedMigration>
+}
+
+@derive(Eq, std.Json)
+priv struct MetaFile {
+    schema_version: u64
+    applied: Vec<AppliedMigration>
+    checksum: str
+}
+
+@derive(Eq, std.Json)
+priv struct MigrationDigestInput {
+    version: u64
+    name: str
+    statement: str
+}
+
+pub fn tenant_context(tenant_ref: u64, organization: str) -> TenantContext {
+    TenantContext { tenant_ref, organization: organization.clone() }
+}
+
+pub fn meta_path(base_dir: str) -> str {
+    "$base_dir/$META_FILE"
+}
+
+pub fn tenant_path(base_dir: str, tenant_ref: u64) -> str {
+    "$base_dir/store-tenant-$tenant_ref.json"
+}
+
+priv fn write_lock_path(base_dir: str) -> str {
+    "$base_dir/$LOCK_FILE"
+}
+
+priv fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    std.enc.hex_32(digest)
+}
+
+priv fn compare_str(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less }
+    else if a.len() > b.len() { .Greater }
+    else { .Equal }
+}
+
+priv fn compare_record(a: StoredRecord, b: StoredRecord) -> Ordering {
+    let collection = compare_str(a.collection, b.collection)
+    if collection != .Equal { return collection }
+    compare_str(a.key, b.key)
+}
+
+priv fn ident_byte(b: u8, first: bool) -> bool {
+    let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    let digit = b >= 48 && b <= 57
+    if first { return letter || digit || b == 95 }
+    letter || digit || b == 95 || b == 45 || b == 46 || b == 58
+}
+
+priv fn check_label(value: str, max_len: u64, invalid: StoreError) -> Result<(), StoreError> {
+    if value.is_empty() { return .Err(invalid) }
+    if value.len() > max_len { return .Err(.BoundExceeded) }
+    for i in 0..value.len() {
+        if !ident_byte(value.byte(i), i == 0) { return .Err(invalid) }
+    }
+    .Ok(())
+}
+
+priv fn validate_tenant(tenant: TenantContext) -> Result<(), StoreError> {
+    if tenant.tenant_ref == 0 || tenant.organization.trim().is_empty() {
+        return .Err(.TenantRequired)
+    }
+    check_label(tenant.organization, MAX_ORGANIZATION_BYTES, .InvalidTenant)
+}
+
+priv fn validate_collection(collection: str) -> Result<(), StoreError> {
+    check_label(collection, MAX_COLLECTION_BYTES, .InvalidCollection)
+}
+
+priv fn validate_key(key: str) -> Result<(), StoreError> {
+    check_label(key, MAX_KEY_BYTES, .InvalidKey)
+}
+
+priv fn validate_prefix(prefix: str) -> Result<(), StoreError> {
+    if prefix.is_empty() { return .Ok(()) }
+    check_label(prefix, MAX_KEY_BYTES, .InvalidKey)
+}
+
+priv fn hex_digest_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+priv fn canonical_json(node: std.json.Value) -> Result<str, StoreError> {
+    match node {
+        .Null => .Ok("null"),
+        .Bool { value } => if value { .Ok("true") } else { .Ok("false") },
+        .Number { value } => .Ok(value.text.clone()),
+        .Str { value } => .Ok(std.json.encode(value)),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                let child = items[i]
+                let encoded = canonical_json(child)
+                let .Ok(text) = encoded else { return .Err(.InvalidValue) }
+                parts.push(text)
+            }
+            let body = std.text.join(parts, ",")
+            .Ok("[${body}]")
+        },
+        .Object { keys, values } => {
+            let sorted: Vec<str> = []
+            for i in 0..keys.len() {
+                sorted.push(keys[i].clone())
+            }
+            sorted.sort()
+            for i in 1..sorted.len() {
+                if sorted[i] == sorted[i - 1] { return .Err(.InvalidValue) }
+            }
+            let parts: Vec<str> = []
+            for key in sorted {
+                let key_json = std.json.encode(key)
+                for j in 0..keys.len() {
+                    if keys[j] == key {
+                        let child = values[j]
+                        let encoded = canonical_json(child)
+                        let .Ok(text) = encoded else { return .Err(.InvalidValue) }
+                        parts.push("${key_json}:${text}")
+                    }
+                }
+            }
+            let body = std.text.join(parts, ",")
+            .Ok("{${body}}")
+        }
+    }
+}
+
+// Parse and canonicalize a JSON document value: compact, object keys sorted
+// lexicographically, strings escaped by std.json, and bounded before and after
+// canonicalization. Non-JSON or duplicate-key input is rejected.
+pub fn canonical_value(raw: str) -> Result<str, StoreError> {
+    if raw.is_empty() { return .Err(.InvalidValue) }
+    if raw.len() > MAX_VALUE_BYTES { return .Err(.BoundExceeded) }
+    let decoded = try std.json.decode<std.json.Value>(raw)
+    let .Ok(value) = decoded else { return .Err(.InvalidValue) }
+    let encoded = canonical_json(value)
+    let .Ok(text) = encoded else { return .Err(.InvalidValue) }
+    if text.len() > MAX_VALUE_BYTES { return .Err(.BoundExceeded) }
+    .Ok(text)
+}
+
+priv fn tenant_checksum(payload: TenantPayload) -> str {
+    sha256_hex(std.json.encode(payload))
+}
+
+priv fn meta_checksum(payload: MetaPayload) -> str {
+    sha256_hex(std.json.encode(payload))
+}
+
+pub fn migration_checksum(migration: Migration) -> str {
+    let input = MigrationDigestInput {
+        version: migration.version,
+        name: migration.name.clone(),
+        statement: migration.statement.clone()
+    }
+    sha256_hex(std.json.encode(input))
+}
+
+pub fn validate_migrations(migrations: Vec<Migration>) -> Result<(), StoreError> {
+    let versions: Vec<u64> = []
+    let names: Vec<str> = []
+    let previous: u64 = 0
+    for migration in migrations {
+        if migration.version == 0 { return .Err(.InvalidMigration) }
+        if versions.contains(migration.version) { return .Err(.MigrationDuplicate) }
+        if previous == 0 {
+            if migration.version != 1 { return .Err(.MigrationGap) }
+        } else {
+            if migration.version < previous { return .Err(.MigrationOrder) }
+            if migration.version != previous + 1 { return .Err(.MigrationGap) }
+        }
+        let valid_name = check_label(migration.name, MAX_MIGRATION_NAME_BYTES, .InvalidMigration)
+        if valid_name is .Err(_) { return .Err(.InvalidMigration) }
+        if names.contains(migration.name) { return .Err(.MigrationDuplicate) }
+        if migration.statement.is_empty() || migration.statement.len() > MAX_MIGRATION_STATEMENT_BYTES {
+            return .Err(.InvalidMigration)
+        }
+        versions.push(migration.version)
+        names.push(migration.name.clone())
+        previous = migration.version
+    }
+    .Ok(())
+}
+
+priv fn path_exists(path: str) -> Result<bool, StoreError> needs { std.sys.Fs } {
+    let result = try std.sys.Fs.exists(path)
+    let .Ok(present) = result else { return .Err(.IoFailure) }
+    .Ok(present)
+}
+
+priv fn read_bounded_text(path: str, max_bytes: u64) -> Result<Option<str>, StoreError> needs { std.sys.Fs } {
+    let exists = path_exists(path)
+    let .Ok(present) = exists else { return .Err(.IoFailure) }
+    if !present { return .Ok(.None) }
+    let read = try std.sys.Fs.read_regular_bounded(path, max_bytes)
+    let .Ok(bytes) = read else { return .Err(.CorruptStore) }
+    let converted = try bytes.to_str()
+    let .Ok(text) = converted else { return .Err(.CorruptStore) }
+    .Ok(.Some(text))
+}
+
+priv fn validate_record_list(payload: TenantPayload) -> Result<(), StoreError> {
+    if payload.records.len() > MAX_RECORDS_PER_TENANT { return .Err(.BoundExceeded) }
+    for i in 0..payload.records.len() {
+        let record = payload.records[i]
+        if record.tenant_ref != payload.tenant_ref { return .Err(.CorruptStore) }
+        if !valid_collection(record.collection) || !valid_key(record.key) || record.version == 0 {
+            return .Err(.CorruptStore)
+        }
+        let canonical = canonical_value(record.value)
+        let .Ok(normalized) = canonical else { return .Err(.CorruptStore) }
+        if normalized != record.value { return .Err(.CorruptStore) }
+        if i > 0 {
+            let previous = payload.records[i - 1]
+            if compare_record(previous, record) != .Less { return .Err(.CorruptStore) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn valid_collection(collection: str) -> bool {
+    match validate_collection(collection) {
+        .Ok(()) => true,
+        .Err(_) => false
+    }
+}
+
+priv fn valid_key(key: str) -> bool {
+    match validate_key(key) {
+        .Ok(()) => true,
+        .Err(_) => false
+    }
+}
+
+priv fn load_meta_payload(base_dir: str) -> Result<Option<MetaPayload>, StoreError> needs { std.sys.Fs } {
+    let read = read_bounded_text(meta_path(base_dir), MAX_META_BYTES)
+    let text_opt = match read {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    let .Some(text) = text_opt else { return .Ok(.None) }
+    let decoded = try std.json.decode<MetaFile>(text)
+    let .Ok(file) = decoded else { return .Err(.CorruptStore) }
+    if file.schema_version != SCHEMA_VERSION { return .Err(.UnsupportedSchema) }
+    if file.applied.len() > MAX_APPLIED_MIGRATIONS { return .Err(.BoundExceeded) }
+    for i in 0..file.applied.len() {
+        let applied = file.applied[i]
+        if applied.version == 0 || !hex_digest_valid(applied.checksum) { return .Err(.CorruptStore) }
+        match check_label(applied.name, MAX_MIGRATION_NAME_BYTES, .InvalidMigration) {
+            .Ok(()) => (),
+            .Err(_) => return .Err(.CorruptStore)
+        }
+        if i > 0 {
+            let previous = file.applied[i - 1]
+            if applied.version <= previous.version { return .Err(.CorruptStore) }
+        }
+    }
+    let payload = MetaPayload {
+        schema_version: file.schema_version,
+        applied: file.applied.clone()
+    }
+    if meta_checksum(payload) != file.checksum { return .Err(.CorruptStore) }
+    .Ok(.Some(payload))
+}
+
+priv fn write_meta_payload(base_dir: str, payload: MetaPayload) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let checksum = meta_checksum(payload)
+    let file = MetaFile {
+        schema_version: payload.schema_version,
+        applied: payload.applied.clone(),
+        checksum
+    }
+    let text = std.json.encode(file)
+    if text.len() > MAX_META_BYTES { return .Err(.BoundExceeded) }
+    let written = try std.sys.Fs.write_durable(meta_path(base_dir), std.bytes.of_str(text), .Stable)
+    let .Ok(()) = written else { return .Err(.IoFailure) }
+    .Ok(())
+}
+
+priv fn empty_tenant_payload(tenant: TenantContext) -> TenantPayload {
+    TenantPayload {
+        schema_version: SCHEMA_VERSION,
+        tenant_ref: tenant.tenant_ref,
+        organization: tenant.organization.clone(),
+        revision: 0,
+        records: []
+    }
+}
+
+priv fn load_tenant_payload(base_dir: str, tenant: TenantContext) -> Result<TenantPayload, StoreError> needs { std.sys.Fs } {
+    let checked = validate_tenant(tenant)
+    match checked {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error)
+    }
+
+    // A corrupt migration document fails the whole store closed too.
+    let meta = load_meta_payload(base_dir)
+    match meta {
+        .Ok(_) => (),
+        .Err(error) => return .Err(error)
+    }
+
+    let read = read_bounded_text(tenant_path(base_dir, tenant.tenant_ref), MAX_TENANT_FILE_BYTES)
+    let text_opt = match read {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    let .Some(text) = text_opt else { return .Ok(empty_tenant_payload(tenant)) }
+    let decoded = try std.json.decode<TenantFile>(text)
+    let .Ok(file) = decoded else { return .Err(.CorruptStore) }
+    if file.schema_version != SCHEMA_VERSION { return .Err(.UnsupportedSchema) }
+    if file.tenant_ref != tenant.tenant_ref || file.organization != tenant.organization {
+        return .Err(.TenantMismatch)
+    }
+    let payload = TenantPayload {
+        schema_version: file.schema_version,
+        tenant_ref: file.tenant_ref,
+        organization: file.organization.clone(),
+        revision: file.revision,
+        records: file.records.clone()
+    }
+    let records_ok = validate_record_list(payload)
+    match records_ok {
+        .Ok(()) => (),
+        .Err(_) => return .Err(.CorruptStore)
+    }
+    if tenant_checksum(payload) != file.checksum { return .Err(.CorruptStore) }
+    .Ok(payload)
+}
+
+priv fn write_tenant_payload(base_dir: str, payload: TenantPayload) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let checksum = tenant_checksum(payload)
+    let file = TenantFile {
+        schema_version: payload.schema_version,
+        tenant_ref: payload.tenant_ref,
+        organization: payload.organization.clone(),
+        revision: payload.revision,
+        records: payload.records.clone(),
+        checksum
+    }
+    let text = std.json.encode(file)
+    if text.len() > MAX_TENANT_FILE_BYTES { return .Err(.BoundExceeded) }
+    let written = try std.sys.Fs.write_durable(
+        tenant_path(base_dir, payload.tenant_ref), std.bytes.of_str(text), .Stable
+    )
+    let .Ok(()) = written else { return .Err(.IoFailure) }
+    .Ok(())
+}
+
+priv fn find_record(records: Vec<StoredRecord>, collection: str, key: str) -> Option<u64> {
+    for i in 0..records.len() {
+        let record = records[i]
+        if record.collection == collection && record.key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn apply_ops_locked(base_dir: str, tenant: TenantContext, ops: Vec<TxOp>) -> Result<CommitResult, StoreError> needs { std.sys.Fs } {
+    let loaded = load_tenant_payload(base_dir, tenant)
+    let payload = match loaded {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    if ops.is_empty() {
+        return .Ok(CommitResult { revision: payload.revision, applied: 0, records: [] })
+    }
+    let touched: Vec<StoredRecord> = []
+    let applied: u64 = 0
+
+    for op in ops {
+        match op {
+            .Put { collection, key, value, expected_version } => {
+                let collection_ok = validate_collection(collection)
+                match collection_ok {
+                    .Ok(()) => (),
+                    .Err(error) => return .Err(error)
+                }
+                let key_ok = validate_key(key)
+                match key_ok {
+                    .Ok(()) => (),
+                    .Err(error) => return .Err(error)
+                }
+                let canonical = canonical_value(value)
+                let normalized = match canonical {
+                    .Ok(value) => value,
+                    .Err(error) => return .Err(error)
+                }
+
+                let found = find_record(payload.records, collection, key)
+                match found {
+                    .Some(index) => {
+                        if expected_version == 0 { return .Err(.VersionConflict) }
+                        let current = payload.records[index]
+                        if current.version != expected_version { return .Err(.VersionConflict) }
+                        if current.version == std.u64.MAX { return .Err(.BoundExceeded) }
+                        let updated = StoredRecord {
+                            tenant_ref: tenant.tenant_ref,
+                            collection: collection.clone(),
+                            key: key.clone(),
+                            value: normalized.clone(),
+                            version: current.version + 1
+                        }
+                        let next_version = updated.version
+                        let replaced = try payload.records.set(index, updated)
+                        let .Ok(()) = replaced else { return .Err(.CorruptStore) }
+                        touched.push(StoredRecord {
+                            tenant_ref: tenant.tenant_ref,
+                            collection: collection.clone(),
+                            key: key.clone(),
+                            value: normalized.clone(),
+                            version: next_version
+                        })
+                    },
+                    .None => {
+                        if expected_version != 0 { return .Err(.VersionConflict) }
+                        if payload.records.len() >= MAX_RECORDS_PER_TENANT { return .Err(.BoundExceeded) }
+                        let created = StoredRecord {
+                            tenant_ref: tenant.tenant_ref,
+                            collection: collection.clone(),
+                            key: key.clone(),
+                            value: normalized.clone(),
+                            version: 1
+                        }
+                        payload.records.push(StoredRecord {
+                            tenant_ref: tenant.tenant_ref,
+                            collection: collection.clone(),
+                            key: key.clone(),
+                            value: normalized.clone(),
+                            version: 1
+                        })
+                        touched.push(created)
+                    }
+                }
+                applied += 1
+            },
+            .Delete { collection, key, expected_version } => {
+                let collection_ok = validate_collection(collection)
+                match collection_ok {
+                    .Ok(()) => (),
+                    .Err(error) => return .Err(error)
+                }
+                let key_ok = validate_key(key)
+                match key_ok {
+                    .Ok(()) => (),
+                    .Err(error) => return .Err(error)
+                }
+                if expected_version == 0 { return .Err(.VersionConflict) }
+                let found = find_record(payload.records, collection, key)
+                let .Some(index) = found else { return .Err(.NotFound) }
+                let current = payload.records[index]
+                if current.version != expected_version { return .Err(.VersionConflict) }
+                let kept: Vec<StoredRecord> = []
+                for i in 0..payload.records.len() {
+                    if i != index { kept.push(payload.records[i].clone()) }
+                }
+                payload.records = kept
+                applied += 1
+            }
+        }
+    }
+
+    payload.records.sort_by { a, b => compare_record(a, b) }
+    payload.revision += 1
+    let wrote = write_tenant_payload(base_dir, payload)
+    let .Ok(()) = wrote else {
+        let .Err(error) = wrote else { return .Err(.IoFailure) }
+        return .Err(error)
+    }
+    .Ok(CommitResult {
+        revision: payload.revision,
+        applied,
+        records: touched
+    })
+}
+
+pub fn transaction(
+    base_dir: str,
+    tenant: TenantContext,
+    ops: Vec<TxOp>
+) -> Result<CommitResult, StoreError> needs { std.sys.Fs } {
+    if base_dir.is_empty() { return .Err(.InvalidArgument) }
+    let tenant_ok = validate_tenant(tenant)
+    match tenant_ok {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error)
+    }
+    let made = try std.sys.Fs.make_dir_all(base_dir)
+    let .Ok(()) = made else { return .Err(.IoFailure) }
+    let locked = try std.sys.Fs.with_lock(
+        write_lock_path(base_dir), .Exclusive,
+        || -> Result<CommitResult, StoreError> {
+            apply_ops_locked(base_dir, tenant, ops)
+        }
+    )
+    match locked {
+        .Ok(answer) => answer,
+        .Err(error) => {
+            if error.kind is .WouldBlock {
+                .Err(.LockBusy)
+            } else {
+                .Err(.IoFailure)
+            }
+        }
+    }
+}
+
+pub fn put(
+    base_dir: str,
+    tenant: TenantContext,
+    collection: str,
+    key: str,
+    value: str,
+    expected_version: u64
+) -> Result<StoredRecord, StoreError> needs { std.sys.Fs } {
+    let ops: Vec<TxOp> = [TxOp.Put {
+        collection: collection.clone(),
+        key: key.clone(),
+        value: value.clone(),
+        expected_version
+    }]
+    let result = transaction(base_dir, tenant, ops)
+    let .Ok(commit) = result else {
+        let .Err(error) = result else { return .Err(.IoFailure) }
+        return .Err(error)
+    }
+    .Ok(commit.records[0].clone())
+}
+
+pub fn delete(
+    base_dir: str,
+    tenant: TenantContext,
+    collection: str,
+    key: str,
+    expected_version: u64
+) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let ops: Vec<TxOp> = [TxOp.Delete {
+        collection: collection.clone(),
+        key: key.clone(),
+        expected_version
+    }]
+    let result = transaction(base_dir, tenant, ops)
+    match result {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(error)
+    }
+}
+
+pub fn get(
+    base_dir: str,
+    tenant: TenantContext,
+    collection: str,
+    key: str
+) -> Result<Option<StoredRecord>, StoreError> needs { std.sys.Fs } {
+    if base_dir.is_empty() { return .Err(.InvalidArgument) }
+    let tenant_ok = validate_tenant(tenant)
+    match tenant_ok {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error)
+    }
+    let collection_ok = validate_collection(collection)
+    match collection_ok {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error)
+    }
+    let key_ok = validate_key(key)
+    match key_ok {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error)
+    }
+    let loaded = load_tenant_payload(base_dir, tenant)
+    let .Ok(payload) = loaded else {
+        let .Err(error) = loaded else { return .Err(.CorruptStore) }
+        return .Err(error)
+    }
+    let found = find_record(payload.records, collection, key)
+    match found {
+        .Some(index) => .Ok(.Some(payload.records[index].clone())),
+        .None => .Ok(.None)
+    }
+}
+
+pub fn scan(
+    base_dir: str,
+    tenant: TenantContext,
+    collection: str,
+    prefix: str,
+    limit: u64
+) -> Result<Vec<StoredRecord>, StoreError> needs { std.sys.Fs } {
+    if base_dir.is_empty() { return .Err(.InvalidArgument) }
+    let tenant_ok = validate_tenant(tenant)
+    match tenant_ok {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error)
+    }
+    let collection_ok = validate_collection(collection)
+    match collection_ok {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error)
+    }
+    let prefix_ok = validate_prefix(prefix)
+    match prefix_ok {
+        .Ok(()) => (),
+        .Err(error) => return .Err(error)
+    }
+    if limit == 0 || limit > MAX_SCAN_LIMIT { return .Err(.InvalidQuery) }
+    let loaded = load_tenant_payload(base_dir, tenant)
+    let .Ok(payload) = loaded else {
+        let .Err(error) = loaded else { return .Err(.CorruptStore) }
+        return .Err(error)
+    }
+    let found: Vec<StoredRecord> = []
+    for i in 0..payload.records.len() {
+        if found.len() >= limit { break }
+        let record = payload.records[i]
+        if record.collection != collection { continue }
+        if !prefix.is_empty() && !record.key.starts_with(prefix) { continue }
+        found.push(record.clone())
+    }
+    .Ok(found)
+}
+
+pub fn applied_migrations(base_dir: str) -> Result<Vec<AppliedMigration>, StoreError> needs { std.sys.Fs } {
+    if base_dir.is_empty() { return .Err(.InvalidArgument) }
+    let loaded = load_meta_payload(base_dir)
+    let .Ok(maybe) = loaded else {
+        let .Err(error) = loaded else { return .Err(.CorruptStore) }
+        return .Err(error)
+    }
+    match maybe {
+        .Some(payload) => .Ok(payload.applied),
+        .None => .Ok([])
+    }
+}
+
+priv fn migrate_locked(base_dir: str, migrations: Vec<Migration>) -> Result<MigrationReport, StoreError> needs { std.sys.Fs } {
+    let loaded = load_meta_payload(base_dir)
+    let .Ok(maybe) = loaded else {
+        let .Err(error) = loaded else { return .Err(.CorruptStore) }
+        return .Err(error)
+    }
+    let applied: Vec<AppliedMigration> = match maybe {
+        .Some(payload) => payload.applied,
+        .None => []
+    }
+    if applied.len() > migrations.len() { return .Err(.MigrationGap) }
+    for i in 0..applied.len() {
+        let record = applied[i]
+        let migration = migrations[i]
+        if record.version != migration.version { return .Err(.MigrationGap) }
+        if record.name != migration.name { return .Err(.MigrationChecksumMismatch) }
+        if record.checksum != migration_checksum(migration) { return .Err(.MigrationChecksumMismatch) }
+    }
+    let before = applied.len()
+    let updated: Vec<AppliedMigration> = []
+    for i in 0..applied.len() {
+        let record = applied[i]
+        updated.push(AppliedMigration {
+            version: record.version,
+            name: record.name.clone(),
+            checksum: record.checksum.clone()
+        })
+    }
+    for i in before..migrations.len() {
+        let migration = migrations[i]
+        updated.push(AppliedMigration {
+            version: migration.version,
+            name: migration.name.clone(),
+            checksum: migration_checksum(migration)
+        })
+    }
+    let newly = migrations.len() - before
+    if newly > 0 {
+        let wrote = write_meta_payload(base_dir, MetaPayload {
+            schema_version: SCHEMA_VERSION,
+            applied: updated.clone()
+        })
+        let .Ok(()) = wrote else {
+            let .Err(error) = wrote else { return .Err(.IoFailure) }
+            return .Err(error)
+        }
+    }
+    .Ok(MigrationReport {
+        schema_version: SCHEMA_VERSION,
+        applied: updated,
+        newly_applied: newly
+    })
+}
+
+pub fn migrate(base_dir: str, migrations: Vec<Migration>) -> Result<MigrationReport, StoreError> needs { std.sys.Fs } {
+    if base_dir.is_empty() { return .Err(.InvalidArgument) }
+    let checked = validate_migrations(migrations)
+    let .Ok(()) = checked else {
+        let .Err(error) = checked else { return .Err(.InvalidMigration) }
+        return .Err(error)
+    }
+    let made = try std.sys.Fs.make_dir_all(base_dir)
+    let .Ok(()) = made else { return .Err(.IoFailure) }
+    let locked = try std.sys.Fs.with_lock(
+        write_lock_path(base_dir), .Exclusive,
+        || -> Result<MigrationReport, StoreError> {
+            migrate_locked(base_dir, migrations)
+        }
+    )
+    match locked {
+        .Ok(answer) => answer,
+        .Err(error) => {
+            if error.kind is .WouldBlock {
+                .Err(.LockBusy)
+            } else {
+                .Err(.IoFailure)
+            }
+        }
+    }
+}
