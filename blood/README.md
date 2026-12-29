@@ -84,7 +84,7 @@ Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/p
 | [plugins/locations](plugins/locations/lib.blood) | Synthetic location lookup with the API `data` envelope | sdk |
 | [plugins/parts](plugins/parts/lib.blood) | Synthetic part lookup with the API `data` envelope | sdk |
 | [plugins/orders](plugins/orders/lib.blood) | Synthetic order lookup, status encoding and transitions | sdk |
-| [app](app/main.blood) | Registration, files, clocks, trace IDs and fixture selection | All linked workspace packages |
+| [app](app/main.blood) | Registration, files, clocks, trace IDs, fixture selection and optional demo composition | All workspace packages |
 
 All four plugins declare `enabled_by_default = false`. The demo explicitly selects all four in the installation and tenant policies, and grants `asset:read`, `part:read` and `work_order:read`. The host checks that each parsed descriptor matches its compiled binding. Simply changing `false` to `true` breaks that match. A work-order read also requires the asset plugin and its permission. The kernel recomputes availability on each call.
 

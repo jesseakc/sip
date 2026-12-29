@@ -11,12 +11,12 @@ As of 25 December 2026, the [first public build](https://github.com/jesseakc/sip
 | Host and SDK | Static read handlers, dependency checks, permission checks at discovery and invocation | Durable enablement, explicit startup and shutdown, compatibility negotiation and independent providers |
 | Service plugins | Assets, locations, parts and work orders across two synthetic organizations; flat asset details, `data` envelopes for locations, parts and work orders; location `asset:read` and part `part:read` rules; ten status encodings and all 100 transition pairs compared with the Rust source | Database-backed reads, list/pagination, full API responses and authorized writes |
 | Plugin compatibility | Eight fields read from three existing manifests and four service plugin manifests matching compiled descriptors | UI hosting, routing, jobs and third-party execution boundaries |
-| Observability | Strictly validated allowlisted lookup event, indistinguishable public refusals, host-owned detailed diagnostic API, W3C parent/child trace propagation with future-version normalization, synthetic clock-offset report, runtime telemetry readiness enforcement, trap-verified zero handler execution, plugin conformance harness, bounded tenant-aware collector with consent/retention/retry controls, and separate fail-closed hash-chained durable audit with tenant-scoped access/export | Later OBS support bundles, diagnostics API/assistant, alerting and offline viewer |
+| Observability | Strictly validated allowlisted lookup event, indistinguishable public refusals, host-owned detailed diagnostic API, W3C parent/child trace propagation with future-version normalization, synthetic clock-offset report, runtime telemetry readiness enforcement, trap-verified zero handler execution, plugin conformance harness, bounded tenant-aware collector with consent/retention/retry controls, separate fail-closed hash-chained durable audit with tenant-scoped access/export, and optional filtered support bundles with deterministic manifest hashes, bounded exports, TTL expiry, tamper detection, role/permission/tenant gating and audit | Later OBS scoped diagnostics API/assistant, alerting and offline viewer |
 | Verification | 57 native tests, 22 contract checks, manifest/permission negative gates, reproducible build identity and local-state backup/restore rehearsal on Linux | Broader deployment profiles, durable selections and database-backed state |
 
-The P0 OBS-001 through OBS-005 sequence is implemented. Later OBS work remains
+The P0 OBS-001 through OBS-006 sequence is implemented. Later OBS work remains
 tracked in [#82](https://github.com/jesseakc/sip/issues/82); no work beyond
-OBS-005 is claimed here.
+OBS-006 is claimed here.
 
 [Run the CLI](../blood/README.md) · [Read the development log](../blood/DEVLOG.md) · [Review the rollout sequence](../blood/ROADMAP.md)
 

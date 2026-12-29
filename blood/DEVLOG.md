@@ -77,6 +77,71 @@ updates or database persistence, and part decimal values are fixed strings.
 Locations reuse `asset:read` as the Rust service does; no separate
 `location:read` grant is introduced.
 
+## 27 December 2026 · OBS-006 diagnostic artifacts and support bundles
+
+Added the replaceable [support-bundle package](bundle/lib.blood) and
+[guide](BUNDLES.md), outside kernel startup and disabled by default. The
+package provides host-owned artifact providers and structured diagnostic
+records for crash reports, stack traces, service health, plugin diagnostics and
+log summaries; raw log text, stack bodies, paths and payloads are not
+representable. Validated operational events and artifact records are filtered
+by tenant/schema **before** bundling or hashing. Other-tenant events and their
+counts are omitted, and marker-bearing invalid records are dropped without
+retaining bytes.
+
+The kernel gained one shared policy helper,
+`tenant_access_allowed(policy, session, permission, target, current)`, and
+`audit_read_allowed` now delegates to it. Support bundles require role
+`support` or `admin` plus `support:export` and the shared active/stale-session,
+organization and same-tenant checks. Viewer/unknown roles, missing permission,
+stale/inactive/foreign sessions and cross-tenant targets are denied with no
+bundle written.
+
+Bundles enforce explicit per-artifact/event/record/content/total byte limits
+(fail closed with `.TooLarge`), a bounded TTL from 1 second through
+`max_ttl_seconds` (default config disabled), canonical UTC created/expires
+timestamps, deterministic sorted JSON, per-artifact SHA-256 checksums, a
+content hash and a manifest hash. `verify`/`verify_encoded` check canonical
+encoding, hashes, event allowlist/tenant/canonical form, artifact content,
+counts, bundle ID derivation, TTL consistency and expiry (returning `.Expired`
+at or after expiry and `.Tampered` before expiry when integrity fails).
+`write`/`read_verify` provide a local bounded file adapter. Checksums detect
+corruption and tampering of an existing bundle; they are not signatures.
+
+The app wires `./out/sip bundle-demo DIR` with fixed synthetic time so its JSON
+report, bundle file and audit record are deterministic. Bundle creation runs
+inside `kernel.commit_with_audit` with the existing [durable audit
+adapter](audit_store/lib.blood), so the file is written only after the
+`support_bundle.create` audit record commits. Audit remains separate from
+bundle contents. The CLI demo also demonstrates role denial, expiry,
+tamper detection, tenant/marker isolation and bounded output, and supports
+narrowing-only `SIP_DEMO_ROLE`/`SIP_DEMO_SESSION` controls.
+
+### What we tested
+
+Tested revision: working tree based on `79cefa6` on
+`blood/obs-006-support-bundles`, using Blood 0.0.23, Clang 21.1.8 and Python
+3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+./out/sip bundle-demo /tmp/sip-bundle-demo
+SIP_DEMO_ROLE=viewer ./out/sip bundle-demo /tmp/sip-bundle-denied
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 59 passed (6 new bundle tests), covering disabled defaults/invalid bounds, deterministic filtered output and tenant/marker isolation, role/permission/stale/foreign/cross-tenant denial, expiry and manifest/event/artifact tamper detection, bounded event/artifact/record/byte failures, and MemFs file verify/tamper/expiry |
+| [Contract tests](tests/contracts.py) | 20 passed, including deterministic CLI output/file bytes, manifest/artifact hashes, tenant isolation, audit record, denied role/session/no directory, unknown-role fail-closed and package dependency/capability isolation |
+| `blood build app.main -o out/sip` | succeeded |
+
+Limitations: local checksum bundles only (no signature, encryption or remote
+upload), structured metadata-only records (no raw crash dumps or log bodies),
+fixed synthetic demo time, single local file adapter and no background TTL
+deletion sweep. No stored SQL migration is involved; rollback is removing the
+optional package/composition/files.
+
 ## 26 December 2026 · OBS-005 durable security audit
 
 Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable
