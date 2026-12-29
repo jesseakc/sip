@@ -1,0 +1,498 @@
+namespace billing
+
+// ---------------------------------------------------------------------------
+// Roles, actions and ledger line kinds
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum LineKind {
+    Labor, Parts, Expense, Tax, Discount, Adjustment, Credit, Reversal
+}
+
+pub fn kind_wire(kind: LineKind) -> str {
+    match kind {
+        .Labor => "labor",
+        .Parts => "parts",
+        .Expense => "expense",
+        .Tax => "tax",
+        .Discount => "discount",
+        .Adjustment => "adjustment",
+        .Credit => "credit",
+        .Reversal => "reversal"
+    }
+}
+
+pub fn parse_kind(text: str) -> Option<LineKind> {
+    match text {
+        "labor" => .Some(.Labor),
+        "parts" => .Some(.Parts),
+        "expense" => .Some(.Expense),
+        "tax" => .Some(.Tax),
+        "discount" => .Some(.Discount),
+        "adjustment" => .Some(.Adjustment),
+        "credit" => .Some(.Credit),
+        "reversal" => .Some(.Reversal),
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Role { Technician, Reviewer, Finance }
+
+@derive(Copy, Eq)
+pub enum Action {
+    Read, Post, Reverse, Prepare, Approve, Issue, RecordPayment, Export, Reconcile
+}
+
+pub fn role_wire(role: Role) -> str {
+    match role {
+        .Technician => "technician",
+        .Reviewer => "reviewer",
+        .Finance => "finance"
+    }
+}
+
+pub fn permitted(role: Role, action: Action) -> bool {
+    match role {
+        .Technician => action is .Read,
+        .Reviewer => action is .Read | .Approve,
+        .Finance => true
+    }
+}
+
+@derive(Eq)
+pub struct Actor {
+    pub id: str
+    pub tenant_id: str
+    pub role: Role
+}
+
+pub fn actor_valid(actor: Actor) -> bool {
+    stable_id(actor.id, MAX_ID_LEN) && stable_id(actor.tenant_id, MAX_ID_LEN)
+}
+
+// ---------------------------------------------------------------------------
+// Work-order financial ledger: immutable posted entries, idempotency, audit
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct LedgerEntry {
+    pub id: str
+    pub tenant_id: str
+    pub project_id: str
+    pub work_order_id: str
+    pub asset_id: str
+    pub customer_id: str
+    pub kind: LineKind
+    pub amount: Money
+    pub description: str
+    pub source_ref: str
+    pub rate_snapshot: Option<RateSnapshot>
+    pub rule_snapshot: Option<RuleSnapshot>
+    pub reverses_entry_id: Option<str>
+    pub reason: Option<str>
+    pub posted_at: str
+}
+
+@derive(Eq)
+pub struct LedgerIdempotency {
+    pub key: str
+    pub action: str
+    pub digest: str
+    pub entry_id: str
+}
+
+@derive(Eq)
+pub struct LedgerAudit {
+    pub seq: u64
+    pub action: str
+    pub entry_id: str
+    pub actor_id: str
+    pub reason: Option<str>
+    pub occurred_at: str
+    pub digest: str
+}
+
+@derive(Eq)
+pub struct Ledger {
+    pub tenant_id: str
+    pub project_id: str
+    pub entries: Vec<LedgerEntry>
+    pub idempotency: Vec<LedgerIdempotency>
+    pub audits: Vec<LedgerAudit>
+}
+
+pub fn new_ledger(tenant_id: str, project_id: str) -> Result<Ledger, BillingError> {
+    if !stable_id(tenant_id, MAX_ID_LEN) || !stable_id(project_id, MAX_ID_LEN) {
+        return .Err(.InvalidIdentifier)
+    }
+    let entries: Vec<LedgerEntry> = []
+    let idempotency: Vec<LedgerIdempotency> = []
+    let audits: Vec<LedgerAudit> = []
+    .Ok(Ledger { tenant_id: tenant_id.clone(), project_id: project_id.clone(), entries, idempotency, audits })
+}
+
+pub fn ledger_valid(ledger: Ledger) -> bool {
+    if !stable_id(ledger.tenant_id, MAX_ID_LEN) ||
+        !stable_id(ledger.project_id, MAX_ID_LEN) {
+        return false
+    }
+    if ledger.entries.len() > MAX_LEDGER_ENTRIES ||
+        ledger.idempotency.len() > MAX_LEDGER_IDEMPOTENCY ||
+        ledger.audits.len() != ledger.entries.len() {
+        return false
+    }
+    let ids: Vec<str> = []
+    let seq: u64 = 1
+    for entry in ledger.entries {
+        if entry.tenant_id != ledger.tenant_id ||
+            entry.project_id != ledger.project_id ||
+            entry.id.is_empty() || ids.contains(entry.id.clone()) {
+            return false
+        }
+        ids.push(entry.id.clone())
+        seq += 1
+    }
+    for i in 0..ledger.audits.len() {
+        if ledger.audits[i].seq != i + 1 { return false }
+    }
+    true
+}
+
+pub fn entry_digest(entry: LedgerEntry) -> str {
+    digest_parts([
+        "entry", entry.id.clone(), entry.tenant_id.clone(), entry.project_id.clone(),
+        entry.work_order_id.clone(), entry.asset_id.clone(), entry.customer_id.clone(),
+        kind_wire(entry.kind), "${entry.amount.amount_minor}", entry.amount.currency.clone(),
+        entry.description.clone(), entry.source_ref.clone(),
+        rate_snapshot_key(entry.rate_snapshot),
+        rule_snapshot_key(entry.rule_snapshot),
+        opt_text(entry.reverses_entry_id), opt_text(entry.reason),
+        entry.posted_at.clone()
+    ])
+}
+
+pub fn validate_entry(entry: LedgerEntry) -> Result<(), BillingError> {
+    if !stable_id(entry.id, MAX_ID_LEN) ||
+        !stable_id(entry.tenant_id, MAX_ID_LEN) ||
+        !stable_id(entry.project_id, MAX_ID_LEN) ||
+        !stable_id(entry.work_order_id, MAX_ID_LEN) ||
+        !stable_id(entry.asset_id, MAX_ID_LEN) ||
+        !stable_id(entry.customer_id, MAX_ID_LEN) ||
+        !stable_id(entry.source_ref, MAX_ID_LEN) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_text(entry.description, 120) { return .Err(.InvalidLine) }
+    if !money_nonzero(entry.amount) { return .Err(.InvalidMoney) }
+    if !canonical_utc(entry.posted_at) { return .Err(.InvalidTimestamp) }
+    match entry.reason {
+        .Some(reason) => {
+            if !valid_reason(reason) { return .Err(.ReasonRequired) }
+        },
+        .None => {}
+    }
+    match entry.rate_snapshot {
+        .Some(rate) => {
+            if !rate_snapshot_valid(rate) { return .Err(.InvalidRateSnapshot) }
+        },
+        .None => {}
+    }
+    match entry.rule_snapshot {
+        .Some(rule) => {
+            if !rule_snapshot_valid(rule) { return .Err(.InvalidRuleSnapshot) }
+        },
+        .None => {}
+    }
+    if entry.kind == .Labor || entry.kind == .Parts {
+        if entry.amount.amount_minor <= 0 { return .Err(.InvalidLine) }
+        let .Some(rate) = entry.rate_snapshot.clone() else {
+            return .Err(.InvalidRateSnapshot)
+        }
+        if entry.kind == .Labor && rate.unit != "hour" {
+            return .Err(.InvalidRateSnapshot)
+        }
+        if entry.kind == .Parts && rate.unit != "unit" {
+            return .Err(.InvalidRateSnapshot)
+        }
+        if rate.currency != entry.amount.currency {
+            return .Err(.RateCurrencyMismatch)
+        }
+    } else if entry.kind == .Expense {
+        if entry.amount.amount_minor <= 0 { return .Err(.InvalidLine) }
+    } else if entry.kind == .Tax {
+        if entry.amount.amount_minor <= 0 || entry.rule_snapshot.is_none() {
+            return .Err(.InvalidLine)
+        }
+    } else if entry.kind == .Discount {
+        if entry.amount.amount_minor >= 0 || entry.rule_snapshot.is_none() {
+            return .Err(.InvalidLine)
+        }
+    } else if entry.kind == .Adjustment {
+        let .Some(reason) = entry.reason.clone() else { return .Err(.ReasonRequired) }
+        if !valid_reason(reason) { return .Err(.ReasonRequired) }
+    } else if entry.kind == .Credit {
+        if entry.amount.amount_minor >= 0 { return .Err(.InvalidLine) }
+        let .Some(reason) = entry.reason.clone() else { return .Err(.ReasonRequired) }
+        if !valid_reason(reason) { return .Err(.ReasonRequired) }
+    } else if entry.kind == .Reversal {
+        if entry.amount.amount_minor == 0 { return .Err(.InvalidLine) }
+        let .Some(_target) = entry.reverses_entry_id.clone() else {
+            return .Err(.InvalidLine)
+        }
+        let .Some(reason) = entry.reason.clone() else { return .Err(.ReasonRequired) }
+        if !valid_reason(reason) { return .Err(.ReasonRequired) }
+    }
+    if entry.kind != .Reversal && entry.reverses_entry_id.is_some() {
+        return .Err(.InvalidLine)
+    }
+    match entry.reverses_entry_id {
+        .Some(target) => {
+            if !stable_id(target, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+        },
+        .None => {}
+    }
+    .Ok(())
+}
+
+pub fn find_ledger_entry(ledger: Ledger, entry_id: str) -> Option<LedgerEntry> {
+    for entry in ledger.entries {
+        if entry.id == entry_id { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn find_ledger_idempotency(ledger: Ledger, key: str) -> Option<LedgerIdempotency> {
+    for item in ledger.idempotency {
+        if item.key == key { return .Some(item.clone()) }
+    }
+    .None
+}
+
+priv fn ledger_targets_allowed(
+    ledger: Ledger, entry: LedgerEntry, resolver: fn(str, str, str, str) -> bool
+) -> bool {
+    resolver(
+        ledger.tenant_id.clone(), ledger.project_id.clone(),
+        "work_order", entry.work_order_id.clone()
+    ) && resolver(
+        ledger.tenant_id.clone(), ledger.project_id.clone(),
+        "asset", entry.asset_id.clone()
+    ) && resolver(
+        ledger.tenant_id.clone(), ledger.project_id.clone(),
+        "customer", entry.customer_id.clone()
+    )
+}
+
+// Append a validated entry with a fresh audit event. Callers enforce replay,
+// limits and target resolution before calling this helper.
+priv fn commit_ledger_entry(
+    ledger: Ledger,
+    entry: LedgerEntry,
+    actor: Actor,
+    action: str,
+    digest: str,
+    key: Option<str>,
+    reason: Option<str>,
+    occurred_at: str
+) -> Ledger {
+    let entries = ledger.entries.clone()
+    entries.push(entry.clone())
+    let idempotency = ledger.idempotency.clone()
+    match key {
+        .Some(value) => {
+            idempotency.push(LedgerIdempotency {
+                key: value.clone(), action: action.clone(), digest: digest.clone(),
+                entry_id: entry.id.clone()
+            })
+        },
+        .None => {}
+    }
+    let audits = ledger.audits.clone()
+    audits.push(LedgerAudit {
+        seq: audits.len() + 1,
+        action: action.clone(),
+        entry_id: entry.id.clone(),
+        actor_id: actor.id.clone(),
+        reason: reason.clone(),
+        occurred_at: occurred_at.clone(),
+        digest: entry_digest(entry)
+    })
+    Ledger {
+        tenant_id: ledger.tenant_id.clone(),
+        project_id: ledger.project_id.clone(),
+        entries, idempotency, audits
+    }
+}
+
+// Idempotently post an immutable ledger entry. Replaying the same key and
+// payload returns the ledger unchanged; reusing a key with different input
+// fails. Posting is scoped by tenant/project and the target resolver must prove
+// the work order, asset and customer belong to that scope.
+pub fn post_entry(
+    ledger: Ledger,
+    entry: LedgerEntry,
+    actor: Actor,
+    key: str,
+    resolver: fn(str, str, str, str) -> bool
+) -> Result<Ledger, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if !valid_key(key) { return .Err(.IdempotencyKeyRequired) }
+    if actor.tenant_id != ledger.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Post) { return .Err(.Unauthorized) }
+    let digest = entry_digest(entry)
+    match find_ledger_idempotency(ledger, key) {
+        .Some(existing) => {
+            if existing.action == "post" && existing.digest == digest {
+                return .Ok(ledger.clone())
+            }
+            return .Err(.IdempotencyConflict)
+        },
+        .None => {}
+    }
+    match validate_entry(entry) {
+        .Ok(()) => {},
+        .Err(e) => { return .Err(e) }
+    }
+    if entry.tenant_id != ledger.tenant_id { return .Err(.CrossTenantDenied) }
+    if entry.project_id != ledger.project_id { return .Err(.ProjectDenied) }
+    if find_ledger_entry(ledger, entry.id).is_some() {
+        return .Err(.DuplicateEntry)
+    }
+    if ledger.entries.len() >= MAX_LEDGER_ENTRIES { return .Err(.LedgerLimit) }
+    if ledger.idempotency.len() >= MAX_LEDGER_IDEMPOTENCY {
+        return .Err(.IdempotencyLimit)
+    }
+    if !ledger_targets_allowed(ledger, entry, resolver) {
+        return .Err(.TargetDenied)
+    }
+    let next = commit_ledger_entry(
+        ledger, entry, actor, "post", digest, .Some(key.clone()),
+        entry.reason, entry.posted_at
+    )
+    .Ok(next)
+}
+
+// Credit is a negative adjustment posted through the same immutable,
+// idempotent, audited and scoped write path. A reason is mandatory.
+pub fn post_credit(
+    ledger: Ledger,
+    entry: LedgerEntry,
+    actor: Actor,
+    key: str,
+    resolver: fn(str, str, str, str) -> bool
+) -> Result<Ledger, BillingError> {
+    if entry.kind != .Credit { return .Err(.InvalidLine) }
+    post_entry(ledger, entry, actor, key, resolver)
+}
+
+// Reverse a posted entry by appending an opposite immutably linked entry with
+// a reason and audit record. The original entry is never modified. The same
+// entry cannot be reversed twice, and reversal entries cannot be reversed.
+pub fn reverse_entry(
+    ledger: Ledger,
+    entry_id: str,
+    reason: str,
+    actor: Actor,
+    key: str,
+    occurred_at: str,
+    resolver: fn(str, str, str, str) -> bool
+) -> Result<Ledger, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if !valid_key(key) { return .Err(.IdempotencyKeyRequired) }
+    if actor.tenant_id != ledger.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Reverse) { return .Err(.Unauthorized) }
+    let digest = digest_parts([
+        "reverse", entry_id.clone(), reason.clone(), actor.id.clone()
+    ])
+    match find_ledger_idempotency(ledger, key) {
+        .Some(existing) => {
+            if existing.action == "reverse" && existing.digest == digest {
+                return .Ok(ledger.clone())
+            }
+            return .Err(.IdempotencyConflict)
+        },
+        .None => {}
+    }
+    if !valid_reason(reason) { return .Err(.ReasonRequired) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    if !stable_id(entry_id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+    let .Some(original) = find_ledger_entry(ledger, entry_id) else {
+        return .Err(.EntryNotFound)
+    }
+    if original.kind == .Reversal { return .Err(.EntryNotReversible) }
+    for existing in ledger.entries {
+        if existing.reverses_entry_id is .Some(target) {
+            if target == entry_id { return .Err(.EntryAlreadyReversed) }
+        }
+    }
+    if ledger.entries.len() >= MAX_LEDGER_ENTRIES { return .Err(.LedgerLimit) }
+    if ledger.idempotency.len() >= MAX_LEDGER_IDEMPOTENCY {
+        return .Err(.IdempotencyLimit)
+    }
+    let reversal_id = "rev-${ledger.entries.len() + 1}"
+    if find_ledger_entry(ledger, reversal_id).is_some() {
+        return .Err(.DuplicateEntry)
+    }
+    let reversal = original.clone()
+    reversal.id = reversal_id
+    reversal.kind = .Reversal
+    reversal.amount = Money {
+        amount_minor: 0 - original.amount.amount_minor,
+        currency: original.amount.currency.clone()
+    }
+    reversal.reverses_entry_id = .Some(entry_id.clone())
+    reversal.reason = .Some(reason.clone())
+    reversal.posted_at = occurred_at.clone()
+    match validate_entry(reversal) {
+        .Ok(()) => {},
+        .Err(e) => { return .Err(e) }
+    }
+    if !ledger_targets_allowed(ledger, reversal, resolver) {
+        return .Err(.TargetDenied)
+    }
+    let next = commit_ledger_entry(
+        ledger, reversal, actor, "reverse", digest, .Some(key.clone()),
+        .Some(reason.clone()), occurred_at
+    )
+    .Ok(next)
+}
+
+// Scoped, authorized total for a single currency. Entries are counted once;
+// reversals and credits are ordinary signed entries, so replay never double
+// counts and reversal cancels the original exactly once.
+pub fn ledger_total(
+    ledger: Ledger,
+    actor: Actor,
+    project_id: str,
+    currency: str
+) -> Result<Money, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if actor.tenant_id != ledger.tenant_id { return .Err(.CrossTenantDenied) }
+    if project_id != ledger.project_id { return .Err(.ProjectDenied) }
+    if !permitted(actor.role, .Read) { return .Err(.Unauthorized) }
+    if !valid_currency(currency) { return .Err(.InvalidCurrency) }
+    let total: i64 = 0
+    for entry in ledger.entries {
+        if entry.tenant_id != ledger.tenant_id ||
+            entry.project_id != ledger.project_id {
+            return .Err(.CrossTenantDenied)
+        }
+        if entry.amount.currency != currency { continue }
+        let next = total + entry.amount.amount_minor
+        if abs_i64(next) > MAX_MONEY_MINOR { return .Err(.MoneyOverflow) }
+        total = next
+    }
+    .Ok(Money { amount_minor: total, currency: currency.clone() })
+}
+
+pub fn ledger_entry_count(ledger: Ledger, actor: Actor, currency: str) -> Result<u64, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if actor.tenant_id != ledger.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Read) { return .Err(.Unauthorized) }
+    if !valid_currency(currency) { return .Err(.InvalidCurrency) }
+    let count: u64 = 0
+    for entry in ledger.entries {
+        if entry.amount.currency == currency { count += 1 }
+    }
+    .Ok(count)
+}

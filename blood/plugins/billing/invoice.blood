@@ -1,0 +1,1110 @@
+namespace billing
+
+// ---------------------------------------------------------------------------
+// Invoice state machine, approval binding, immutable issued contents
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum InvoiceStatus { Draft, Approved, Issued, Paid, Void }
+
+pub fn invoice_status_wire(status: InvoiceStatus) -> str {
+    match status {
+        .Draft => "draft",
+        .Approved => "approved",
+        .Issued => "issued",
+        .Paid => "paid",
+        .Void => "void"
+    }
+}
+
+pub fn can_invoice_transition(current: InvoiceStatus, next: InvoiceStatus) -> bool {
+    match current {
+        .Draft => next is .Approved | .Void,
+        .Approved => next is .Issued | .Void,
+        .Issued => next is .Paid | .Void,
+        .Paid => false,
+        .Void => false
+    }
+}
+
+@derive(Eq)
+pub struct ApprovalToken {
+    pub id: str
+    pub tenant_id: str
+    pub invoice_id: str
+    pub snapshot_digest: str
+    pub proposed_version: u64
+    pub approver_id: str
+    pub expires_at: str
+}
+
+@derive(Eq)
+pub struct Approval {
+    pub id: str
+    pub tenant_id: str
+    pub invoice_id: str
+    pub snapshot_digest: str
+    pub proposed_version: u64
+    pub approver_id: str
+    pub approved_at: str
+    pub expires_at: str
+}
+
+@derive(Eq)
+pub struct AttachmentUpload {
+    pub id: str
+    pub tenant_id: str
+    pub invoice_id: str
+    pub content_type: str
+    pub content: Vec<u8>
+}
+
+// Attachment metadata stores only a content hash and size, never raw bytes.
+@derive(Eq)
+pub struct AttachmentMetadata {
+    pub id: str
+    pub tenant_id: str
+    pub invoice_id: str
+    pub content_type: str
+    pub byte_size: u64
+    pub sha256: str
+    pub captured_at: str
+    pub provenance: str
+}
+
+@derive(Eq)
+pub struct PaymentInput {
+    pub id: str
+    pub tenant_id: str
+    pub invoice_id: str
+    pub amount: Money
+    pub method: str
+    pub reference: str
+    pub paid_at: str
+}
+
+@derive(Eq)
+pub struct PaymentRecord {
+    pub id: str
+    pub tenant_id: str
+    pub invoice_id: str
+    pub amount_minor: i64
+    pub currency: str
+    pub method: str
+    pub reference: str
+    pub paid_at: str
+    pub source: str
+    pub adapter_id: Option<str>
+    pub external_id: Option<str>
+}
+
+@derive(Eq)
+pub struct ExternalPayment {
+    pub adapter_id: str
+    pub tenant_id: str
+    pub external_id: str
+    pub invoice_id: str
+    pub amount: Money
+    pub method: str
+    pub reference: str
+    pub paid_at: str
+    pub status: str
+}
+
+@derive(Eq)
+pub struct AccountingMapping {
+    pub tenant_id: str
+    pub adapter_id: str
+    pub external_account: str
+    pub debit_account: str
+    pub credit_account: str
+}
+
+@derive(Eq)
+pub struct AccountingExport {
+    pub export_id: str
+    pub tenant_id: str
+    pub invoice_id: str
+    pub adapter_id: str
+    pub external_account: str
+    pub debit_account: str
+    pub credit_account: str
+    pub amount_minor: i64
+    pub currency: str
+    pub exported_at: str
+    pub invoice_digest: str
+    pub export_digest: str
+}
+
+@derive(Eq)
+pub struct Invoice {
+    pub id: str
+    pub tenant_id: str
+    pub project_id: str
+    pub customer_id: str
+    pub status: InvoiceStatus
+    pub version: u64
+    pub snapshot: ChargeSnapshot
+    pub created_by: str
+    pub created_at: str
+    pub approved_by: Option<str>
+    pub approved_at: Option<str>
+    pub issued_at: Option<str>
+    pub paid_at: Option<str>
+    pub voided_at: Option<str>
+    pub approval: Option<Approval>
+    pub attachments: Vec<AttachmentMetadata>
+    pub payment: Option<PaymentRecord>
+    pub exports: Vec<AccountingExport>
+}
+
+@derive(Eq)
+pub struct InvoiceAuditEvent {
+    pub seq: u64
+    pub action: str
+    pub actor_id: str
+    pub from: Option<InvoiceStatus>
+    pub to: InvoiceStatus
+    pub reason: Option<str>
+    pub occurred_at: str
+    pub version: u64
+}
+
+@derive(Eq)
+pub struct InvoiceIdempotency {
+    pub key: str
+    pub action: str
+    pub actor_id: str
+    pub digest: str
+    pub version: u64
+}
+
+@derive(Eq)
+pub struct InvoiceState {
+    pub invoice: Invoice
+    pub history: Vec<InvoiceAuditEvent>
+    pub idempotency: Vec<InvoiceIdempotency>
+}
+
+priv fn find_invoice_idempotency(state: InvoiceState, key: str) -> Option<InvoiceIdempotency> {
+    for entry in state.idempotency {
+        if entry.key == key { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+pub fn invoice_valid(state: InvoiceState) -> bool {
+    let invoice = state.invoice
+    if !stable_id(invoice.id, MAX_ID_LEN) ||
+        !stable_id(invoice.tenant_id, MAX_ID_LEN) ||
+        !stable_id(invoice.project_id, MAX_ID_LEN) ||
+        !stable_id(invoice.customer_id, MAX_ID_LEN) ||
+        !stable_id(invoice.created_by, MAX_ID_LEN) ||
+        !canonical_utc(invoice.created_at) ||
+        !snapshot_valid(invoice.snapshot) ||
+        invoice.snapshot.tenant_id != invoice.tenant_id ||
+        invoice.snapshot.project_id != invoice.project_id ||
+        invoice.snapshot.customer_id != invoice.customer_id ||
+        invoice.version == 0 || invoice.version != state.history.len() + 1 ||
+        state.history.len() > MAX_INVOICE_HISTORY ||
+        state.idempotency.len() > MAX_INVOICE_IDEMPOTENCY ||
+        invoice.attachments.len() > MAX_ATTACHMENTS ||
+        invoice.exports.len() > MAX_EXPORTS {
+        return false
+    }
+    if invoice.status == .Draft {
+        if invoice.approved_by.is_some() || invoice.issued_at.is_some() ||
+            invoice.paid_at.is_some() || invoice.voided_at.is_some() ||
+            invoice.payment.is_some() {
+            return false
+        }
+    }
+    for i in 0..state.history.len() {
+        let event = state.history[i]
+        if event.seq != i + 1 || event.version != i + 2 ||
+            !stable_id(event.actor_id, MAX_ID_LEN) ||
+            !canonical_utc(event.occurred_at) {
+            return false
+        }
+        if i > 0 {
+            let prior = state.history[i - 1]
+            match event.from {
+                .Some(from) => {
+                    if from != prior.to { return false }
+                },
+                .None => { return false }
+            }
+        }
+    }
+    if state.history.is_empty() {
+        return invoice.status == .Draft
+    }
+    let last = state.history[state.history.len() - 1]
+    last.to == invoice.status
+}
+
+// Create a draft invoice from a frozen charge snapshot.
+pub fn create_invoice(
+    actor: Actor,
+    id: str,
+    snapshot: ChargeSnapshot,
+    created_at: str
+) -> Result<InvoiceState, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if actor.tenant_id != snapshot.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Prepare) { return .Err(.Unauthorized) }
+    if !stable_id(id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+    if !canonical_utc(created_at) { return .Err(.InvalidTimestamp) }
+    if !snapshot_valid(snapshot) { return .Err(.InvalidCharge) }
+    let attachments: Vec<AttachmentMetadata> = []
+    let exports: Vec<AccountingExport> = []
+    let invoice = Invoice {
+        id: id.clone(), tenant_id: snapshot.tenant_id.clone(),
+        project_id: snapshot.project_id.clone(),
+        customer_id: snapshot.customer_id.clone(),
+        status: .Draft, version: 1, snapshot: snapshot.clone(),
+        created_by: actor.id.clone(), created_at: created_at.clone(),
+        approved_by: .None, approved_at: .None, issued_at: .None,
+        paid_at: .None, voided_at: .None, approval: .None,
+        attachments, payment: .None, exports
+    }
+    let history: Vec<InvoiceAuditEvent> = []
+    let idempotency: Vec<InvoiceIdempotency> = []
+    .Ok(InvoiceState { invoice, history, idempotency })
+}
+
+priv fn append_invoice_event(
+    state: InvoiceState,
+    next_invoice: Invoice,
+    action: str,
+    actor: Actor,
+    reason: Option<str>,
+    key: Option<str>,
+    digest: Option<str>,
+    occurred_at: str
+) -> InvoiceState {
+    let history = state.history.clone()
+    let seq = history.len() + 1
+    history.push(InvoiceAuditEvent {
+        seq, action: action.clone(), actor_id: actor.id.clone(),
+        from: .Some(state.invoice.status), to: next_invoice.status,
+        reason: reason.clone(), occurred_at: occurred_at.clone(),
+        version: next_invoice.version
+    })
+    let idempotency = state.idempotency.clone()
+    match key {
+        .Some(value) => {
+            match digest {
+                .Some(value_digest) => {
+                    idempotency.push(InvoiceIdempotency {
+                        key: value.clone(), action: action.clone(),
+                        actor_id: actor.id.clone(), digest: value_digest.clone(),
+                        version: next_invoice.version
+                    })
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    InvoiceState { invoice: next_invoice.clone(), history, idempotency }
+}
+
+// Draft contents may be revised only before approval. Once approved or issued
+// the frozen snapshot cannot be replaced through this path.
+pub fn update_invoice_draft(
+    state: InvoiceState,
+    actor: Actor,
+    next_snapshot: ChargeSnapshot,
+    expected_version: u64,
+    occurred_at: str
+) -> Result<InvoiceState, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if actor.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Prepare) { return .Err(.Unauthorized) }
+    if state.invoice.status != .Draft { return .Err(.ContentsLocked) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    if expected_version != state.invoice.version { return .Err(.VersionConflict) }
+    if state.history.len() >= MAX_INVOICE_HISTORY { return .Err(.InvoiceLimit) }
+    if !snapshot_valid(next_snapshot) { return .Err(.InvalidCharge) }
+    if next_snapshot.tenant_id != state.invoice.tenant_id {
+        return .Err(.CrossTenantDenied)
+    }
+    if next_snapshot.project_id != state.invoice.project_id ||
+        next_snapshot.customer_id != state.invoice.customer_id {
+        return .Err(.InvalidInvoice)
+    }
+    let next = state.invoice.clone()
+    next.snapshot = next_snapshot.clone()
+    next.version += 1
+    .Ok(append_invoice_event(
+        state, next, "update_contents", actor, .None, .None, .None, occurred_at
+    ))
+}
+
+priv fn approval_token_structural(token: ApprovalToken) -> bool {
+    stable_id(token.id, MAX_ID_LEN) &&
+        stable_id(token.tenant_id, MAX_ID_LEN) &&
+        stable_id(token.invoice_id, MAX_ID_LEN) &&
+        stable_id(token.approver_id, MAX_ID_LEN) &&
+        hash_hex_valid(token.snapshot_digest) &&
+        token.proposed_version > 0 &&
+        canonical_utc(token.expires_at)
+}
+
+priv fn approve_digest(
+    actor: Actor, invoice: Invoice, token: ApprovalToken
+) -> str {
+    digest_parts([
+        "approve", actor.id.clone(), invoice.id.clone(),
+        invoice.snapshot.digest.clone(), token.id.clone(),
+        token.invoice_id.clone(), token.snapshot_digest.clone(),
+        "${token.proposed_version}", token.approver_id.clone(),
+        token.expires_at.clone()
+    ])
+}
+
+// Approval requires an explicit token bound to the invoice, frozen snapshot
+// digest, next version, approver and expiry. Self-approval is refused.
+pub fn approve_invoice(
+    state: InvoiceState,
+    actor: Actor,
+    key: str,
+    token: Option<ApprovalToken>,
+    occurred_at: str
+) -> Result<InvoiceState, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if !valid_key(key) { return .Err(.IdempotencyKeyRequired) }
+    if actor.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Approve) { return .Err(.Unauthorized) }
+    let .Some(binding) = token else { return .Err(.ApprovalRequired) }
+    if !approval_token_structural(binding) {
+        return .Err(.ApprovalMismatch)
+    }
+    if binding.tenant_id != state.invoice.tenant_id ||
+        binding.invoice_id != state.invoice.id ||
+        binding.snapshot_digest != state.invoice.snapshot.digest ||
+        binding.approver_id != actor.id {
+        return .Err(.ApprovalMismatch)
+    }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    let digest = approve_digest(actor, state.invoice, binding)
+    match find_invoice_idempotency(state, key) {
+        .Some(existing) => {
+            if existing.action == "approve" && existing.actor_id == actor.id &&
+                existing.digest == digest {
+                return .Ok(state.clone())
+            }
+            return .Err(.IdempotencyConflict)
+        },
+        .None => {}
+    }
+    if actor.id == state.invoice.created_by { return .Err(.Unauthorized) }
+    if expiry_passed(occurred_at, binding.expires_at) {
+        return .Err(.ApprovalExpired)
+    }
+    if state.invoice.status != .Draft { return .Err(.InvalidTransition) }
+    if binding.proposed_version != state.invoice.version + 1 {
+        return .Err(.ApprovalMismatch)
+    }
+    if state.history.len() >= MAX_INVOICE_HISTORY { return .Err(.InvoiceLimit) }
+    if state.idempotency.len() >= MAX_INVOICE_IDEMPOTENCY {
+        return .Err(.IdempotencyLimit)
+    }
+    let next = state.invoice.clone()
+    next.status = .Approved
+    next.version += 1
+    next.approved_by = .Some(actor.id.clone())
+    next.approved_at = .Some(occurred_at.clone())
+    next.approval = .Some(Approval {
+        id: binding.id.clone(), tenant_id: binding.tenant_id.clone(),
+        invoice_id: binding.invoice_id.clone(),
+        snapshot_digest: binding.snapshot_digest.clone(),
+        proposed_version: binding.proposed_version,
+        approver_id: binding.approver_id.clone(),
+        approved_at: occurred_at.clone(), expires_at: binding.expires_at.clone()
+    })
+    .Ok(append_invoice_event(
+        state, next, "approve", actor, .None, .Some(key.clone()),
+        .Some(digest), occurred_at
+    ))
+}
+
+priv fn issue_digest(
+    actor: Actor, invoice: Invoice, expected_version: u64
+) -> str {
+    digest_parts([
+        "issue", actor.id.clone(), invoice.id.clone(),
+        "${expected_version}", invoice.snapshot.digest.clone()
+    ])
+}
+
+// Issue an approved invoice. A replay with the same key and input returns the
+// already-issued state without adding history or changing the frozen contents.
+// A new key against an already issued invoice is refused.
+pub fn issue_invoice(
+    state: InvoiceState,
+    actor: Actor,
+    key: str,
+    expected_version: u64,
+    occurred_at: str
+) -> Result<InvoiceState, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if !valid_key(key) { return .Err(.IdempotencyKeyRequired) }
+    if actor.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Issue) { return .Err(.Unauthorized) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    let digest = issue_digest(actor, state.invoice, expected_version)
+    match find_invoice_idempotency(state, key) {
+        .Some(existing) => {
+            if existing.action == "issue" && existing.actor_id == actor.id &&
+                existing.digest == digest {
+                return .Ok(state.clone())
+            }
+            return .Err(.IdempotencyConflict)
+        },
+        .None => {}
+    }
+    if state.invoice.status == .Issued || state.invoice.status == .Paid {
+        return .Err(.AlreadyIssued)
+    }
+    if state.invoice.status != .Approved { return .Err(.ApprovalRequired) }
+    let .Some(approval) = state.invoice.approval.clone() else {
+        return .Err(.ApprovalRequired)
+    }
+    if approval.tenant_id != state.invoice.tenant_id ||
+        approval.invoice_id != state.invoice.id ||
+        approval.snapshot_digest != state.invoice.snapshot.digest ||
+        approval.approver_id != opt_text(state.invoice.approved_by) ||
+        approval.proposed_version != state.invoice.version {
+        return .Err(.ApprovalMismatch)
+    }
+    if expiry_passed(occurred_at, approval.expires_at) {
+        return .Err(.ApprovalExpired)
+    }
+    if expected_version != state.invoice.version { return .Err(.VersionConflict) }
+    if state.history.len() >= MAX_INVOICE_HISTORY { return .Err(.InvoiceLimit) }
+    if state.idempotency.len() >= MAX_INVOICE_IDEMPOTENCY {
+        return .Err(.IdempotencyLimit)
+    }
+    let next = state.invoice.clone()
+    next.status = .Issued
+    next.version += 1
+    next.issued_at = .Some(occurred_at.clone())
+    .Ok(append_invoice_event(
+        state, next, "issue", actor, .None, .Some(key.clone()),
+        .Some(digest), occurred_at
+    ))
+}
+
+pub fn void_invoice(
+    state: InvoiceState,
+    actor: Actor,
+    key: str,
+    reason: str,
+    occurred_at: str
+) -> Result<InvoiceState, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if !valid_key(key) { return .Err(.IdempotencyKeyRequired) }
+    if actor.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Issue) { return .Err(.Unauthorized) }
+    let digest = digest_parts([
+        "void", actor.id.clone(), state.invoice.id.clone(), reason.clone()
+    ])
+    match find_invoice_idempotency(state, key) {
+        .Some(existing) => {
+            if existing.action == "void" && existing.actor_id == actor.id &&
+                existing.digest == digest {
+                return .Ok(state.clone())
+            }
+            return .Err(.IdempotencyConflict)
+        },
+        .None => {}
+    }
+    if !valid_reason(reason) { return .Err(.ReasonRequired) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    if !can_invoice_transition(state.invoice.status, .Void) {
+        return .Err(.InvalidTransition)
+    }
+    if state.history.len() >= MAX_INVOICE_HISTORY { return .Err(.InvoiceLimit) }
+    if state.idempotency.len() >= MAX_INVOICE_IDEMPOTENCY {
+        return .Err(.IdempotencyLimit)
+    }
+    let next = state.invoice.clone()
+    next.status = .Void
+    next.version += 1
+    next.voided_at = .Some(occurred_at.clone())
+    .Ok(append_invoice_event(
+        state, next, "void", actor, .Some(reason.clone()), .Some(key.clone()),
+        .Some(digest), occurred_at
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Secure attachment metadata (hash and size only; raw bytes are never stored)
+// ---------------------------------------------------------------------------
+
+priv fn supported_attachment_type(content_type: str) -> bool {
+    content_type == "application/pdf" || content_type == "image/png" ||
+        content_type == "image/jpeg" || content_type == "image/webp"
+}
+
+pub fn attachment_metadata_limited(
+    upload: AttachmentUpload,
+    captured_at: str,
+    max_bytes: u64
+) -> Result<AttachmentMetadata, BillingError> {
+    if max_bytes == 0 || max_bytes > HARD_MAX_ATTACHMENT_BYTES {
+        return .Err(.AttachmentLimitInvalid)
+    }
+    if !stable_id(upload.id, MAX_ID_LEN) ||
+        !stable_id(upload.tenant_id, MAX_ID_LEN) ||
+        !stable_id(upload.invoice_id, MAX_ID_LEN) {
+        return .Err(.InvalidAttachment)
+    }
+    if upload.content.is_empty() { return .Err(.AttachmentEmpty) }
+    if upload.content.len() > max_bytes { return .Err(.AttachmentTooLarge) }
+    if !supported_attachment_type(upload.content_type) {
+        return .Err(.UnsupportedAttachmentType)
+    }
+    if !canonical_utc(captured_at) { return .Err(.InvalidTimestamp) }
+    let sha = std.enc.hex_32(std.crypto.sha256(upload.content.clone()))
+    .Ok(AttachmentMetadata {
+        id: upload.id.clone(), tenant_id: upload.tenant_id.clone(),
+        invoice_id: upload.invoice_id.clone(),
+        content_type: upload.content_type.clone(),
+        byte_size: upload.content.len(), sha256: sha,
+        captured_at: captured_at.clone(), provenance: "manual_upload"
+    })
+}
+
+pub fn attachment_metadata(
+    upload: AttachmentUpload,
+    captured_at: str
+) -> Result<AttachmentMetadata, BillingError> {
+    attachment_metadata_limited(upload, captured_at, MAX_ATTACHMENT_BYTES)
+}
+
+pub fn attachment_valid(metadata: AttachmentMetadata) -> bool {
+    stable_id(metadata.id, MAX_ID_LEN) &&
+        stable_id(metadata.tenant_id, MAX_ID_LEN) &&
+        stable_id(metadata.invoice_id, MAX_ID_LEN) &&
+        supported_attachment_type(metadata.content_type) &&
+        metadata.byte_size > 0 &&
+        metadata.byte_size <= HARD_MAX_ATTACHMENT_BYTES &&
+        hash_hex_valid(metadata.sha256) &&
+        canonical_utc(metadata.captured_at) &&
+        metadata.provenance == "manual_upload"
+}
+
+// Attachments are only added while an invoice is a draft; issued contents are
+// immutable. Only metadata with a SHA-256 digest and byte count is retained.
+pub fn add_invoice_attachment(
+    state: InvoiceState,
+    actor: Actor,
+    upload: AttachmentUpload,
+    captured_at: str,
+    max_bytes: u64
+) -> Result<InvoiceState, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if actor.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Prepare) { return .Err(.Unauthorized) }
+    if state.invoice.status != .Draft { return .Err(.ContentsLocked) }
+    if upload.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if upload.invoice_id != state.invoice.id { return .Err(.InvalidAttachment) }
+    if state.invoice.attachments.len() >= MAX_ATTACHMENTS {
+        return .Err(.InvoiceLimit)
+    }
+    if state.history.len() >= MAX_INVOICE_HISTORY { return .Err(.InvoiceLimit) }
+    let parsed = attachment_metadata_limited(upload, captured_at, max_bytes)
+    let metadata = match parsed {
+        .Ok(value) => value.clone(),
+        .Err(e) => { return .Err(e) }
+    }
+    for existing in state.invoice.attachments {
+        if existing.id == metadata.id { return .Err(.InvalidAttachment) }
+    }
+    let next = state.invoice.clone()
+    next.version += 1
+    let attachments = state.invoice.attachments.clone()
+    attachments.push(metadata.clone())
+    next.attachments = attachments
+    .Ok(append_invoice_event(
+        state, next, "attach", actor, .None, .None, .None, captured_at
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Payments, accounting export metadata and synthetic reconciliation
+// ---------------------------------------------------------------------------
+
+priv fn payment_method_valid(method: str) -> bool {
+    method == "bank_transfer" || method == "card" || method == "cash" ||
+        method == "check" || method == "adapter"
+}
+
+priv fn payment_digest(prefix: str, actor: Actor, invoice_id: str, input: PaymentInput) -> str {
+    digest_parts([
+        prefix.clone(), actor.id.clone(), invoice_id.clone(), input.id.clone(),
+        input.tenant_id.clone(), input.invoice_id.clone(),
+        "${input.amount.amount_minor}", input.amount.currency.clone(),
+        input.method.clone(), input.reference.clone(), input.paid_at.clone()
+    ])
+}
+
+priv fn validate_payment_fields(
+    state: InvoiceState, input: PaymentInput
+) -> Result<(), BillingError> {
+    if !stable_id(input.id, MAX_ID_LEN) ||
+        !stable_id(input.tenant_id, MAX_ID_LEN) ||
+        !stable_id(input.invoice_id, MAX_ID_LEN) ||
+        !stable_id(input.reference, MAX_ID_LEN) {
+        return .Err(.InvalidPayment)
+    }
+    if input.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if input.invoice_id != state.invoice.id { return .Err(.PaymentMismatch) }
+    if !money_positive(input.amount) { return .Err(.InvalidPayment) }
+    if input.amount.currency != state.invoice.snapshot.currency ||
+        input.amount.amount_minor != state.invoice.snapshot.total_minor.to_i64() {
+        return .Err(.PaymentMismatch)
+    }
+    if !payment_method_valid(input.method) { return .Err(.InvalidPayment) }
+    if !canonical_utc(input.paid_at) { return .Err(.InvalidTimestamp) }
+    .Ok(())
+}
+
+// Record an exact full payment and transition Issued -> Paid. Replaying the
+// same idempotency key and payload returns the paid state unchanged.
+pub fn record_payment(
+    state: InvoiceState,
+    actor: Actor,
+    key: str,
+    input: PaymentInput,
+    occurred_at: str
+) -> Result<InvoiceState, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if !valid_key(key) { return .Err(.IdempotencyKeyRequired) }
+    if actor.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .RecordPayment) { return .Err(.Unauthorized) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    let digest = payment_digest("payment", actor, state.invoice.id, input)
+    match find_invoice_idempotency(state, key) {
+        .Some(existing) => {
+            if existing.action == "record_payment" && existing.actor_id == actor.id &&
+                existing.digest == digest {
+                return .Ok(state.clone())
+            }
+            return .Err(.IdempotencyConflict)
+        },
+        .None => {}
+    }
+    match validate_payment_fields(state, input) {
+        .Ok(()) => {},
+        .Err(e) => { return .Err(e) }
+    }
+    if state.invoice.status == .Paid { return .Err(.AlreadyPaid) }
+    if state.invoice.status != .Issued { return .Err(.InvalidTransition) }
+    if state.history.len() >= MAX_INVOICE_HISTORY { return .Err(.InvoiceLimit) }
+    if state.idempotency.len() >= MAX_INVOICE_IDEMPOTENCY {
+        return .Err(.IdempotencyLimit)
+    }
+    let record = PaymentRecord {
+        id: input.id.clone(), tenant_id: input.tenant_id.clone(),
+        invoice_id: input.invoice_id.clone(),
+        amount_minor: input.amount.amount_minor,
+        currency: input.amount.currency.clone(),
+        method: input.method.clone(), reference: input.reference.clone(),
+        paid_at: input.paid_at.clone(), source: "manual",
+        adapter_id: .None, external_id: .None
+    }
+    let next = state.invoice.clone()
+    next.status = .Paid
+    next.version += 1
+    next.paid_at = .Some(input.paid_at.clone())
+    next.payment = .Some(record)
+    .Ok(append_invoice_event(
+        state, next, "record_payment", actor, .None, .Some(key.clone()),
+        .Some(digest), occurred_at
+    ))
+}
+
+priv fn external_digest(actor: Actor, invoice_id: str, external: ExternalPayment) -> str {
+    digest_parts([
+        "reconcile", actor.id.clone(), invoice_id.clone(),
+        external.adapter_id.clone(), external.tenant_id.clone(),
+        external.external_id.clone(), external.invoice_id.clone(),
+        "${external.amount.amount_minor}", external.amount.currency.clone(),
+        external.method.clone(), external.reference.clone(),
+        external.paid_at.clone(), external.status.clone()
+    ])
+}
+
+// Synthetic payment/accounting adapter reconciliation. Duplicate
+// acknowledgments (same adapter + external id) are idempotent and never
+// record a second payment; conflicting settlement is refused.
+pub fn reconcile_external_payment(
+    state: InvoiceState,
+    actor: Actor,
+    key: str,
+    external: ExternalPayment,
+    occurred_at: str
+) -> Result<InvoiceState, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if !valid_key(key) { return .Err(.IdempotencyKeyRequired) }
+    if actor.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Reconcile) { return .Err(.Unauthorized) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    let digest = external_digest(actor, state.invoice.id, external)
+    match find_invoice_idempotency(state, key) {
+        .Some(existing) => {
+            if existing.action == "reconcile" && existing.actor_id == actor.id &&
+                existing.digest == digest {
+                return .Ok(state.clone())
+            }
+            return .Err(.IdempotencyConflict)
+        },
+        .None => {}
+    }
+    if !stable_id(external.adapter_id, MAX_ID_LEN) ||
+        !stable_id(external.tenant_id, MAX_ID_LEN) ||
+        !stable_id(external.external_id, MAX_ID_LEN) ||
+        !stable_id(external.invoice_id, MAX_ID_LEN) ||
+        !stable_id(external.reference, MAX_ID_LEN) ||
+        !payment_method_valid(external.method) ||
+        !canonical_utc(external.paid_at) ||
+        !money_positive(external.amount) {
+        return .Err(.InvalidReconciliation)
+    }
+    if external.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if external.invoice_id != state.invoice.id ||
+        external.status != "settled" {
+        return .Err(.InvalidReconciliation)
+    }
+    if external.amount.currency != state.invoice.snapshot.currency ||
+        external.amount.amount_minor != state.invoice.snapshot.total_minor.to_i64() {
+        return .Err(.PaymentMismatch)
+    }
+    if state.invoice.status == .Paid {
+        let .Some(existing_payment) = state.invoice.payment.clone() else {
+            return .Err(.ReconciliationConflict)
+        }
+        match existing_payment.adapter_id {
+            .Some(adapter) => {
+                if adapter == external.adapter_id &&
+                    opt_text(existing_payment.external_id) == external.external_id {
+                    return .Ok(state.clone())
+                }
+                return .Err(.ReconciliationConflict)
+            },
+            .None => { return .Err(.ReconciliationConflict) }
+        }
+    }
+    if state.invoice.status != .Issued { return .Err(.InvalidTransition) }
+    if state.history.len() >= MAX_INVOICE_HISTORY { return .Err(.InvoiceLimit) }
+    if state.idempotency.len() >= MAX_INVOICE_IDEMPOTENCY {
+        return .Err(.IdempotencyLimit)
+    }
+    let record = PaymentRecord {
+        id: external.external_id.clone(), tenant_id: external.tenant_id.clone(),
+        invoice_id: external.invoice_id.clone(),
+        amount_minor: external.amount.amount_minor,
+        currency: external.amount.currency.clone(),
+        method: external.method.clone(), reference: external.reference.clone(),
+        paid_at: external.paid_at.clone(), source: "adapter",
+        adapter_id: .Some(external.adapter_id.clone()),
+        external_id: .Some(external.external_id.clone())
+    }
+    let next = state.invoice.clone()
+    next.status = .Paid
+    next.version += 1
+    next.paid_at = .Some(external.paid_at.clone())
+    next.payment = .Some(record)
+    .Ok(append_invoice_event(
+        state, next, "reconcile", actor, .None, .Some(key.clone()),
+        .Some(digest), occurred_at
+    ))
+}
+
+priv fn mapping_valid(mapping: AccountingMapping) -> bool {
+    stable_id(mapping.tenant_id, MAX_ID_LEN) &&
+        stable_id(mapping.adapter_id, MAX_ID_LEN) &&
+        stable_id(mapping.external_account, MAX_ID_LEN) &&
+        stable_id(mapping.debit_account, MAX_ID_LEN) &&
+        stable_id(mapping.credit_account, MAX_ID_LEN)
+}
+
+priv fn export_digest(actor: Actor, invoice: Invoice, mapping: AccountingMapping) -> str {
+    digest_parts([
+        "export", actor.id.clone(), invoice.id.clone(), mapping.tenant_id.clone(),
+        mapping.adapter_id.clone(), mapping.external_account.clone(),
+        mapping.debit_account.clone(), mapping.credit_account.clone(),
+        invoice.snapshot.digest.clone()
+    ])
+}
+
+// Export bounded accounting metadata for a synthetic adapter. Replaying the
+// same key returns the state unchanged and only one export per adapter exists.
+pub fn export_accounting_metadata(
+    state: InvoiceState,
+    actor: Actor,
+    key: str,
+    mapping: AccountingMapping,
+    occurred_at: str
+) -> Result<InvoiceState, BillingError> {
+    if !actor_valid(actor) { return .Err(.InvalidIdentifier) }
+    if !valid_key(key) { return .Err(.IdempotencyKeyRequired) }
+    if actor.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    if !permitted(actor.role, .Export) { return .Err(.Unauthorized) }
+    if !canonical_utc(occurred_at) { return .Err(.InvalidTimestamp) }
+    if !mapping_valid(mapping) { return .Err(.InvalidExport) }
+    if mapping.tenant_id != state.invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    let digest = export_digest(actor, state.invoice, mapping)
+    match find_invoice_idempotency(state, key) {
+        .Some(existing) => {
+            if existing.action == "export" && existing.actor_id == actor.id &&
+                existing.digest == digest {
+                return .Ok(state.clone())
+            }
+            return .Err(.IdempotencyConflict)
+        },
+        .None => {}
+    }
+    if state.invoice.status != .Issued && state.invoice.status != .Paid {
+        return .Err(.InvalidTransition)
+    }
+    for existing in state.invoice.exports {
+        if existing.adapter_id == mapping.adapter_id {
+            return .Err(.AlreadyExported)
+        }
+    }
+    if state.invoice.exports.len() >= MAX_EXPORTS { return .Err(.ExportLimit) }
+    if state.history.len() >= MAX_INVOICE_HISTORY { return .Err(.InvoiceLimit) }
+    if state.idempotency.len() >= MAX_INVOICE_IDEMPOTENCY {
+        return .Err(.IdempotencyLimit)
+    }
+    let export_id = "exp-${state.invoice.exports.len() + 1}"
+    let base = digest_parts([
+        export_id.clone(), state.invoice.tenant_id.clone(),
+        state.invoice.id.clone(), mapping.adapter_id.clone(),
+        mapping.external_account.clone(), mapping.debit_account.clone(),
+        mapping.credit_account.clone(),
+        "${state.invoice.snapshot.total_minor}",
+        state.invoice.snapshot.currency.clone(),
+        occurred_at.clone(), state.invoice.snapshot.digest.clone()
+    ])
+    let export = AccountingExport {
+        export_id, tenant_id: state.invoice.tenant_id.clone(),
+        invoice_id: state.invoice.id.clone(),
+        adapter_id: mapping.adapter_id.clone(),
+        external_account: mapping.external_account.clone(),
+        debit_account: mapping.debit_account.clone(),
+        credit_account: mapping.credit_account.clone(),
+        amount_minor: state.invoice.snapshot.total_minor.to_i64(),
+        currency: state.invoice.snapshot.currency.clone(),
+        exported_at: occurred_at.clone(),
+        invoice_digest: state.invoice.snapshot.digest.clone(),
+        export_digest: base
+    }
+    let exports = state.invoice.exports.clone()
+    exports.push(export.clone())
+    let next = state.invoice.clone()
+    next.version += 1
+    next.exports = exports
+    .Ok(append_invoice_event(
+        state, next, "export", actor, .None, .Some(key.clone()),
+        .Some(digest), occurred_at
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Recipient permissions and redacted/full projections
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum RecipientRole { Customer, Technician, Reviewer, Finance }
+
+@derive(Copy, Eq)
+pub enum InvoiceAccess { Full, Redacted }
+
+@derive(Eq)
+pub struct Recipient {
+    pub id: str
+    pub tenant_id: str
+    pub customer_id: str
+    pub role: RecipientRole
+}
+
+pub fn recipient_valid(recipient: Recipient) -> bool {
+    stable_id(recipient.id, MAX_ID_LEN) &&
+        stable_id(recipient.tenant_id, MAX_ID_LEN) &&
+        stable_id(recipient.customer_id, MAX_ID_LEN)
+}
+
+// Fail-closed recipient policy: cross-tenant access is denied, technicians
+// have no billing access, customers see only issued/paid invoices for their
+// own customer ID and receive a redacted projection.
+pub fn authorize_invoice_access(
+    recipient: Recipient, invoice: Invoice
+) -> Result<InvoiceAccess, BillingError> {
+    if !recipient_valid(recipient) { return .Err(.InvalidIdentifier) }
+    if recipient.tenant_id != invoice.tenant_id { return .Err(.CrossTenantDenied) }
+    match recipient.role {
+        .Finance => .Ok(.Full),
+        .Reviewer => .Ok(.Full),
+        .Technician => .Err(.RecipientDenied),
+        .Customer => {
+            if recipient.customer_id != invoice.customer_id {
+                return .Err(.RecipientDenied)
+            }
+            if invoice.status != .Issued && invoice.status != .Paid {
+                return .Err(.RecipientDenied)
+            }
+            .Ok(.Redacted)
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct PublicLine {
+    pub kind: str
+    pub amount_minor: i64
+    pub currency: str
+}
+
+@derive(std.Json)
+pub struct PublicInvoice {
+    pub id: str
+    pub status: str
+    pub currency: str
+    pub subtotal_minor: u64
+    pub discount_minor: u64
+    pub tax_minor: u64
+    pub total_minor: u64
+    pub issued_at: str
+    pub paid: bool
+    pub lines: Vec<PublicLine>
+}
+
+@derive(std.Json)
+pub struct PublicAttachment {
+    pub id: str
+    pub content_type: str
+    pub byte_size: u64
+    pub sha256: str
+}
+
+@derive(std.Json)
+pub struct PublicExport {
+    pub export_id: str
+    pub adapter_id: str
+    pub external_account: str
+    pub amount_minor: i64
+    pub currency: str
+    pub exported_at: str
+    pub export_digest: str
+}
+
+@derive(std.Json)
+pub struct FullInvoiceProjection {
+    pub id: str
+    pub status: str
+    pub version: u64
+    pub tenant_id: str
+    pub project_id: str
+    pub customer_id: str
+    pub currency: str
+    pub subtotal_minor: u64
+    pub discount_minor: u64
+    pub tax_minor: u64
+    pub total_minor: u64
+    pub snapshot_id: str
+    pub snapshot_digest: str
+    pub rule_id: str
+    pub rule_revision: u64
+    pub rounding_policy: str
+    pub issued_at: str
+    pub approved_by: str
+    pub paid_at: str
+    pub payment_source: str
+    pub attachments: Vec<PublicAttachment>
+    pub exports: Vec<PublicExport>
+}
+
+pub fn redacted_projection(invoice: Invoice) -> PublicInvoice {
+    let lines: Vec<PublicLine> = []
+    for line in invoice.snapshot.lines {
+        lines.push(PublicLine {
+            kind: kind_wire(line.kind), amount_minor: line.amount.amount_minor,
+            currency: line.amount.currency.clone()
+        })
+    }
+    PublicInvoice {
+        id: invoice.id.clone(), status: invoice_status_wire(invoice.status),
+        currency: invoice.snapshot.currency.clone(),
+        subtotal_minor: invoice.snapshot.subtotal_minor,
+        discount_minor: invoice.snapshot.discount_minor,
+        tax_minor: invoice.snapshot.tax_minor,
+        total_minor: invoice.snapshot.total_minor,
+        issued_at: opt_text(invoice.issued_at),
+        paid: invoice.status == .Paid,
+        lines
+    }
+}
+
+pub fn full_projection(invoice: Invoice) -> FullInvoiceProjection {
+    let attachments: Vec<PublicAttachment> = []
+    for item in invoice.attachments {
+        attachments.push(PublicAttachment {
+            id: item.id.clone(), content_type: item.content_type.clone(),
+            byte_size: item.byte_size, sha256: item.sha256.clone()
+        })
+    }
+    let exports: Vec<PublicExport> = []
+    for item in invoice.exports {
+        exports.push(PublicExport {
+            export_id: item.export_id.clone(), adapter_id: item.adapter_id.clone(),
+            external_account: item.external_account.clone(),
+            amount_minor: item.amount_minor, currency: item.currency.clone(),
+            exported_at: item.exported_at.clone(), export_digest: item.export_digest.clone()
+        })
+    }
+    let payment_source = match invoice.payment {
+        .Some(payment) => payment.source.clone(),
+        .None => "-"
+    }
+    FullInvoiceProjection {
+        id: invoice.id.clone(), status: invoice_status_wire(invoice.status),
+        version: invoice.version, tenant_id: invoice.tenant_id.clone(),
+        project_id: invoice.project_id.clone(), customer_id: invoice.customer_id.clone(),
+        currency: invoice.snapshot.currency.clone(),
+        subtotal_minor: invoice.snapshot.subtotal_minor,
+        discount_minor: invoice.snapshot.discount_minor,
+        tax_minor: invoice.snapshot.tax_minor,
+        total_minor: invoice.snapshot.total_minor,
+        snapshot_id: invoice.snapshot.id.clone(),
+        snapshot_digest: invoice.snapshot.digest.clone(),
+        rule_id: invoice.snapshot.rule.rule_id.clone(),
+        rule_revision: invoice.snapshot.rule.revision,
+        rounding_policy: invoice.snapshot.rounding_policy.clone(),
+        issued_at: opt_text(invoice.issued_at),
+        approved_by: opt_text(invoice.approved_by),
+        paid_at: opt_text(invoice.paid_at),
+        payment_source,
+        attachments, exports
+    }
+}
+
+// Returns a JSON document for the recipient: redacted for customers and full
+// metadata (never raw attachment bytes) for finance/reviewer roles.
+pub fn invoice_document_json(
+    recipient: Recipient, invoice: Invoice
+) -> Result<str, BillingError> {
+    let access = match authorize_invoice_access(recipient, invoice) {
+        .Ok(value) => value,
+        .Err(e) => { return .Err(e) }
+    }
+    match access {
+        .Redacted => .Ok(std.json.encode(redacted_projection(invoice))),
+        .Full => .Ok(std.json.encode(full_projection(invoice)))
+    }
+}
