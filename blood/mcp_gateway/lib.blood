@@ -1,0 +1,859 @@
+namespace mcp_gateway
+
+// Read-only MCP gateway core over the kernel capability dispatcher.
+//
+// The gateway is a transport adapter: it never owns policy, never caches a
+// capability menu and never accepts tenant, actor, session or policy inputs
+// from tool arguments. The host composes a server-owned Context from a fresh
+// identity/session decision and passes it with every request. Discovery and
+// invocation both recompute kernel readiness, so revocation, health,
+// dependency, provider and telemetry changes take effect on the next call.
+
+pub const PROTOCOL_VERSION: str = "2025-06-18"
+pub const SERVER_NAME: str = "sip-mcp-gateway"
+pub const SERVER_VERSION: str = "0.1.0"
+pub const MAX_CURSOR_OFFSET: u64 = 1000000
+
+@derive(Copy, Eq)
+pub struct Config {
+    pub max_request_bytes: u64
+    pub max_response_bytes: u64
+    pub max_tools: u64
+    pub max_page_size: u64
+    pub max_metadata_bytes: u64
+    pub max_tool_description_bytes: u64
+    pub max_key_bytes: u64
+    pub max_cursor_len: u64
+}
+
+pub fn default_config() -> Config {
+    Config {
+        max_request_bytes: 16384,
+        max_response_bytes: 32768,
+        max_tools: 64,
+        max_page_size: 20,
+        max_metadata_bytes: 16384,
+        max_tool_description_bytes: 128,
+        max_key_bytes: 128,
+        max_cursor_len: 160
+    }
+}
+
+pub fn config_valid(config: Config) -> bool {
+    if config.max_request_bytes < 256 || config.max_request_bytes > 1048576 {
+        return false
+    }
+    if config.max_response_bytes < 512 || config.max_response_bytes > 1048576 {
+        return false
+    }
+    if config.max_tools == 0 || config.max_tools > 128 { return false }
+    if config.max_page_size == 0 || config.max_page_size > 100 { return false }
+    if config.max_metadata_bytes < 256 || config.max_metadata_bytes > 262144 {
+        return false
+    }
+    if config.max_tool_description_bytes < 16 ||
+        config.max_tool_description_bytes > 512 { return false }
+    if config.max_key_bytes == 0 || config.max_key_bytes > 256 { return false }
+    if config.max_cursor_len < 80 || config.max_cursor_len > 256 { return false }
+    true
+}
+
+// Server-owned request context. tenant_ref and actor_ref live on the kernel
+// Session populated by the host identity adapter; the gateway never reads them
+// from JSON-RPC parameters or tool arguments.
+pub struct Context {
+    pub session: kernel.Session
+    pub client_id: str
+    pub traceparent: Option<str>
+    pub metadata_budget: u64
+}
+
+pub fn context_valid(context: Context) -> bool {
+    let session = context.session
+    if !kernel.token_valid(context.client_id) || context.client_id.len() > 64 {
+        return false
+    }
+    if context.metadata_budget == 0 { return false }
+    if session.tenant_ref == 0 || session.actor_ref == 0 { return false }
+    if session.organization.trim().is_empty() || session.actor.trim().is_empty() {
+        return false
+    }
+    match context.traceparent {
+        .Some(value) => sdk.validate_traceparent(value),
+        .None => true
+    }
+}
+
+pub fn context_from_session(
+    session: kernel.Session,
+    client_id: str,
+    traceparent: Option<str>,
+    metadata_budget: u64
+) -> Option<Context> {
+    let context = Context {
+        session: session.clone(),
+        client_id: client_id.clone(),
+        traceparent: traceparent.clone(),
+        metadata_budget
+    }
+    if !context_valid(context) { return .None }
+    .Some(context)
+}
+
+pub fn effective_metadata_budget(config: Config, context: Context) -> u64 {
+    if context.metadata_budget < config.max_metadata_bytes {
+        context.metadata_budget
+    } else {
+        config.max_metadata_bytes
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RpcError {
+    Parse,
+    InvalidRequest,
+    MethodNotFound,
+    InvalidParams,
+    Unavailable,
+    Internal
+}
+
+pub fn rpc_code(error: RpcError) -> i64 {
+    match error {
+        .Parse => -32700,
+        .InvalidRequest => -32600,
+        .MethodNotFound => -32601,
+        .InvalidParams => -32602,
+        .Unavailable => -32001,
+        .Internal => -32603
+    }
+}
+
+pub fn rpc_message(error: RpcError) -> str {
+    match error {
+        .Parse => "Parse error",
+        .InvalidRequest => "Invalid Request",
+        .MethodNotFound => "Method not found",
+        .InvalidParams => "Invalid params",
+        .Unavailable => "Unavailable",
+        .Internal => "Internal error"
+    }
+}
+
+priv fn v_null() -> std.json.Value {
+    std.json.Value.Null
+}
+
+priv fn v_bool(value: bool) -> std.json.Value {
+    std.json.Value.Bool { value }
+}
+
+priv fn v_str(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+priv fn v_u64(value: u64) -> std.json.Value {
+    let text: str = ""
+    text.push_u64(value)
+    std.json.Value.Number { value: std.json.Number { text } }
+}
+
+priv fn v_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items {
+        out.push(item.clone())
+    }
+    std.json.Value.List { items: out }
+}
+
+priv fn empty_object() -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn bounded_text(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let cut = text.floor_char_boundary(limit)
+    let out = std.bytes.Bytes.with_capacity(cut)
+    for i in 0..cut {
+        out.push_byte(text.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != values.len() { return .None }
+            for i in 0..keys.len() {
+                if keys.get(i) == key {
+                    return .Some(values.get(i).clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+// Every JSON object the gateway interprets has unique keys and only the
+// allowlisted members for that layer. Raw manifests, policy objects and
+// authority fields can never slip through as ignored metadata.
+pub fn object_valid(v: std.json.Value, allowed: Vec<str>) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != values.len() { return false }
+            let seen: Vec<str> = []
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if seen.contains(key) || !allowed.contains(key) { return false }
+                seen.push(key.clone())
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn valid_id(v: std.json.Value) -> bool {
+    match v {
+        .Str { value } => value.len() <= 64,
+        .Number { value } => value.text.len() > 0 && value.text.len() <= 32,
+        _ => false
+    }
+}
+
+priv fn valid_method(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => {
+            if value.is_empty() || value.len() > 64 { return .None }
+            for i in 0..value.len() {
+                let b = value.byte(i)
+                if b < 33 || b > 126 { return .None }
+            }
+            .Some(value.clone())
+        }
+        _ => .None
+    }
+}
+
+priv fn digits(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        let digit = (b - 48).to_u64()
+        if value > (std.u64.MAX - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+@derive(std.Json)
+priv struct CursorBinding {
+    version: u64
+    scope: str
+    tenant_ref: u64
+    actor_ref: u64
+    client_id: str
+    epoch: u64
+    offset: u64
+    limit: u64
+    tool: Option<str>
+    key_digest: Option<str>
+}
+
+priv fn cursor_digest(binding: CursorBinding) -> str {
+    sha256_hex(std.json.encode(binding))
+}
+
+priv fn cursor_for(binding: CursorBinding) -> str {
+    let digest = cursor_digest(binding)
+    "v1:${binding.offset}:${binding.limit}:$digest"
+}
+
+priv fn parse_cursor(config: Config, token: str, template: CursorBinding) -> Option<(u64, u64)> {
+    if token.is_empty() || token.len() > config.max_cursor_len { return .None }
+    let parts = token.split(":")
+    if parts.len() != 4 || parts[0] != "v1" { return .None }
+    let .Some(offset) = digits(parts[1]) else { return .None }
+    let .Some(limit) = digits(parts[2]) else { return .None }
+    if offset > MAX_CURSOR_OFFSET || limit == 0 || limit > config.max_page_size {
+        return .None
+    }
+    let binding = CursorBinding {
+        version: 1,
+        scope: template.scope.clone(),
+        tenant_ref: template.tenant_ref,
+        actor_ref: template.actor_ref,
+        client_id: template.client_id.clone(),
+        epoch: template.epoch,
+        offset,
+        limit,
+        tool: template.tool.clone(),
+        key_digest: template.key_digest.clone()
+    }
+    if cursor_digest(binding) != parts[3] { return .None }
+    .Some((offset, limit))
+}
+
+priv fn resolve_page(
+    config: Config,
+    request_limit: Option<u64>,
+    cursor: Option<str>,
+    template: CursorBinding
+) -> Option<(u64, u64)> {
+    match cursor {
+        .Some(token) => {
+            let .Some((offset, cursor_limit)) = parse_cursor(config, token, template) else {
+                return .None
+            }
+            match request_limit {
+                .Some(limit) => {
+                    if limit != cursor_limit { return .None }
+                }
+                .None => {}
+            }
+            .Some((offset, cursor_limit))
+        }
+        .None => {
+            let limit = match request_limit {
+                .Some(value) => value,
+                .None => config.max_page_size
+            }
+            if limit == 0 || limit > config.max_page_size { return .None }
+            .Some((0, limit))
+        }
+    }
+}
+
+priv fn session_binding(
+    context: Context,
+    scope: str,
+    offset: u64,
+    limit: u64,
+    tool: Option<str>,
+    key_digest: Option<str>
+) -> CursorBinding {
+    CursorBinding {
+        version: 1,
+        scope: scope.clone(),
+        tenant_ref: context.session.tenant_ref,
+        actor_ref: context.session.actor_ref,
+        client_id: context.client_id.clone(),
+        epoch: context.session.epoch,
+        offset,
+        limit,
+        tool: tool.clone(),
+        key_digest: key_digest.clone()
+    }
+}
+
+priv fn key_valid(key: str, config: Config) -> bool {
+    if key.is_empty() || key.len() > config.max_key_bytes { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn evidence_id(context: Context, tool: str, outcome: str) -> str {
+    let material = "mcp.evidence.v1|${context.session.tenant_ref}|${context.session.actor_ref}|${context.client_id}|${context.session.epoch}|${tool}|${outcome}"
+    "ev:${sha256_hex(material)}"
+}
+
+priv fn evidence_meta(context: Context, tool: str, outcome: str) -> std.json.Value {
+    let tool_name = if tool.len() > 64 { "" } else { tool.clone() }
+    let meta = std.json.object()
+    meta.push("evidenceId", v_str(evidence_id(context, tool_name, outcome)))
+    meta.push("kind", v_str("lookup"))
+    meta.push("outcome", v_str(outcome))
+    meta.push("readOnly", v_bool(true))
+    match context.traceparent {
+        .Some(value) => {
+            meta.push("traceparent", v_str(value))
+        }
+        .None => {}
+    }
+    std.json.ObjectBuilder.finish(move meta)
+}
+
+priv fn response_value(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("jsonrpc", v_str("2.0"))
+    out.push("id", id)
+    out.push("result", result)
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn error_value(id: std.json.Value, error: RpcError) -> std.json.Value {
+    let detail = std.json.object()
+    detail.push("code", std.json.Value.Number { value: std.json.Number { text: i64_text(rpc_code(error)) } })
+    detail.push("message", v_str(rpc_message(error)))
+    let out = std.json.object()
+    out.push("jsonrpc", v_str("2.0"))
+    out.push("id", id)
+    out.push("error", std.json.ObjectBuilder.finish(move detail))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn i64_text(value: i64) -> str {
+    let text: str = ""
+    text.push_i64(value)
+    text
+}
+
+priv fn encode_bounded(id: std.json.Value, value: std.json.Value, config: Config) -> str {
+    let encoded = std.json.encode(value)
+    if encoded.len() <= config.max_response_bytes { return encoded }
+    let fallback = std.json.encode(error_value(id, .Internal))
+    if fallback.len() <= config.max_response_bytes { return fallback }
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Unavailable\"}}"
+}
+
+priv fn descriptor_for(host: kernel.Host, capability: str) -> Option<sdk.Descriptor> {
+    for item in host.installed {
+        let d = item.binding.expected
+        if d.capabilities.len() == 1 &&
+            d.capabilities[0] == capability &&
+            sdk.plugin_descriptor_valid(d) {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+priv fn input_schema(config: Config) -> std.json.Value {
+    let key_schema = std.json.object()
+    key_schema.push("type", v_str("string"))
+    key_schema.push("minLength", v_u64(1))
+    key_schema.push("maxLength", v_u64(config.max_key_bytes))
+
+    let limit_schema = std.json.object()
+    limit_schema.push("type", v_str("integer"))
+    limit_schema.push("minimum", v_u64(1))
+    limit_schema.push("maximum", v_u64(config.max_page_size))
+
+    let cursor_schema = std.json.object()
+    cursor_schema.push("type", v_str("string"))
+    cursor_schema.push("maxLength", v_u64(config.max_cursor_len))
+
+    let props = std.json.object()
+    props.push("key", std.json.ObjectBuilder.finish(move key_schema))
+    props.push("limit", std.json.ObjectBuilder.finish(move limit_schema))
+    props.push("cursor", std.json.ObjectBuilder.finish(move cursor_schema))
+
+    let required = v_list([v_str("key")])
+
+    let schema = std.json.object()
+    schema.push("type", v_str("object"))
+    schema.push("properties", std.json.ObjectBuilder.finish(move props))
+    schema.push("required", required)
+    schema.push("additionalProperties", v_bool(false))
+    std.json.ObjectBuilder.finish(move schema)
+}
+
+priv fn annotations_value() -> std.json.Value {
+    let out = std.json.object()
+    out.push("readOnlyHint", v_bool(true))
+    out.push("destructiveHint", v_bool(false))
+    out.push("idempotentHint", v_bool(true))
+    out.push("openWorldHint", v_bool(false))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn build_tool(
+    capability: str,
+    descriptor: sdk.Descriptor,
+    schema: std.json.Value,
+    config: Config
+) -> Option<std.json.Value> {
+    if !sdk.stable_code_valid(capability) || capability.len() > 64 { return .None }
+    if !kernel.token_valid(descriptor.id) ||
+        !kernel.token_valid(descriptor.version) ||
+        !kernel.token_valid(descriptor.sip_version) ||
+        !sdk.stable_code_valid(descriptor.plugin_type) { return .None }
+    let raw_description = "Read-only lookup for ${capability} from ${descriptor.id} ${descriptor.version}."
+    let description = bounded_text(raw_description, config.max_tool_description_bytes)
+    let tool = std.json.object()
+    tool.push("name", v_str(capability))
+    tool.push("description", v_str(description))
+    tool.push("inputSchema", schema)
+    tool.push("annotations", annotations_value())
+    .Some(std.json.ObjectBuilder.finish(move tool))
+}
+
+priv fn catalog_entries(
+    host: kernel.Host,
+    policy: kernel.Policy,
+    context: Context,
+    config: Config
+) -> Vec<std.json.Value> {
+    let entries: Vec<std.json.Value> = []
+    let schema = input_schema(config)
+    let capabilities = kernel.discover(host, policy, context.session)
+    for capability in capabilities {
+        if entries.len() >= config.max_tools { break }
+        let .Some(descriptor) = descriptor_for(host, capability) else { continue }
+        let .Some(tool) = build_tool(capability, descriptor, schema, config) else {
+            continue
+        }
+        entries.push(tool)
+    }
+    entries
+}
+
+priv fn list_tools_result(
+    host: kernel.Host,
+    policy: kernel.Policy,
+    context: Context,
+    config: Config,
+    request_limit: Option<u64>,
+    cursor: Option<str>
+) -> Result<std.json.Value, RpcError> {
+    let template = session_binding(context, "tools/list", 0, 0, .None, .None)
+    let .Some((offset, limit)) = resolve_page(config, request_limit, cursor, template) else {
+        return .Err(.InvalidParams)
+    }
+    let entries = catalog_entries(host, policy, context, config)
+    let total = entries.len()
+    let budget = effective_metadata_budget(config, context)
+    let tools: Vec<std.json.Value> = []
+    let metadata_bytes: u64 = 0
+    if offset <= total {
+        for i in offset..total {
+            if tools.len() >= limit { break }
+            let tool = entries[i]
+            let encoded_len = std.json.encode(tool.clone()).len()
+            let separator = if tools.is_empty() { 0 } else { 1 }
+            if metadata_bytes + separator + encoded_len > budget { break }
+            tools.push(tool.clone())
+            metadata_bytes += separator + encoded_len
+        }
+    }
+    let next_offset = offset + tools.len()
+    let next_cursor: Option<str> = if !tools.is_empty() && next_offset < total {
+        .Some(cursor_for(session_binding(
+            context, "tools/list", next_offset, limit, .None, .None
+        )))
+    } else {
+        .None
+    }
+    let result = std.json.object()
+    result.push("tools", v_list(tools))
+    match next_cursor {
+        .Some(value) => {
+            result.push("nextCursor", v_str(value))
+        }
+        .None => {}
+    }
+    let meta = std.json.object()
+    meta.push("outcome", v_str("ok"))
+    meta.push("readOnly", v_bool(true))
+    meta.push("metadataBytes", v_u64(metadata_bytes))
+    match context.traceparent {
+        .Some(value) => {
+            meta.push("traceparent", v_str(value))
+        }
+        .None => {}
+    }
+    result.push("_meta", std.json.ObjectBuilder.finish(move meta))
+    .Ok(std.json.ObjectBuilder.finish(move result))
+}
+
+priv fn tool_error_result(context: Context, tool: str, outcome: str, message: str) -> std.json.Value {
+    let item = std.json.object()
+    item.push("type", v_str("text"))
+    item.push("text", v_str(message))
+    let result = std.json.object()
+    result.push("content", v_list([std.json.ObjectBuilder.finish(move item)]))
+    result.push("isError", v_bool(true))
+    result.push("_meta", evidence_meta(context, tool, outcome))
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn unavailable_tool_result(context: Context, tool: str) -> std.json.Value {
+    tool_error_result(context, tool, "unavailable", "unavailable")
+}
+
+priv fn page_list_result(
+    context: Context,
+    tool: str,
+    value: std.json.Value,
+    offset: u64,
+    limit: u64,
+    key_digest: str
+) -> (std.json.Value, Option<str>) {
+    match value {
+        .List { items } => {
+            let total = items.len()
+            let end_raw = offset + limit
+            let end = if end_raw < total { end_raw } else { total }
+            let page: Vec<std.json.Value> = []
+            if offset < total {
+                for i in offset..end {
+                    page.push(items.get(i).clone())
+                }
+            }
+            let next_cursor: Option<str> = if end < total && !page.is_empty() {
+                .Some(cursor_for(session_binding(
+                    context, "tools/call", end, limit, .Some(tool.clone()),
+                    .Some(key_digest.clone())
+                )))
+            } else {
+                .None
+            }
+            (v_list(page), next_cursor)
+        }
+        _ => (value.clone(), .None)
+    }
+}
+
+priv fn call_tool_result(
+    host: kernel.Host,
+    policy: kernel.Policy,
+    context: Context,
+    config: Config,
+    tool: str,
+    key: str,
+    request_limit: Option<u64>,
+    cursor: Option<str>
+) -> Result<std.json.Value, RpcError> {
+    let key_digest = sha256_hex(key)
+    let template = session_binding(
+        context, "tools/call", 0, 0, .Some(tool.clone()), .Some(key_digest.clone())
+    )
+    let .Some((offset, limit)) = resolve_page(config, request_limit, cursor, template) else {
+        return .Err(.InvalidParams)
+    }
+    let capabilities = kernel.discover(host, policy, context.session)
+    if !capabilities.contains(tool) {
+        return .Ok(unavailable_tool_result(context, tool))
+    }
+    let reply = kernel.invoke(host, policy, context.session, tool, key)
+    if reply.outcome != .Found {
+        return .Ok(unavailable_tool_result(context, tool))
+    }
+    let .Some(data) = reply.data else {
+        return .Ok(unavailable_tool_result(context, tool))
+    }
+    let parsed = try std.json.Value.parse(data)
+    let .Ok(value) = parsed else {
+        return .Err(.Internal)
+    }
+    let (output, next_cursor) = page_list_result(context, tool, value, offset, limit, key_digest)
+    let text = std.json.encode(output)
+    let item = std.json.object()
+    item.push("type", v_str("text"))
+    item.push("text", v_str(text))
+    let result = std.json.object()
+    result.push("content", v_list([std.json.ObjectBuilder.finish(move item)]))
+    result.push("isError", v_bool(false))
+    let meta = std.json.object()
+    meta.push("evidenceId", v_str(evidence_id(context, tool, "ok")))
+    meta.push("kind", v_str("lookup"))
+    meta.push("outcome", v_str("ok"))
+    meta.push("readOnly", v_bool(true))
+    match context.traceparent {
+        .Some(value) => {
+            meta.push("traceparent", v_str(value))
+        }
+        .None => {}
+    }
+    match next_cursor {
+        .Some(value) => {
+            meta.push("nextCursor", v_str(value))
+        }
+        .None => {}
+    }
+    result.push("_meta", std.json.ObjectBuilder.finish(move meta))
+    .Ok(std.json.ObjectBuilder.finish(move result))
+}
+
+priv fn dispatch(
+    host: kernel.Host,
+    policy: kernel.Policy,
+    context: Context,
+    config: Config,
+    method: str,
+    params: std.json.Value
+) -> Result<std.json.Value, RpcError> {
+    match method {
+        "initialize" => {
+            if !object_valid(params, ["protocolVersion", "capabilities", "clientInfo"]) {
+                return .Err(.InvalidParams)
+            }
+            let .Some(version_value) = field(params, "protocolVersion") else {
+                return .Err(.InvalidParams)
+            }
+            let .Str { value: version } = version_value else {
+                return .Err(.InvalidParams)
+            }
+            if version != PROTOCOL_VERSION { return .Err(.InvalidParams) }
+            let .Some(caps_value) = field(params, "capabilities") else {
+                return init_result()
+            }
+            if !caps_value.is_object() { return .Err(.InvalidParams) }
+            let .Some(info_value) = field(params, "clientInfo") else {
+                return init_result()
+            }
+            if !info_value.is_object() { return .Err(.InvalidParams) }
+            init_result()
+        }
+        "tools/list" => {
+            if !object_valid(params, ["cursor", "limit"]) { return .Err(.InvalidParams) }
+            let cursor: Option<str> = match field(params, "cursor") {
+                .None => .None,
+                .Some(value) => match value {
+                    .Str { value } => {
+                        if value.len() > config.max_cursor_len { return .Err(.InvalidParams) }
+                        .Some(value.clone())
+                    }
+                    _ => { return .Err(.InvalidParams) }
+                }
+            }
+            let limit: Option<u64> = match field(params, "limit") {
+                .None => .None,
+                .Some(value) => match value {
+                    .Number { value: number } => {
+                        let decoded = try std.json.decode<u64>(number.text)
+                        let .Ok(limit) = decoded else { return .Err(.InvalidParams) }
+                        .Some(limit)
+                    }
+                    _ => { return .Err(.InvalidParams) }
+                }
+            }
+            list_tools_result(host, policy, context, config, limit, cursor)
+        }
+        "tools/call" => {
+            if !object_valid(params, ["name", "arguments"]) {
+                return .Err(.InvalidParams)
+            }
+            let .Some(name_value) = field(params, "name") else {
+                return .Err(.InvalidParams)
+            }
+            let .Str { value: tool } = name_value else {
+                return .Err(.InvalidParams)
+            }
+            if !sdk.stable_code_valid(tool) || tool.len() > 64 {
+                return .Err(.InvalidParams)
+            }
+            let arguments = match field(params, "arguments") {
+                .None => empty_object(),
+                .Some(value) => value
+            }
+            if !object_valid(arguments, ["key", "limit", "cursor"]) {
+                return .Err(.InvalidParams)
+            }
+            let .Some(key_value) = field(arguments, "key") else {
+                return .Err(.InvalidParams)
+            }
+            let .Str { value: key } = key_value else {
+                return .Err(.InvalidParams)
+            }
+            if !key_valid(key, config) { return .Err(.InvalidParams) }
+            let cursor: Option<str> = match field(arguments, "cursor") {
+                .None => .None,
+                .Some(value) => match value {
+                    .Str { value } => {
+                        if value.len() > config.max_cursor_len { return .Err(.InvalidParams) }
+                        .Some(value.clone())
+                    }
+                    _ => { return .Err(.InvalidParams) }
+                }
+            }
+            let limit: Option<u64> = match field(arguments, "limit") {
+                .None => .None,
+                .Some(value) => match value {
+                    .Number { value: number } => {
+                        let decoded = try std.json.decode<u64>(number.text)
+                        let .Ok(limit) = decoded else { return .Err(.InvalidParams) }
+                        .Some(limit)
+                    }
+                    _ => { return .Err(.InvalidParams) }
+                }
+            }
+            call_tool_result(host, policy, context, config, tool, key, limit, cursor)
+        }
+        _ => .Err(.MethodNotFound)
+    }
+}
+
+priv fn init_result() -> Result<std.json.Value, RpcError> {
+    let tools_caps = std.json.object()
+    tools_caps.push("listChanged", v_bool(false))
+    let caps = std.json.object()
+    caps.push("tools", std.json.ObjectBuilder.finish(move tools_caps))
+    let info = std.json.object()
+    info.push("name", v_str(SERVER_NAME))
+    info.push("version", v_str(SERVER_VERSION))
+    let result = std.json.object()
+    result.push("protocolVersion", v_str(PROTOCOL_VERSION))
+    result.push("capabilities", std.json.ObjectBuilder.finish(move caps))
+    result.push("serverInfo", std.json.ObjectBuilder.finish(move info))
+    result.push("readOnly", v_bool(true))
+    .Ok(std.json.ObjectBuilder.finish(move result))
+}
+
+// Process one JSON-RPC request document for a host-resolved context. Every
+// request is re-authorized from current kernel state; no catalog or grant is
+// cached between calls.
+pub fn handle(
+    host: kernel.Host,
+    policy: kernel.Policy,
+    context: Context,
+    config: Config,
+    encoded: str
+) -> str {
+    if !config_valid(config) {
+        return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Unavailable\"}}"
+    }
+    if encoded.len() > config.max_request_bytes {
+        return encode_bounded(v_null(), error_value(v_null(), .InvalidRequest), config)
+    }
+    let parsed = try std.json.Value.parse(encoded)
+    let .Ok(request) = parsed else {
+        return encode_bounded(v_null(), error_value(v_null(), .Parse), config)
+    }
+    if !object_valid(request.clone(), ["jsonrpc", "id", "method", "params"]) {
+        return encode_bounded(v_null(), error_value(v_null(), .InvalidRequest), config)
+    }
+    let .Some(version_value) = field(request, "jsonrpc") else {
+        return encode_bounded(v_null(), error_value(v_null(), .InvalidRequest), config)
+    }
+    let .Str { value: version } = version_value else {
+        return encode_bounded(v_null(), error_value(v_null(), .InvalidRequest), config)
+    }
+    if version != "2.0" {
+        return encode_bounded(v_null(), error_value(v_null(), .InvalidRequest), config)
+    }
+    let .Some(id_value) = field(request, "id") else {
+        return encode_bounded(v_null(), error_value(v_null(), .InvalidRequest), config)
+    }
+    if !valid_id(id_value) {
+        return encode_bounded(v_null(), error_value(v_null(), .InvalidRequest), config)
+    }
+    let .Some(method_value) = field(request, "method") else {
+        return encode_bounded(id_value, error_value(id_value, .InvalidRequest), config)
+    }
+    let .Some(method) = valid_method(method_value) else {
+        return encode_bounded(id_value, error_value(id_value, .InvalidRequest), config)
+    }
+    if !context_valid(context) {
+        return encode_bounded(id_value, error_value(id_value, .Unavailable), config)
+    }
+    let params = match field(request, "params") {
+        .Some(value) => value,
+        .None => empty_object()
+    }
+    match dispatch(host, policy, context, config, method, params) {
+        .Ok(result) => encode_bounded(id_value, response_value(id_value, result), config),
+        .Err(error) => encode_bounded(id_value, error_value(id_value, error), config)
+    }
+}
