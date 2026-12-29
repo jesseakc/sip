@@ -524,6 +524,80 @@ class Contracts(unittest.TestCase):
             self.assertFalse(failed["committed"])
             self.assertFalse(failed["mutated"])
 
+    def test_identity_access_boundaries_and_demo(self):
+        success = run("access", "north-admin-access", "sip_assets_get", "A1")
+        self.assertEqual(json.loads(success.stdout), {"id": "A1", "name": "North pump"})
+        check_event(parse_stderr(success), EVENTS["events"]["success"])
+
+        south = run("access", "south-admin-access", "sip_assets_get", "A1")
+        self.assertEqual(json.loads(south.stdout), {"id": "A1", "name": "South fan"})
+        check_event(parse_stderr(south), {
+            **EVENTS["events"]["success"], "tenant_ref": 2, "actor_ref": 2})
+        viewer = run("access", "north-viewer-access", "sip_assets_get", "A1")
+        self.assertEqual(json.loads(viewer.stdout), {"id": "A1", "name": "North pump"})
+        check_event(parse_stderr(viewer), {
+            **EVENTS["events"]["success"], "tenant_ref": 1, "actor_ref": 3})
+
+        # Legacy synthetic session controls and diagnostic env flags cannot
+        # grant or alter identity decisions.
+        protected = run("access", "north-admin-access", "sip_assets_get", "A1",
+                        env={"SIP_DEMO_SESSION": "denied",
+                             "SIP_DIAGNOSTICS": "trusted"})
+        self.assertEqual(json.loads(protected.stdout), {"id": "A1", "name": "North pump"})
+        check_event(parse_stderr(protected), EVENTS["events"]["success"])
+
+        marker = "identity-key-marker-do-not-log"
+        denial_tokens = (
+            "north-admin-refresh", "north-stale-access", "north-disabled-access",
+            "north-inactive-membership-access", "foreign-claim-access",
+            "north-revoked-access", "unknown-token-marker",
+        )
+        normalized = []
+        detail_codes = ('"code":"denied"', '"code":"stale_session"',
+                        '"code":"wrong_purpose"', '"code":"revoked"')
+        for token in denial_tokens:
+            with self.subTest(token=token):
+                p = run("access", token, "sip_assets_get", marker, rc=1,
+                        env={"SIP_DEMO_SESSION": "denied"})
+                self.assertEqual(p.stdout, "")
+                event = parse_stderr(p)
+                normalized.append(check_event(
+                    event, EVENTS["events"]["public_refusal"]))
+                self.assertNotIn(marker, p.stderr)
+                self.assertNotIn(token, p.stderr)
+                for code in detail_codes:
+                    self.assertNotIn(code, p.stderr)
+        self.assertEqual(len({(e["tenant_ref"], e["actor_ref"], e["code"],
+                               e["operation"]) for e in normalized}), 1)
+
+        demo = json.loads(run("identity-demo").stdout)
+        self.assertEqual(demo["schema_version"], 1)
+        self.assertEqual(demo["active_organization"], "north")
+        self.assertEqual(demo["active_actor"], "alice")
+        self.assertEqual((demo["active_tenant_ref"], demo["active_actor_ref"]), (1, 1))
+        self.assertTrue(demo["logout_applied"])
+        self.assertTrue(demo["bootstrap_closed"])
+        rows = {row["case"]: row for row in demo["rows"]}
+        self.assertIn("active_dispatch", rows)
+        for case in ("active_dispatch", "active_direct", "active_cached",
+                     "active_cached_hit", "active_job", "viewer_read"):
+            self.assertEqual(rows[case]["outcome"], "ok", case)
+            self.assertEqual(json.loads(rows[case]["data"]),
+                             {"id": "A1", "name": "North pump"}, case)
+        self.assertEqual(rows["south_tenant"]["outcome"], "ok")
+        self.assertEqual(json.loads(rows["south_tenant"]["data"]),
+                         {"id": "A1", "name": "South fan"})
+        for row in demo["rows"]:
+            if row["case"] not in ("active_dispatch", "active_direct", "active_cached",
+                                   "active_cached_hit", "active_job", "viewer_read",
+                                   "south_tenant"):
+                self.assertEqual(row["outcome"], "unavailable", row["case"])
+                self.assertIsNone(row["data"], row["case"])
+        raw_demo = run("identity-demo").stdout
+        for secret in ("north-admin-access", "north-admin-refresh",
+                       "synthetic-bootstrap-secret", "token"):
+            self.assertNotIn(secret, raw_demo)
+
     def test_plugin_packages_depend_only_on_sdk(self):
         for folder in [ROOT / "kernel", *sorted((ROOT / "plugins").glob("*"))]:
             if not folder.is_dir():
@@ -544,6 +618,11 @@ class Contracts(unittest.TestCase):
             re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', audit_package),
             ["sdk", "kernel"])
         self.assertRegex(audit_package, r'caps:\s*\[\.Fs\]')
+        identity_package = (ROOT / "identity/package.blood").read_text()
+        self.assertEqual(
+            re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', identity_package),
+            ["sdk", "kernel"])
+        self.assertRegex(identity_package, r'caps:\s*\[\s*\]')
 
 
 if __name__ == "__main__":

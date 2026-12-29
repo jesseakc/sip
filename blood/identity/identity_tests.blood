@@ -1,0 +1,538 @@
+namespace identity
+
+priv fn test_health() -> sdk.Health { sdk.healthy() }
+priv fn test_error_text(code: sdk.ErrorCode) -> str { sdk.error_text(code) }
+priv fn test_log(sink: sdk.Sink, code: str) -> bool { sdk.emit_log(sink, code) }
+priv fn test_metric(sink: sdk.Sink, code: str, value: u64) -> bool { sdk.emit_metric(sink, code, value) }
+priv fn test_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool { sdk.emit_trace(sink, traceparent, code) }
+priv fn test_audit(sink: sdk.AuditSink, code: str) -> bool { sdk.emit_audit(sink, code) }
+
+priv fn test_telemetry() -> sdk.Telemetry {
+    sdk.Telemetry {
+        interface_version: 1, health: test_health, errors: test_error_text,
+        log: test_log, metric: test_metric, trace: test_trace, audit: test_audit
+    }
+}
+
+priv fn allowed_origin() -> str { "https://console.sip.example" }
+
+priv fn request(token: str) -> Request {
+    Request {
+        token: token.clone(), origin: "https://console.sip.example",
+        peer: "10.0.0.1", forwarded_proto: ""
+    }
+}
+
+priv fn directory() -> Directory {
+    Directory {
+        accounts: [
+            Account { id: "alice", actor_ref: 1, active: true, auth_epoch: 1 },
+            Account { id: "bob", actor_ref: 2, active: true, auth_epoch: 1 },
+            Account { id: "vera", actor_ref: 3, active: true, auth_epoch: 1 },
+            Account { id: "disabled", actor_ref: 4, active: false, auth_epoch: 1 },
+            Account { id: "mira", actor_ref: 5, active: true, auth_epoch: 1 }
+        ],
+        memberships: [
+            Membership { actor: "alice", organization: "north", tenant_ref: 1, role: .Admin, active: true },
+            Membership { actor: "bob", organization: "south", tenant_ref: 2, role: .Manager, active: true },
+            Membership { actor: "vera", organization: "north", tenant_ref: 1, role: .Viewer, active: true },
+            Membership { actor: "disabled", organization: "north", tenant_ref: 1, role: .Admin, active: true },
+            Membership { actor: "mira", organization: "north", tenant_ref: 1, role: .Viewer, active: false }
+        ],
+        tokens: [
+            Token { value: "tok-alice-access", actor: "alice", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            Token { value: "tok-alice-refresh", actor: "alice", organization: "north", purpose: .Refresh, epoch: 1, revoked: false },
+            Token { value: "tok-alice-stale", actor: "alice", organization: "north", purpose: .Access, epoch: 0, revoked: false },
+            Token { value: "tok-alice-revoked", actor: "alice", organization: "north", purpose: .Access, epoch: 1, revoked: true },
+            Token { value: "tok-alice-south-claim", actor: "alice", organization: "south", purpose: .Access, epoch: 1, revoked: false },
+            Token { value: "tok-bob-access", actor: "bob", organization: "south", purpose: .Access, epoch: 1, revoked: false },
+            Token { value: "tok-bob-foreign", actor: "bob", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            Token { value: "tok-vera-access", actor: "vera", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            Token { value: "tok-disabled-access", actor: "disabled", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            Token { value: "tok-mira-access", actor: "mira", organization: "north", purpose: .Access, epoch: 1, revoked: false }
+        ],
+        allowed_origins: ["https://console.sip.example"],
+        trusted_proxies: ["10.0.0.9"],
+        require_https: true,
+        bootstrap_token: "bootstrap-secret-synthetic",
+        bootstrapped: false
+    }
+}
+
+priv fn empty_directory() -> Directory {
+    Directory {
+        accounts: [],
+        memberships: [],
+        tokens: [],
+        allowed_origins: ["https://console.sip.example"],
+        trusted_proxies: ["10.0.0.9"],
+        require_https: true,
+        bootstrap_token: "bootstrap-secret-synthetic",
+        bootstrapped: false
+    }
+}
+
+priv fn policy(organization: str) -> kernel.Policy {
+    kernel.Policy { organization: organization.clone(), enabled: ["identity-probe"] }
+}
+
+priv fn policies() -> Vec<kernel.Policy> {
+    [policy("north"), policy("south")]
+}
+
+priv fn north_policy() -> Vec<kernel.Policy> {
+    [policy("north")]
+}
+
+priv fn south_policy() -> Vec<kernel.Policy> {
+    [policy("south")]
+}
+
+priv fn probe_lookup(organization: str, key: str) -> Option<str> {
+    .Some("probe:$organization:$key")
+}
+
+priv fn tenant_lookup(organization: str, key: str) -> Option<str> {
+    if key == "absent" { return .None }
+    .Some("probe:$organization:$key")
+}
+
+priv fn sentinel_lookup(_organization: str, _key: str) -> Option<str> {
+    .Some("handler-executed-marker")
+}
+
+priv fn trap_lookup(_organization: str, _key: str) -> Option<str> {
+    assert false
+    .Some("handler-executed-marker")
+}
+
+priv fn loaded(binding: sdk.Binding) -> kernel.Installation {
+    kernel.Installation {
+        binding: binding.clone(), discovered: .Some(binding.expected.clone()), healthy: true
+    }
+}
+
+priv fn probe_host(permission: str, capability: str, lookup: fn(str, str) -> Option<str>) -> kernel.Host {
+    let binding = sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "identity-probe", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: [permission.clone()], capabilities: [capability.clone()],
+            dependencies: []
+        },
+        lookup,
+        telemetry: .Some(test_telemetry())
+    }
+    kernel.Host { installed: [loaded(binding)], enabled: ["identity-probe"] }
+}
+
+test "active membership resolves trusted tenant and actor references from host context" {
+    let d = directory()
+    let access = evaluate_access(d, request("tok-alice-access"))
+    let .Some(session) = access.session else { assert false; return }
+    assert access.denial == .None
+    assert session.organization == "north" && session.actor == "alice"
+    assert session.tenant_ref == 1 && session.actor_ref == 1
+    assert session.active && session.membership_active && !session.revoked
+    assert session.purpose == "access" && session.epoch == 1 && session.current_epoch == 1
+    assert session.permissions.contains("asset:read") && session.permissions.contains("*")
+
+    let south = resolve_access(d, request("tok-bob-access")) ?? return
+    assert south.organization == "south" && south.actor == "bob"
+    assert south.tenant_ref == 2 && south.actor_ref == 2
+    assert !south.permissions.contains("*")
+
+    let manifest = has_permission(session.permissions, "user:delete")
+    assert manifest
+}
+
+test "stale inactive wrong-purpose foreign and revoked credentials deny with no session" {
+    let d = directory()
+    assert evaluate_access(d, request("tok-alice-stale")).denial == .EpochStale
+    assert evaluate_access(d, request("tok-disabled-access")).denial == .InactiveAccount
+    assert evaluate_access(d, request("tok-mira-access")).denial == .InactiveMembership
+    assert evaluate_access(d, request("tok-alice-refresh")).denial == .WrongPurpose
+    assert evaluate_refresh(d, request("tok-alice-access")).denial == .WrongPurpose
+    assert evaluate_access(d, request("tok-alice-south-claim")).denial == .MissingMembership
+    assert evaluate_access(d, request("tok-bob-foreign")).denial == .MissingMembership
+    assert evaluate_access(d, request("tok-alice-revoked")).denial == .Revoked
+    assert evaluate_access(d, request("tok-unknown")).denial == .UnknownToken
+    assert evaluate_access(d, request("")).denial == .UnknownToken
+
+    assert evaluate_access(d, request("tok-alice-stale")).session.is_none()
+    assert evaluate_access(d, request("tok-alice-refresh")).session.is_none()
+    assert evaluate_access(d, request("tok-bob-foreign")).session.is_none()
+    assert evaluate_access(d, request("tok-alice-revoked")).session.is_none()
+}
+
+test "restricted origins trusted proxies and HTTPS assumptions fail closed" {
+    let d = directory()
+    assert evaluate_access(d, request("tok-alice-access")).session.is_some()
+
+    let bad_origin = request("tok-alice-access")
+    bad_origin.origin = "https://evil.example"
+    assert evaluate_access(d, bad_origin).denial == .OriginDenied
+
+    let empty_origin = request("tok-alice-access")
+    empty_origin.origin = ""
+    assert evaluate_access(d, empty_origin).denial == .OriginDenied
+
+    let http_origin = request("tok-alice-access")
+    http_origin.origin = "http://console.sip.example"
+    assert evaluate_access(d, http_origin).denial == .OriginDenied
+
+    let untrusted = request("tok-alice-access")
+    untrusted.forwarded_proto = "https"
+    assert evaluate_access(d, untrusted).denial == .UntrustedProxy
+
+    let trusted = request("tok-alice-access")
+    trusted.peer = "10.0.0.9"
+    trusted.forwarded_proto = "https"
+    assert evaluate_access(d, trusted).session.is_some()
+
+    let downgraded = request("tok-alice-access")
+    downgraded.peer = "10.0.0.9"
+    downgraded.forwarded_proto = "http"
+    assert evaluate_access(d, downgraded).denial == .InsecureTransport
+
+    let local_http = directory()
+    local_http.allowed_origins = ["http://localhost:3000"]
+    let no_forward = request("tok-alice-access")
+    no_forward.origin = "http://localhost:3000"
+    assert evaluate_access(local_http, no_forward).denial == .InsecureTransport
+
+    let open = directory()
+    open.allowed_origins = []
+    assert evaluate_access(open, request("tok-alice-access")).denial == .OriginDenied
+}
+
+test "bootstrap is disabled without config token origin-restricted and single-use" {
+    let unset = empty_directory()
+    unset.bootstrap_token = ""
+    assert unset.bootstrap("anything", allowed_origin()).is_none()
+
+    let wrong = empty_directory()
+    assert wrong.bootstrap("wrong-token", allowed_origin()).is_none()
+    assert wrong.accounts.is_empty() && !wrong.bootstrapped
+
+    let bad_origin = empty_directory()
+    assert bad_origin.bootstrap("bootstrap-secret-synthetic", "https://evil.example").is_none()
+    assert bad_origin.accounts.is_empty()
+
+    let d = empty_directory()
+    let issued = d.bootstrap("bootstrap-secret-synthetic", allowed_origin())
+    assert issued.is_some()
+    let token = issued ?? return
+    assert d.bootstrapped && d.accounts.len() == 1 && d.memberships.len() == 1
+    let session = resolve_access(d, request(token)) ?? return
+    assert session.organization == "bootstrap-org"
+    assert session.actor == "bootstrap-admin" && session.actor_ref == 1
+    assert session.tenant_ref == 1 && session.permissions.contains("*")
+    assert d.bootstrap("bootstrap-secret-synthetic", allowed_origin()).is_none()
+
+    let occupied = directory()
+    assert occupied.bootstrap("bootstrap-secret-synthetic", allowed_origin()).is_none()
+
+    let no_origin = empty_directory()
+    no_origin.allowed_origins = []
+    assert no_origin.bootstrap("bootstrap-secret-synthetic", allowed_origin()).is_none()
+}
+
+test "role permissions mirror sip-auth RBAC and admin wildcard is exclusive" {
+    let admin = role_permissions(.Admin)
+    assert has_permission(admin, "user:delete")
+    assert has_permission(admin, "migration:manage")
+    assert has_permission(admin, "*")
+
+    let manager = role_permissions(.Manager)
+    assert has_permission(manager, "work_order:update")
+    assert !has_permission(manager, "user:delete")
+    assert !manager.contains("*")
+
+    let technician = role_permissions(.Technician)
+    assert has_permission(technician, "work_order:update")
+    assert !has_permission(technician, "user:create")
+    assert !has_permission(technician, "asset:delete")
+
+    let viewer = role_permissions(.Viewer)
+    assert has_permission(viewer, "asset:read")
+    assert !has_permission(viewer, "work_order:update")
+    for p in viewer { assert p.ends_with(":read") }
+
+    let vendor = role_permissions(.Vendor)
+    assert has_permission(vendor, "assets:read_assigned")
+    assert !has_permission(vendor, "asset:read")
+
+    let auditor = role_permissions(.Auditor)
+    assert has_permission(auditor, "activity:read")
+    assert !has_permission(auditor, "asset:create")
+    assert role_name(.Admin) == "ADMIN" && role_name(.Auditor) == "AUDITOR"
+}
+
+test "dispatch and direct paths enforce roles with zero handler execution on denial" {
+    let d = directory()
+    let delete_host = probe_host("user:delete", "probe_delete", sentinel_lookup)
+    let update_host = probe_host("work_order:update", "probe_update", sentinel_lookup)
+    let delete_trap = probe_host("user:delete", "probe_delete", trap_lookup)
+    let update_trap = probe_host("work_order:update", "probe_update", trap_lookup)
+
+    let admin = dispatch_request(d, delete_host, north_policy(), request("tok-alice-access"), "probe_delete", "k")
+    assert admin.outcome == .Found && (admin.data ?? "") == "handler-executed-marker"
+    let direct = direct_request(d, delete_host, north_policy(), request("tok-alice-access"), "probe_delete", "k")
+    assert direct.outcome == .Found
+
+    let viewer_delete = dispatch_request(d, delete_trap, north_policy(), request("tok-vera-access"), "probe_delete", "k")
+    assert viewer_delete.outcome == .Unavailable && viewer_delete.data.is_none()
+    let viewer_update = direct_request(d, update_trap, north_policy(), request("tok-vera-access"), "probe_update", "k")
+    assert viewer_update.outcome == .Unavailable && viewer_update.data.is_none()
+
+    let manager_update = dispatch_request(d, update_host, south_policy(), request("tok-bob-access"), "probe_update", "k")
+    assert manager_update.outcome == .Found
+    let manager_delete = dispatch_request(d, delete_trap, south_policy(), request("tok-bob-access"), "probe_delete", "k")
+    assert manager_delete.outcome == .Unavailable && manager_delete.data.is_none()
+
+    assert d.set_role("vera", "north", .Technician)
+    let promoted = direct_request(d, update_host, north_policy(), request("tok-vera-access"), "probe_update", "k")
+    assert promoted.outcome == .Found
+    assert d.set_role("vera", "north", .Viewer)
+    let demoted = dispatch_request(d, update_trap, north_policy(), request("tok-vera-access"), "probe_update", "k")
+    assert demoted.outcome == .Unavailable && demoted.data.is_none()
+}
+
+test "logout epoch bump and revocation invalidate dispatch direct cached and job paths" {
+    let d = directory()
+    let active = request("tok-alice-access")
+    let host = probe_host("asset:read", "probe_read", sentinel_lookup)
+    let trap_host = probe_host("asset:read", "probe_read", trap_lookup)
+    let ps = policies()
+    let cache = kernel.ResultCache.new()
+
+    let dispatch_reply = dispatch_request(d, host, ps, active, "probe_read", "A1")
+    assert dispatch_reply.outcome == .Found
+    assert (dispatch_reply.data ?? "") == "handler-executed-marker"
+    let direct_reply = direct_request(d, host, ps, active, "probe_read", "A1")
+    assert direct_reply.outcome == .Found
+    let cached_reply = cached_request(d, host, ps, mut cache, active, "probe_read", "A1")
+    assert cached_reply.outcome == .Found
+    let cached_hit = cached_request(d, host, ps, mut cache, active, "probe_read", "A1")
+    assert cached_hit.outcome == .Found && kernel.ResultCache.len(cache) == 1
+    let job = Job { request: active.clone(), capability: "probe_read", key: "A1" }
+    let job_reply = run_job(d, host, ps, job)
+    assert job_reply.outcome == .Found && (job_reply.data ?? "") == "handler-executed-marker"
+
+    assert d.logout("alice")
+    assert evaluate_access(d, active).denial == .EpochStale
+    let cached_entries = kernel.ResultCache.len(cache)
+    let denied_dispatch = dispatch_request(d, trap_host, ps, active, "probe_read", "A1")
+    let denied_direct = direct_request(d, trap_host, ps, active, "probe_read", "A1")
+    let denied_cached = cached_request(d, trap_host, ps, mut cache, active, "probe_read", "A1")
+    let denied_job = run_job(d, trap_host, ps, Job { request: active.clone(), capability: "probe_read", key: "A1" })
+    assert denied_dispatch.outcome == .Unavailable && denied_dispatch.data.is_none()
+    assert denied_direct.outcome == .Unavailable && denied_direct.data.is_none()
+    assert denied_cached.outcome == .Unavailable && denied_cached.data.is_none()
+    assert denied_job.outcome == .Unavailable && denied_job.data.is_none()
+    assert kernel.ResultCache.len(cache) == cached_entries
+
+    let fresh = d.issue_token("alice", "north", .Access) ?? return
+    let fresh_req = request(fresh)
+    let fresh_session = resolve_access(d, fresh_req) ?? return
+    assert fresh_session.epoch == fresh_session.current_epoch
+    let fresh_reply = dispatch_request(d, host, ps, fresh_req, "probe_read", "A1")
+    assert fresh_reply.outcome == .Found
+
+    // Kernel defense in depth: purpose, revocation, membership and epoch are
+    // independently rejected even if a host supplies a mismatched Session.
+    let kernel_policy = policy("north")
+    let stale_epoch = resolve_access(d, fresh_req) ?? return
+    stale_epoch.epoch = stale_epoch.current_epoch + 1
+    assert kernel.invoke(trap_host, kernel_policy, stale_epoch, "probe_read", "A1").outcome == .Unavailable
+    let wrong_purpose = resolve_access(d, fresh_req) ?? return
+    wrong_purpose.purpose = "refresh"
+    assert kernel.invoke_direct(trap_host, kernel_policy, wrong_purpose, "probe_read", "A1").outcome == .Unavailable
+    let revoked_session = resolve_access(d, fresh_req) ?? return
+    revoked_session.revoked = true
+    assert kernel.invoke(trap_host, kernel_policy, revoked_session, "probe_read", "A1").outcome == .Unavailable
+    let inactive_membership = resolve_access(d, fresh_req) ?? return
+    inactive_membership.membership_active = false
+    let stale_cache = kernel.ResultCache.new()
+    assert kernel.invoke_cached(mut stale_cache, trap_host, kernel_policy, inactive_membership, "probe_read", "A1").outcome == .Unavailable
+    assert kernel.ResultCache.len(stale_cache) == 0
+
+    assert d.revoke_token(fresh)
+    assert evaluate_access(d, fresh_req).denial == .Revoked
+    let revoked_dispatch = dispatch_request(d, trap_host, ps, fresh_req, "probe_read", "A1")
+    let revoked_direct = direct_request(d, trap_host, ps, fresh_req, "probe_read", "A1")
+    let revoked_cached = cached_request(d, trap_host, ps, mut cache, fresh_req, "probe_read", "A1")
+    let revoked_job = run_job(d, trap_host, ps, Job { request: fresh_req.clone(), capability: "probe_read", key: "A1" })
+    assert revoked_dispatch.outcome == .Unavailable && revoked_dispatch.data.is_none()
+    assert revoked_direct.outcome == .Unavailable && revoked_direct.data.is_none()
+    assert revoked_cached.outcome == .Unavailable && revoked_cached.data.is_none()
+    assert revoked_job.outcome == .Unavailable && revoked_job.data.is_none()
+}
+
+test "background jobs recheck current role membership and purpose at execution" {
+    let d = directory()
+    let host = probe_host("work_order:update", "probe_update", sentinel_lookup)
+    let trap_host = probe_host("work_order:update", "probe_update", trap_lookup)
+    let ps = north_policy()
+
+    let alice_job = Job { request: request("tok-alice-access"), capability: "probe_update", key: "W1" }
+    assert run_job(d, host, ps, alice_job).outcome == .Found
+
+    let refresh_job = Job { request: request("tok-alice-refresh"), capability: "probe_update", key: "W1" }
+    assert run_job(d, trap_host, ps, refresh_job).outcome == .Unavailable
+
+    let viewer_job = Job { request: request("tok-vera-access"), capability: "probe_update", key: "W1" }
+    let denied = run_job(d, trap_host, ps, viewer_job)
+    assert denied.outcome == .Unavailable && denied.data.is_none()
+
+    assert d.set_role("vera", "north", .Technician)
+    let promoted_job = Job { request: request("tok-vera-access"), capability: "probe_update", key: "W1" }
+    assert run_job(d, host, ps, promoted_job).outcome == .Found
+
+    assert d.set_membership_active("vera", "north", false)
+    let inactive_job = Job { request: request("tok-vera-access"), capability: "probe_update", key: "W1" }
+    assert run_job(d, trap_host, ps, inactive_job).outcome == .Unavailable
+
+    assert d.logout("alice")
+    let logged_out_job = Job { request: request("tok-alice-access"), capability: "probe_update", key: "W1" }
+    let refused = run_job(d, trap_host, ps, logged_out_job)
+    assert refused.outcome == .Unavailable && refused.data.is_none()
+}
+
+test "cache is tenant scoped and denials do not leak foreign data or cache counts" {
+    let d = directory()
+    let host = probe_host("asset:read", "probe_read", tenant_lookup)
+    let ps = policies()
+    let cache = kernel.ResultCache.new()
+
+    let north_reply = cached_request(d, host, ps, mut cache, request("tok-alice-access"), "probe_read", "A1")
+    assert north_reply.outcome == .Found && (north_reply.data ?? "") == "probe:north:A1"
+    let south_reply = cached_request(d, host, ps, mut cache, request("tok-bob-access"), "probe_read", "A1")
+    assert south_reply.outcome == .Found && (south_reply.data ?? "") == "probe:south:A1"
+    assert kernel.ResultCache.len(cache) == 2
+    let entries_before = kernel.ResultCache.len(cache)
+
+    let marker = "south/A1"
+    let north_marker = direct_request(d, host, ps, request("tok-alice-access"), "probe_read", marker)
+    assert north_marker.outcome == .Found
+    assert (north_marker.data ?? "") == "probe:north:south/A1"
+
+    let foreign_req = request("tok-bob-foreign")
+    assert evaluate_access(d, foreign_req).denial == .MissingMembership
+    let foreign_reply = cached_request(d, host, ps, mut cache, foreign_req, "probe_read", "A1")
+    let foreign_direct = direct_request(d, host, ps, foreign_req, "probe_read", "A1")
+    assert foreign_reply.outcome == .Unavailable && foreign_reply.data.is_none()
+    assert foreign_direct.outcome == .Unavailable && foreign_direct.data.is_none()
+    assert kernel.ResultCache.len(cache) == entries_before
+
+    let missing_reply = dispatch_request(d, host, ps, request("tok-alice-access"), "probe_read", "absent")
+    let stale_reply = dispatch_request(d, host, ps, request("tok-alice-stale"), "probe_read", "A1")
+    assert missing_reply.outcome == .Unavailable && missing_reply.data.is_none()
+    assert stale_reply.outcome == .Unavailable && stale_reply.data.is_none()
+    assert foreign_reply.outcome == missing_reply.outcome
+    assert foreign_reply.outcome == stale_reply.outcome
+}
+
+test "refresh tokens renew access only while account membership and epoch remain valid" {
+    let d = directory()
+    let renewed = d.renew_access(request("tok-alice-refresh"))
+    assert renewed.is_some()
+    let token = renewed ?? return
+    let session = resolve_access(d, request(token)) ?? return
+    assert session.organization == "north" && session.actor == "alice"
+    assert session.purpose == "access" && session.epoch == 1
+
+    assert evaluate_access(d, request("tok-alice-refresh")).denial == .WrongPurpose
+    assert evaluate_refresh(d, request("tok-alice-access")).denial == .WrongPurpose
+    assert d.renew_access(request("tok-alice-access")).is_none()
+
+    let bad_origin = request("tok-alice-refresh")
+    bad_origin.origin = "https://evil.example"
+    assert d.renew_access(bad_origin).is_none()
+
+    assert d.logout("alice")
+    assert evaluate_refresh(d, request("tok-alice-refresh")).denial == .EpochStale
+    assert d.renew_access(request("tok-alice-refresh")).is_none()
+
+    let inactive = directory()
+    inactive.set_account_active("alice", false)
+    assert evaluate_refresh(inactive, request("tok-alice-refresh")).denial == .InactiveAccount
+    assert inactive.renew_access(request("tok-alice-refresh")).is_none()
+
+    let revoked = directory()
+    revoked.revoke_token("tok-alice-refresh")
+    assert evaluate_refresh(revoked, request("tok-alice-refresh")).denial == .Revoked
+    assert revoked.renew_access(request("tok-alice-refresh")).is_none()
+
+    let membership_off = directory()
+    membership_off.set_membership_active("alice", "north", false)
+    assert evaluate_refresh(membership_off, request("tok-alice-refresh")).denial == .InactiveMembership
+    assert membership_off.renew_access(request("tok-alice-refresh")).is_none()
+}
+
+test "token issuance requires active account and active membership" {
+    let d = directory()
+    assert d.issue_token("disabled", "north", .Access).is_none()
+    assert d.issue_token("vera", "south", .Access).is_none()
+    assert d.issue_token("missing", "north", .Access).is_none()
+    assert d.issue_token("vera", "north", .Access).is_some()
+    assert d.issue_token("vera", "north", .Refresh).is_some()
+
+    let off = directory()
+    off.set_membership_active("alice", "north", false)
+    assert off.issue_token("alice", "north", .Access).is_none()
+}
+
+test "duplicate identity records and missing tenant policy deny by default" {
+    let duplicate_token = directory()
+    duplicate_token.tokens.push(Token {
+        value: "tok-alice-access", actor: "alice", organization: "north",
+        purpose: .Access, epoch: 1, revoked: false
+    })
+    assert evaluate_access(duplicate_token, request("tok-alice-access")).denial == .UnknownToken
+
+    let duplicate_account = directory()
+    duplicate_account.accounts.push(Account {
+        id: "alice", actor_ref: 9, active: true, auth_epoch: 1
+    })
+    assert evaluate_access(duplicate_account, request("tok-alice-access")).denial == .UnknownToken
+
+    let duplicate_membership = directory()
+    duplicate_membership.memberships.push(Membership {
+        actor: "alice", organization: "north", tenant_ref: 9,
+        role: .Viewer, active: true
+    })
+    assert evaluate_access(duplicate_membership, request("tok-alice-access")).denial == .MissingMembership
+
+    let trap_host = probe_host("asset:read", "probe_read", trap_lookup)
+    let d = directory()
+    let no_policy = dispatch_request(d, trap_host, south_policy(), request("tok-alice-access"), "probe_read", "A1")
+    let empty_policies: Vec<kernel.Policy> = []
+    let no_policies = direct_request(d, trap_host, empty_policies, request("tok-alice-access"), "probe_read", "A1")
+    assert no_policy.outcome == .Unavailable && no_policy.data.is_none()
+    assert no_policies.outcome == .Unavailable && no_policies.data.is_none()
+}
+
+test "denial codes are stable redacted and public failures are indistinguishable" {
+    let d = directory()
+    let marker = "token-marker-do-not-log"
+    let unknown = evaluate_access(d, request(marker))
+    let code = denial_code(unknown.denial)
+    assert unknown.session.is_none()
+    assert code == "unknown_token"
+    assert !code.contains(marker) && !code.contains("alice") && !code.contains("north")
+
+    let all: Vec<Denial> = [
+        .None, .UnknownToken, .WrongPurpose, .InactiveAccount,
+        .InactiveMembership, .MissingMembership, .EpochStale, .Revoked,
+        .OriginDenied, .UntrustedProxy, .InsecureTransport, .DenyDefault
+    ]
+    for denial in all {
+        assert public_code(denial) == "unavailable"
+        assert denial_code(denial).len() <= 24
+    }
+    assert denial_code(.WrongPurpose) == "wrong_purpose"
+    assert denial_code(.OriginDenied) == "origin_denied"
+    assert denial_code(.DenyDefault) == "deny_default"
+}

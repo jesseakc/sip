@@ -1,0 +1,510 @@
+namespace identity
+
+// Replaceable local identity/session reference adapter. The kernel does not
+// import this package or any concrete identity provider. The host composes it,
+// resolves a fresh session from host-owned token/membership state on every
+// request, and passes only the resulting kernel.Session to dispatch paths.
+//
+// This adapter is synthetic and local-only: tokens are opaque lookups into
+// in-memory records, not cryptographic credentials. A real provider must keep
+// the same decision contract and revalidate revocation on every request.
+
+@derive(Copy, Eq)
+pub enum Role { Admin, Manager, Technician, Viewer, Vendor, Auditor }
+
+@derive(Copy, Eq)
+pub enum Purpose { Access, Refresh }
+
+@derive(Copy, Eq)
+pub enum Denial {
+    None,
+    UnknownToken,
+    WrongPurpose,
+    InactiveAccount,
+    InactiveMembership,
+    MissingMembership,
+    EpochStale,
+    Revoked,
+    OriginDenied,
+    UntrustedProxy,
+    InsecureTransport,
+    DenyDefault
+}
+
+pub struct Account {
+    pub id: str
+    pub actor_ref: u64
+    pub active: bool
+    pub auth_epoch: u64
+}
+
+pub struct Membership {
+    pub actor: str
+    pub organization: str
+    pub tenant_ref: u64
+    pub role: Role
+    pub active: bool
+}
+
+pub struct Token {
+    pub value: str
+    pub actor: str
+    pub organization: str
+    pub purpose: Purpose
+    pub epoch: u64
+    pub revoked: bool
+}
+
+pub struct Directory {
+    pub accounts: Vec<Account>
+    pub memberships: Vec<Membership>
+    pub tokens: Vec<Token>
+    pub allowed_origins: Vec<str>
+    pub trusted_proxies: Vec<str>
+    pub require_https: bool
+    pub bootstrap_token: str
+    pub bootstrapped: bool
+}
+
+// Host-constructed request context. `peer` must come from the accepted socket
+// and `forwarded_proto` only from a configured trusted proxy; never populate
+// these from caller headers or request bodies outside the adapter boundary.
+pub struct Request {
+    pub token: str
+    pub origin: str
+    pub peer: str
+    pub forwarded_proto: str
+}
+
+pub struct Access {
+    pub session: Option<kernel.Session>
+    pub denial: Denial
+}
+
+@derive(Copy)
+pub struct AccessRefs {
+    pub tenant_ref: u64
+    pub actor_ref: u64
+}
+
+pub struct Job {
+    pub request: Request
+    pub capability: str
+    pub key: str
+}
+
+pub fn role_name(role: Role) -> str {
+    match role {
+        .Admin => "ADMIN",
+        .Manager => "MANAGER",
+        .Technician => "TECHNICIAN",
+        .Viewer => "VIEWER",
+        .Vendor => "VENDOR",
+        .Auditor => "AUDITOR"
+    }
+}
+
+// Frozen copy of the Rust RBAC matrix in crates/sip-auth/src/rbac.rs. The
+// wildcard is deliberately Admin-only and is interpreted by kernel.permits.
+pub fn role_permissions(role: Role) -> Vec<str> {
+    if role == .Admin {
+        let p: Vec<str> = [
+            "asset:read", "asset:create", "asset:update", "asset:delete",
+            "work_order:read", "work_order:create", "work_order:update", "work_order:delete",
+            "user:read", "user:create", "user:update", "user:delete",
+            "reports:read", "reports:create", "settings:read", "settings:update",
+            "activity:read", "migration:manage", "*"
+        ]
+        return p
+    }
+    if role == .Manager {
+        let p: Vec<str> = [
+            "asset:read", "asset:create", "asset:update", "asset:delete",
+            "work_order:read", "work_order:create", "work_order:update", "work_order:delete",
+            "user:read", "user:create", "user:update",
+            "reports:read", "reports:create", "settings:read", "settings:update",
+            "activity:read"
+        ]
+        return p
+    }
+    if role == .Technician {
+        let p: Vec<str> = [
+            "asset:read", "work_order:read", "work_order:create", "work_order:update",
+            "part:read", "part:create", "part:update", "activity:read"
+        ]
+        return p
+    }
+    if role == .Viewer {
+        let p: Vec<str> = [
+            "asset:read", "work_order:read", "part:read", "reports:read", "activity:read"
+        ]
+        return p
+    }
+    if role == .Vendor {
+        let p: Vec<str> = [
+            "assets:read_assigned", "work_orders:read_assigned", "part:read"
+        ]
+        return p
+    }
+    let p: Vec<str> = [
+        "activity:read", "reports:read", "asset:read", "work_order:read"
+    ]
+    p
+}
+
+pub fn has_permission(permissions: Vec<str>, required: str) -> bool {
+    permissions.contains(required) || permissions.contains("*")
+}
+
+pub fn denial_code(denial: Denial) -> str {
+    match denial {
+        .None => "allowed",
+        .UnknownToken => "unknown_token",
+        .WrongPurpose => "wrong_purpose",
+        .InactiveAccount => "inactive_account",
+        .InactiveMembership => "inactive_membership",
+        .MissingMembership => "missing_membership",
+        .EpochStale => "epoch_stale",
+        .Revoked => "revoked",
+        .OriginDenied => "origin_denied",
+        .UntrustedProxy => "untrusted_proxy",
+        .InsecureTransport => "insecure_transport",
+        .DenyDefault => "deny_default"
+    }
+}
+
+// Every refusal is indistinguishable at the public adapter boundary. Only a
+// host-owned trusted diagnostic sink may inspect the detailed Denial value.
+pub fn public_code(_denial: Denial) -> str {
+    "unavailable"
+}
+
+priv fn denied(denial: Denial) -> Access {
+    Access { session: .None, denial }
+}
+
+priv fn account_index(d: Directory, actor: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let matches: u64 = 0
+    for i in 0..d.accounts.len() {
+        if d.accounts[i].id == actor {
+            matches += 1
+            found = .Some(i)
+        }
+    }
+    if matches == 1 { found } else { .None }
+}
+
+priv fn find_account(d: Directory, actor: str) -> Option<Account> {
+    let .Some(i) = account_index(d, actor) else { return .None }
+    let a = d.accounts[i]
+    .Some(Account {
+        id: a.id.clone(), actor_ref: a.actor_ref,
+        active: a.active, auth_epoch: a.auth_epoch
+    })
+}
+
+priv fn membership_index(d: Directory, actor: str, organization: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let matches: u64 = 0
+    for i in 0..d.memberships.len() {
+        if d.memberships[i].actor == actor &&
+            d.memberships[i].organization == organization {
+            matches += 1
+            found = .Some(i)
+        }
+    }
+    if matches == 1 { found } else { .None }
+}
+
+priv fn find_membership(d: Directory, actor: str, organization: str) -> Option<Membership> {
+    let .Some(i) = membership_index(d, actor, organization) else { return .None }
+    let m = d.memberships[i]
+    .Some(Membership {
+        actor: m.actor.clone(), organization: m.organization.clone(),
+        tenant_ref: m.tenant_ref, role: m.role, active: m.active
+    })
+}
+
+priv fn token_index(d: Directory, value: str) -> Option<u64> {
+    if value.trim().is_empty() { return .None }
+    let found: Option<u64> = .None
+    let matches: u64 = 0
+    for i in 0..d.tokens.len() {
+        if d.tokens[i].value == value {
+            matches += 1
+            found = .Some(i)
+        }
+    }
+    if matches == 1 { found } else { .None }
+}
+
+priv fn find_token(d: Directory, value: str) -> Option<Token> {
+    let .Some(i) = token_index(d, value) else { return .None }
+    let t = d.tokens[i]
+    .Some(Token {
+        value: t.value.clone(), actor: t.actor.clone(),
+        organization: t.organization.clone(), purpose: t.purpose,
+        epoch: t.epoch, revoked: t.revoked
+    })
+}
+
+priv fn token_matches(provided: str, expected: str) -> bool {
+    if provided.len() != expected.len() { return false }
+    let mismatch = false
+    for i in 0..provided.len() {
+        if provided.byte(i) != expected.byte(i) { mismatch = true }
+    }
+    !mismatch
+}
+
+priv fn boundary_denial(d: Directory, req: Request) -> Denial {
+    if d.allowed_origins.is_empty() { return .OriginDenied }
+    if req.origin.trim().is_empty() || !d.allowed_origins.contains(req.origin) {
+        return .OriginDenied
+    }
+    if !req.forwarded_proto.trim().is_empty() {
+        if !d.trusted_proxies.contains(req.peer) { return .UntrustedProxy }
+        if d.require_https && req.forwarded_proto != "https" {
+            return .InsecureTransport
+        }
+    } else if d.require_https && !req.origin.starts_with("https://") {
+        return .InsecureTransport
+    }
+    .None
+}
+
+priv fn credential_denial(d: Directory, req: Request, expected: Purpose) -> Denial {
+    let boundary = boundary_denial(d, req)
+    if boundary != .None { return boundary }
+    let .Some(tok) = find_token(d, req.token) else { return .UnknownToken }
+    if tok.purpose != expected { return .WrongPurpose }
+    if tok.revoked { return .Revoked }
+    let .Some(account) = find_account(d, tok.actor) else { return .UnknownToken }
+    if !account.active { return .InactiveAccount }
+    if tok.epoch != account.auth_epoch { return .EpochStale }
+    let .Some(membership) = find_membership(d, tok.actor, tok.organization) else {
+        return .MissingMembership
+    }
+    if !membership.active { return .InactiveMembership }
+    if tok.actor.trim().is_empty() || tok.organization.trim().is_empty() ||
+        membership.organization.trim().is_empty() || account.id.trim().is_empty() ||
+        membership.tenant_ref == 0 || account.actor_ref == 0 {
+        return .DenyDefault
+    }
+    if role_permissions(membership.role).is_empty() { return .DenyDefault }
+    .None
+}
+
+priv fn evaluate(d: Directory, req: Request, expected: Purpose) -> Access {
+    let denial = credential_denial(d, req, expected)
+    if denial != .None { return denied(denial) }
+    let .Some(tok) = find_token(d, req.token) else { return denied(.UnknownToken) }
+    let .Some(account) = find_account(d, tok.actor) else { return denied(.UnknownToken) }
+    let .Some(membership) = find_membership(d, tok.actor, tok.organization) else {
+        return denied(.MissingMembership)
+    }
+    let permissions = role_permissions(membership.role)
+    if permissions.is_empty() { return denied(.DenyDefault) }
+    let session = kernel.Session {
+        organization: membership.organization.clone(),
+        actor: account.id.clone(),
+        active: true,
+        epoch: tok.epoch,
+        current_epoch: account.auth_epoch,
+        permissions,
+        membership_active: true,
+        revoked: false,
+        purpose: "access",
+        tenant_ref: membership.tenant_ref,
+        actor_ref: account.actor_ref
+    }
+    Access { session: .Some(session), denial: .None }
+}
+
+pub fn evaluate_access(d: Directory, req: Request) -> Access {
+    evaluate(d, req, .Access)
+}
+
+pub fn evaluate_refresh(d: Directory, req: Request) -> Access {
+    evaluate(d, req, .Refresh)
+}
+
+pub fn resolve_access(d: Directory, req: Request) -> Option<kernel.Session> {
+    evaluate(d, req, .Access).session
+}
+
+// Trusted references come only from the verified session. Unauthenticated
+// refusals have no trusted references; adapters must not fabricate them from
+// caller input.
+pub fn access_refs(access: Access) -> Option<AccessRefs> {
+    match access.session {
+        .Some(session) => .Some(AccessRefs {
+            tenant_ref: session.tenant_ref, actor_ref: session.actor_ref
+        }),
+        .None => .None
+    }
+}
+
+pub fn resolve_refresh(d: Directory, req: Request) -> Option<kernel.Session> {
+    evaluate(d, req, .Refresh).session
+}
+
+// Constant-time comparison shape for the single-use synthetic bootstrap secret.
+pub fn Directory.bootstrap(mut d: Directory, provided_token: str, origin: str) -> Option<str> {
+    if d.bootstrap_token.trim().is_empty() { return .None }
+    if !token_matches(provided_token, d.bootstrap_token) { return .None }
+    if d.allowed_origins.is_empty() || origin.trim().is_empty() ||
+        !d.allowed_origins.contains(origin) { return .None }
+    if d.require_https && !origin.starts_with("https://") { return .None }
+    if d.bootstrapped || !d.accounts.is_empty() ||
+        !d.memberships.is_empty() || !d.tokens.is_empty() { return .None }
+    d.bootstrapped = true
+    let admin = Account {
+        id: "bootstrap-admin", actor_ref: 1, active: true, auth_epoch: 1
+    }
+    d.accounts.push(admin)
+    d.memberships.push(Membership {
+        actor: "bootstrap-admin", organization: "bootstrap-org",
+        tenant_ref: 1, role: .Admin, active: true
+    })
+    let value = "local-bootstrap-access-token"
+    d.tokens.push(Token {
+        value: value.clone(), actor: "bootstrap-admin",
+        organization: "bootstrap-org", purpose: .Access,
+        epoch: 1, revoked: false
+    })
+    .Some(value)
+}
+
+pub fn Directory.issue_token(mut d: Directory, actor: str, organization: str, purpose: Purpose) -> Option<str> {
+    let .Some(account) = find_account(d, actor) else { return .None }
+    let .Some(membership) = find_membership(d, actor, organization) else { return .None }
+    if !account.active || !membership.active { return .None }
+    if account.actor_ref == 0 || membership.tenant_ref == 0 { return .None }
+    let serial = d.tokens.len() + 1
+    let kind = match purpose {
+        .Access => "access",
+        .Refresh => "refresh"
+    }
+    let value = "issued-token:$serial:$actor:$organization:$kind"
+    d.tokens.push(Token {
+        value: value.clone(), actor: actor.clone(),
+        organization: organization.clone(), purpose,
+        epoch: account.auth_epoch, revoked: false
+    })
+    .Some(value)
+}
+
+pub fn Directory.renew_access(mut d: Directory, req: Request) -> Option<str> {
+    let denial = credential_denial(d, req, .Refresh)
+    if denial != .None { return .None }
+    let .Some(tok) = find_token(d, req.token) else { return .None }
+    let serial = d.tokens.len() + 1
+    let value = "issued-token:$serial:${tok.actor}:${tok.organization}:access"
+    d.tokens.push(Token {
+        value: value.clone(), actor: tok.actor.clone(),
+        organization: tok.organization.clone(), purpose: .Access,
+        epoch: tok.epoch, revoked: false
+    })
+    .Some(value)
+}
+
+pub fn Directory.bump_epoch(mut d: Directory, actor: str) -> bool {
+    let .Some(i) = account_index(d, actor) else { return false }
+    d.accounts[i].auth_epoch += 1
+    true
+}
+
+// Logout revokes every existing token for the actor by bumping the account
+// session epoch. It cannot preserve old access or refresh tokens.
+pub fn Directory.logout(mut d: Directory, actor: str) -> bool {
+    d.bump_epoch(actor)
+}
+
+pub fn Directory.revoke_token(mut d: Directory, value: str) -> bool {
+    let .Some(i) = token_index(d, value) else { return false }
+    d.tokens[i].revoked = true
+    true
+}
+
+pub fn Directory.set_account_active(mut d: Directory, actor: str, active: bool) -> bool {
+    let .Some(i) = account_index(d, actor) else { return false }
+    d.accounts[i].active = active
+    true
+}
+
+pub fn Directory.set_membership_active(mut d: Directory, actor: str, organization: str, active: bool) -> bool {
+    let .Some(i) = membership_index(d, actor, organization) else { return false }
+    d.memberships[i].active = active
+    true
+}
+
+pub fn Directory.set_role(mut d: Directory, actor: str, organization: str, role: Role) -> bool {
+    let .Some(i) = membership_index(d, actor, organization) else { return false }
+    d.memberships[i].role = role
+    true
+}
+
+priv fn denied_reply() -> kernel.Reply {
+    kernel.Reply { outcome: .Unavailable, data: .None }
+}
+
+priv fn policy_for(policies: Vec<kernel.Policy>, organization: str) -> Option<kernel.Policy> {
+    if organization.trim().is_empty() { return .None }
+    let result: Option<kernel.Policy> = .None
+    let matches: u64 = 0
+    for p in policies {
+        if p.organization == organization {
+            matches += 1
+            result = .Some(kernel.Policy {
+                organization: p.organization.clone(), enabled: p.enabled.clone()
+            })
+        }
+    }
+    if matches == 1 { result } else { .None }
+}
+
+// Every transport path below resolves the token against current host state on
+// each request and selects the tenant policy from the verified session, never
+// from a caller supplied organization/actor argument.
+pub fn dispatch_request(
+    d: Directory, host: kernel.Host, policies: Vec<kernel.Policy>,
+    req: Request, capability: str, key: str
+) -> kernel.Reply {
+    let .Some(session) = resolve_access(d, req) else { return denied_reply() }
+    let .Some(policy) = policy_for(policies, session.organization) else { return denied_reply() }
+    kernel.invoke(host, policy, session, capability, key)
+}
+
+pub fn direct_request(
+    d: Directory, host: kernel.Host, policies: Vec<kernel.Policy>,
+    req: Request, capability: str, key: str
+) -> kernel.Reply {
+    let .Some(session) = resolve_access(d, req) else { return denied_reply() }
+    let .Some(policy) = policy_for(policies, session.organization) else { return denied_reply() }
+    kernel.invoke_direct(host, policy, session, capability, key)
+}
+
+pub fn cached_request(
+    d: Directory, host: kernel.Host, policies: Vec<kernel.Policy>,
+    mut cache: kernel.ResultCache, req: Request, capability: str, key: str
+) -> kernel.Reply {
+    let .Some(session) = resolve_access(d, req) else { return denied_reply() }
+    let .Some(policy) = policy_for(policies, session.organization) else { return denied_reply() }
+    kernel.invoke_cached(mut cache, host, policy, session, capability, key)
+}
+
+// Background jobs carry the original token/request context and re-run the full
+// identity and policy decision when they execute, not when they are queued.
+pub fn run_job(
+    d: Directory, host: kernel.Host, policies: Vec<kernel.Policy>, job: Job
+) -> kernel.Reply {
+    let req = Request {
+        token: job.request.token.clone(), origin: job.request.origin.clone(),
+        peer: job.request.peer.clone(), forwarded_proto: job.request.forwarded_proto.clone()
+    }
+    let .Some(session) = resolve_access(d, req) else { return denied_reply() }
+    let .Some(policy) = policy_for(policies, session.organization) else { return denied_reply() }
+    kernel.invoke(host, policy, session, job.capability, job.key)
+}

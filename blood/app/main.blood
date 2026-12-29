@@ -32,6 +32,25 @@ priv struct AuditDemoResult {
 }
 
 @derive(std.Json)
+priv struct IdentityPathResult {
+    case: str
+    outcome: str
+    data: Option<str>
+}
+
+@derive(std.Json)
+priv struct IdentityDemoResult {
+    schema_version: u64
+    active_organization: str
+    active_actor: str
+    active_tenant_ref: u64
+    active_actor_ref: u64
+    logout_applied: bool
+    bootstrap_closed: bool
+    rows: Vec<IdentityPathResult>
+}
+
+@derive(std.Json)
 priv struct CollectorStressResult {
     schema_version: u64
     volume: u64
@@ -108,6 +127,72 @@ priv fn session_for(org: str) -> kernel.Session needs { std.sys.Env } {
 
 priv fn policy(org: str) -> kernel.Policy {
     kernel.Policy { organization: org.clone(), enabled: ["sip-assets", "sip-work-orders"] }
+}
+
+priv fn identity_policies() -> Vec<kernel.Policy> {
+    [policy("north"), policy("south")]
+}
+
+// Synthetic local identity directory for the authenticated CLI demo. Tokens
+// select operator/membership records; callers never supply an organization or
+// actor argument to the protected paths.
+priv fn identity_directory() -> identity.Directory {
+    identity.Directory {
+        accounts: [
+            identity.Account { id: "alice", actor_ref: 1, active: true, auth_epoch: 1 },
+            identity.Account { id: "bob", actor_ref: 2, active: true, auth_epoch: 1 },
+            identity.Account { id: "vera", actor_ref: 3, active: true, auth_epoch: 1 },
+            identity.Account { id: "disabled", actor_ref: 4, active: false, auth_epoch: 1 },
+            identity.Account { id: "mira", actor_ref: 5, active: true, auth_epoch: 1 }
+        ],
+        memberships: [
+            identity.Membership { actor: "alice", organization: "north", tenant_ref: 1, role: .Admin, active: true },
+            identity.Membership { actor: "bob", organization: "south", tenant_ref: 2, role: .Manager, active: true },
+            identity.Membership { actor: "vera", organization: "north", tenant_ref: 1, role: .Viewer, active: true },
+            identity.Membership { actor: "disabled", organization: "north", tenant_ref: 1, role: .Admin, active: true },
+            identity.Membership { actor: "mira", organization: "north", tenant_ref: 1, role: .Viewer, active: false }
+        ],
+        tokens: [
+            identity.Token { value: "north-admin-access", actor: "alice", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            identity.Token { value: "north-admin-refresh", actor: "alice", organization: "north", purpose: .Refresh, epoch: 1, revoked: false },
+            identity.Token { value: "north-viewer-access", actor: "vera", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            identity.Token { value: "north-disabled-access", actor: "disabled", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            identity.Token { value: "north-stale-access", actor: "alice", organization: "north", purpose: .Access, epoch: 0, revoked: false },
+            identity.Token { value: "north-revoked-access", actor: "alice", organization: "north", purpose: .Access, epoch: 1, revoked: true },
+            identity.Token { value: "north-inactive-membership-access", actor: "mira", organization: "north", purpose: .Access, epoch: 1, revoked: false },
+            identity.Token { value: "south-admin-access", actor: "bob", organization: "south", purpose: .Access, epoch: 1, revoked: false },
+            identity.Token { value: "foreign-claim-access", actor: "bob", organization: "north", purpose: .Access, epoch: 1, revoked: false }
+        ],
+        allowed_origins: ["https://console.sip.example"],
+        trusted_proxies: ["10.0.0.9"],
+        require_https: true,
+        bootstrap_token: "synthetic-bootstrap-secret",
+        bootstrapped: false
+    }
+}
+
+priv fn identity_request(token: str) -> identity.Request {
+    identity.Request {
+        token: token.clone(), origin: "https://console.sip.example",
+        peer: "local-cli", forwarded_proto: ""
+    }
+}
+
+// Successful access derives opaque references from the verified session. An
+// unauthenticated refusal has no trusted tenant/actor, so the event uses a
+// fixed placeholder rather than echoing any caller input.
+priv fn identity_event_refs(access: identity.Access) -> identity.AccessRefs {
+    let .Some(refs) = identity.access_refs(access) else {
+        return identity.AccessRefs { tenant_ref: 1, actor_ref: 1 }
+    }
+    refs
+}
+
+priv fn identity_row(case: str, reply: kernel.Reply) -> IdentityPathResult {
+    IdentityPathResult {
+        case: case.clone(), outcome: kernel.outcome_code(reply.outcome),
+        data: reply.data.clone()
+    }
 }
 
 priv fn print_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -216,6 +301,66 @@ priv fn audit_demo(dir: str) -> AuditDemoResult needs { std.sys.Clock, std.sys.F
     }
 }
 
+priv fn identity_demo() -> IdentityDemoResult needs { std.sys.Fs } {
+    let directory = identity_directory()
+    let host = demo()
+    let ps = identity_policies()
+    let active = identity_request("north-admin-access")
+    let active_org = match identity.resolve_access(directory, active) {
+        .Some(session) => session.organization.clone(),
+        .None => ""
+    }
+    let active_actor = match identity.resolve_access(directory, active) {
+        .Some(session) => session.actor.clone(),
+        .None => ""
+    }
+    let refs = identity_event_refs(identity.evaluate_access(directory, active))
+    let rows: Vec<IdentityPathResult> = []
+    let cache = kernel.ResultCache.new()
+    rows.push(identity_row("active_dispatch", identity.dispatch_request(directory, host, ps, active, "sip_assets_get", "A1")))
+    rows.push(identity_row("active_direct", identity.direct_request(directory, host, ps, active, "sip_assets_get", "A1")))
+    rows.push(identity_row("active_cached", identity.cached_request(directory, host, ps, mut cache, active, "sip_assets_get", "A1")))
+    rows.push(identity_row("active_cached_hit", identity.cached_request(directory, host, ps, mut cache, active, "sip_assets_get", "A1")))
+    rows.push(identity_row("active_job", identity.run_job(directory, host, ps, identity.Job {
+        request: active.clone(), capability: "sip_assets_get", key: "A1"
+    })))
+    rows.push(identity_row("viewer_read", identity.dispatch_request(directory, host, ps, identity_request("north-viewer-access"), "sip_assets_get", "A1")))
+    rows.push(identity_row("south_tenant", identity.dispatch_request(directory, host, ps, identity_request("south-admin-access"), "sip_assets_get", "A1")))
+    rows.push(identity_row("refresh_denied", identity.dispatch_request(directory, host, ps, identity_request("north-admin-refresh"), "sip_assets_get", "A1")))
+    rows.push(identity_row("stale_epoch_denied", identity.dispatch_request(directory, host, ps, identity_request("north-stale-access"), "sip_assets_get", "A1")))
+    rows.push(identity_row("inactive_account_denied", identity.dispatch_request(directory, host, ps, identity_request("north-disabled-access"), "sip_assets_get", "A1")))
+    rows.push(identity_row("inactive_membership_denied", identity.dispatch_request(directory, host, ps, identity_request("north-inactive-membership-access"), "sip_assets_get", "A1")))
+    rows.push(identity_row("foreign_claim_denied", identity.dispatch_request(directory, host, ps, identity_request("foreign-claim-access"), "sip_assets_get", "A1")))
+    rows.push(identity_row("revoked_denied", identity.dispatch_request(directory, host, ps, identity_request("north-revoked-access"), "sip_assets_get", "A1")))
+    let untrusted = identity_request("north-admin-access")
+    untrusted.origin = "https://evil.example"
+    rows.push(identity_row("untrusted_origin_denied", identity.dispatch_request(directory, host, ps, untrusted, "sip_assets_get", "A1")))
+
+    let logged = identity_directory()
+    let logout_req = identity_request("north-admin-access")
+    let logout_cache = kernel.ResultCache.new()
+    let _prime = identity.cached_request(logged, host, ps, mut logout_cache, logout_req, "sip_assets_get", "A1")
+    let logout_applied = logged.logout("alice")
+    rows.push(identity_row("logout_dispatch_denied", identity.dispatch_request(logged, host, ps, logout_req, "sip_assets_get", "A1")))
+    rows.push(identity_row("logout_direct_denied", identity.direct_request(logged, host, ps, logout_req, "sip_assets_get", "A1")))
+    rows.push(identity_row("logout_cached_denied", identity.cached_request(logged, host, ps, mut logout_cache, logout_req, "sip_assets_get", "A1")))
+    rows.push(identity_row("logout_job_denied", identity.run_job(logged, host, ps, identity.Job {
+        request: logout_req.clone(), capability: "sip_assets_get", key: "A1"
+    })))
+    let bootstrap = identity_directory()
+    let bootstrap_closed = bootstrap.bootstrap("synthetic-bootstrap-secret", "https://console.sip.example").is_none()
+    IdentityDemoResult {
+        schema_version: 1,
+        active_organization: active_org,
+        active_actor,
+        active_tenant_ref: refs.tenant_ref,
+        active_actor_ref: refs.actor_ref,
+        logout_applied,
+        bootstrap_closed,
+        rows
+    }
+}
+
 // Deterministic synthetic stress for OBS-004 buffer bounds and occupancy.
 // Uses a local synthetic connected exporter only; no external transmission.
 priv fn collector_stress() -> Vec<CollectorStressResult> needs { std.sys.Clock } {
@@ -303,6 +448,26 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(std.json.encode(report))?
         return 0
     }
+    if args.len() == 1 && args[0] == "identity-demo" {
+        print_line(std.json.encode(identity_demo()))?
+        return 0
+    }
+    if args.len() == 4 && args[0] == "access" {
+        let directory = identity_directory()
+        let req = identity_request(args[1])
+        let host = demo()
+        let ps = identity_policies()
+        let access = identity.evaluate_access(directory, req)
+        let refs = identity_event_refs(access)
+        let trace = trace_context()
+        let timer = std.time.Timer.start()
+        let reply = identity.dispatch_request(directory, host, ps, req, args[2], args[3])
+        let evt = kernel.event(trace, std.sys.Clock.wall(), timer.elapsed_ns(), refs.tenant_ref, refs.actor_ref, reply.outcome)
+        emit_event(std.json.encode(evt))
+        let .Some(data) = reply.data else { return 1 }
+        print_line(data)?
+        return 0
+    }
     if args.len() == 1 && args[0] == "collector-stress" {
         print_line(std.json.encode(collector_stress()))?
         return 0
@@ -353,6 +518,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(data)?
         return 0
     }
-    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | audit-demo DIR | list north|south | get north|south CAPABILITY KEY")
+    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | identity-demo | collector-stress | audit-demo DIR | access TOKEN CAPABILITY KEY | list north|south | get north|south CAPABILITY KEY")
     2
 }
