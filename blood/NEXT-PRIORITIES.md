@@ -80,8 +80,18 @@ manifest/permission negative gates and recovery rehearsal all pass.
 ### Plugin conversion priority
 
 **P1 — service essentials (build first)**
-- Scheduling / preventive maintenance: versioned schedules, cron/due calculation,
-  dedup, tick and generated work-order proposals (#22, Rust `sip-scheduler`).
+- **Field-service scheduling and customer coordination (top P1 priority; proposal
+  PR #109):** recurring preventive maintenance plans (weekly, bi-weekly, monthly,
+  quarterly, semi-annual, annual, custom/usage-based), service calls with customer,
+  address, equipment, assigned field service representative and PM-vs-repair type,
+  technician briefings, disposables/parts due-soon look-ahead ("while we are there"
+  additions), customer contact preferences and automated confirmation/reschedule/
+  reminder emails, internal dispatcher/technician/customer calendars and replaceable
+  Outlook/Microsoft 365, Google Calendar, CalDAV/Apple and ICS adapters with
+  free/busy, idempotent sync, revocation, redaction and conflict handling. Related
+  existing PRs: #22 (consumables/lifecycle maintenance), #34 (jobs/outbox),
+  #45/#46 (notifications/email approvals); no prior PR covered the full workflow.
+  Blood foundation started in `blood/plugin-schedules`.
 - Inspections: checklist definitions, typed items (PASS_FAIL, NUMERIC, TEXT,
   PHOTO), response validation and history (#8–#10 in the reference PRD).
 - Service history/activity: immutable asset/work-order timeline fed by domain events.
