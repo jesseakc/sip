@@ -1,0 +1,441 @@
+namespace billing
+
+// ---------------------------------------------------------------------------
+// Deterministic charge calculation from labor, parts, expenses, discounts
+// and taxes, with explainable lines and revision snapshots
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct LaborInput {
+    pub id: str
+    pub minutes: u64
+    pub rate: RateSnapshot
+}
+
+@derive(Eq)
+pub struct PartsInput {
+    pub id: str
+    pub quantity_millis: u64
+    pub rate: RateSnapshot
+}
+
+@derive(Eq)
+pub struct ExpenseInput {
+    pub id: str
+    pub amount: Money
+}
+
+@derive(Eq)
+pub struct DiscountInput {
+    pub id: str
+    pub percent_bp: u64
+}
+
+@derive(Eq)
+pub struct TaxInput {
+    pub id: str
+    pub percent_bp: u64
+}
+
+@derive(Eq)
+pub struct ChargeInput {
+    pub tenant_id: str
+    pub project_id: str
+    pub work_order_id: str
+    pub asset_id: str
+    pub customer_id: str
+    pub currency: str
+    pub labor: Vec<LaborInput>
+    pub parts: Vec<PartsInput>
+    pub expenses: Vec<ExpenseInput>
+    pub discounts: Vec<DiscountInput>
+    pub taxes: Vec<TaxInput>
+    pub rule: RuleSnapshot
+}
+
+@derive(Eq)
+pub struct ChargeLine {
+    pub id: str
+    pub kind: LineKind
+    pub amount: Money
+    pub quantity: u64
+    pub unit: str
+    pub unit_rate_minor: i64
+    pub rate_snapshot: Option<RateSnapshot>
+    pub rule_snapshot: Option<RuleSnapshot>
+    pub calculation: str
+}
+
+@derive(Eq)
+pub struct ChargeBreakdown {
+    pub tenant_id: str
+    pub project_id: str
+    pub work_order_id: str
+    pub asset_id: str
+    pub customer_id: str
+    pub currency: str
+    pub lines: Vec<ChargeLine>
+    pub subtotal_minor: u64
+    pub discount_minor: u64
+    pub tax_minor: u64
+    pub total_minor: u64
+    pub rounding_policy: str
+    pub rule: RuleSnapshot
+}
+
+@derive(Eq)
+pub struct ChargeSnapshot {
+    pub id: str
+    pub tenant_id: str
+    pub project_id: str
+    pub work_order_id: str
+    pub asset_id: str
+    pub customer_id: str
+    pub currency: str
+    pub lines: Vec<ChargeLine>
+    pub subtotal_minor: u64
+    pub discount_minor: u64
+    pub tax_minor: u64
+    pub total_minor: u64
+    pub rounding_policy: str
+    pub rule: RuleSnapshot
+    pub digest: str
+    pub frozen_at: str
+}
+
+priv fn charge_line_digest(line: ChargeLine) -> str {
+    digest_parts([
+        "line", line.id.clone(), kind_wire(line.kind),
+        "${line.amount.amount_minor}", line.amount.currency.clone(),
+        "${line.quantity}", line.unit.clone(), "${line.unit_rate_minor}",
+        rate_snapshot_key(line.rate_snapshot),
+        rule_snapshot_key(line.rule_snapshot),
+        line.calculation.clone()
+    ])
+}
+
+pub fn charge_snapshot_digest(snapshot: ChargeSnapshot) -> str {
+    let parts: Vec<str> = [
+        "charge_snapshot", snapshot.id.clone(), snapshot.tenant_id.clone(),
+        snapshot.project_id.clone(), snapshot.work_order_id.clone(),
+        snapshot.asset_id.clone(), snapshot.customer_id.clone(),
+        snapshot.currency.clone(), "${snapshot.subtotal_minor}",
+        "${snapshot.discount_minor}", "${snapshot.tax_minor}",
+        "${snapshot.total_minor}", snapshot.rounding_policy.clone(),
+        rule_snapshot_key(.Some(snapshot.rule.clone())),
+        snapshot.frozen_at.clone()
+    ]
+    for line in snapshot.lines {
+        parts.push(charge_line_digest(line))
+    }
+    digest_parts(parts)
+}
+
+// Calculate exact charge lines. Labor is minutes * hourly rate / 60, parts is
+// quantity_millis * unit price / 1000, discounts cascade on the running
+// pre-tax subtotal and each tax applies to the final discounted subtotal.
+// Every division uses deterministic half-up integer rounding; no float exists
+// anywhere in the path.
+pub fn calculate_charge(input: ChargeInput) -> Result<ChargeBreakdown, BillingError> {
+    if !stable_id(input.tenant_id, MAX_ID_LEN) ||
+        !stable_id(input.project_id, MAX_ID_LEN) ||
+        !stable_id(input.work_order_id, MAX_ID_LEN) ||
+        !stable_id(input.asset_id, MAX_ID_LEN) ||
+        !stable_id(input.customer_id, MAX_ID_LEN) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !valid_currency(input.currency) { return .Err(.InvalidCurrency) }
+    if !rule_snapshot_valid(input.rule) {
+        return .Err(.InvalidRuleSnapshot)
+    }
+    let count = input.labor.len() + input.parts.len() + input.expenses.len() +
+        input.discounts.len() + input.taxes.len()
+    if count == 0 { return .Err(.InvalidCharge) }
+    if count > MAX_CHARGE_LINES { return .Err(.TooManyLines) }
+    if input.labor.len() + input.parts.len() + input.expenses.len() == 0 {
+        return .Err(.InvalidCharge)
+    }
+
+    let lines: Vec<ChargeLine> = []
+    let seen: Vec<str> = []
+    let subtotal: u64 = 0
+    let max = MAX_MONEY_MINOR.to_u64()
+
+    for labor in input.labor {
+        if !stable_id(labor.id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+        if seen.contains(labor.id) { return .Err(.InvalidLine) }
+        seen.push(labor.id.clone())
+        if labor.minutes == 0 || labor.minutes > MAX_QUANTITY {
+            return .Err(.InvalidQuantity)
+        }
+        if !rate_snapshot_valid(labor.rate) {
+            return .Err(.InvalidRateSnapshot)
+        }
+        if labor.rate.unit != "hour" { return .Err(.InvalidRateSnapshot) }
+        if labor.rate.currency != input.currency { return .Err(.RateCurrencyMismatch) }
+        let price = labor.rate.unit_price_minor.to_u64()
+        let max_minutes = (max * 60) / price
+        if labor.minutes > max_minutes { return .Err(.MoneyOverflow) }
+        let product = labor.minutes * price
+        let amount_u = round_div_half_up(product, 60)
+        if amount_u == 0 || amount_u > max { return .Err(.MoneyOverflow) }
+        if subtotal > max - amount_u { return .Err(.MoneyOverflow) }
+        subtotal += amount_u
+        lines.push(ChargeLine {
+            id: labor.id.clone(), kind: .Labor,
+            amount: Money { amount_minor: amount_u.to_i64(), currency: input.currency.clone() },
+            quantity: labor.minutes, unit: "minute",
+            unit_rate_minor: labor.rate.unit_price_minor,
+            rate_snapshot: .Some(labor.rate.clone()),
+            rule_snapshot: .None,
+            calculation: "minutes * hourly_rate / 60 half_up"
+        })
+    }
+
+    for parts in input.parts {
+        if !stable_id(parts.id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+        if seen.contains(parts.id) { return .Err(.InvalidLine) }
+        seen.push(parts.id.clone())
+        if parts.quantity_millis == 0 {
+            return .Err(.InvalidQuantity)
+        }
+        if !rate_snapshot_valid(parts.rate) {
+            return .Err(.InvalidRateSnapshot)
+        }
+        if parts.rate.unit != "unit" { return .Err(.InvalidRateSnapshot) }
+        if parts.rate.currency != input.currency { return .Err(.RateCurrencyMismatch) }
+        let price = parts.rate.unit_price_minor.to_u64()
+        let max_qty = (max * 1000) / price
+        if parts.quantity_millis > max_qty { return .Err(.MoneyOverflow) }
+        let product = parts.quantity_millis * price
+        let amount_u = round_div_half_up(product, 1000)
+        if amount_u == 0 || amount_u > max { return .Err(.MoneyOverflow) }
+        if subtotal > max - amount_u { return .Err(.MoneyOverflow) }
+        subtotal += amount_u
+        lines.push(ChargeLine {
+            id: parts.id.clone(), kind: .Parts,
+            amount: Money { amount_minor: amount_u.to_i64(), currency: input.currency.clone() },
+            quantity: parts.quantity_millis, unit: "milliunit",
+            unit_rate_minor: parts.rate.unit_price_minor,
+            rate_snapshot: .Some(parts.rate.clone()),
+            rule_snapshot: .None,
+            calculation: "quantity_millis * unit_price / 1000 half_up"
+        })
+    }
+
+    for expense in input.expenses {
+        if !stable_id(expense.id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+        if seen.contains(expense.id) { return .Err(.InvalidLine) }
+        seen.push(expense.id.clone())
+        if !money_positive(expense.amount) { return .Err(.InvalidMoney) }
+        if expense.amount.currency != input.currency {
+            return .Err(.RateCurrencyMismatch)
+        }
+        let amount_u = expense.amount.amount_minor.to_u64()
+        if subtotal > max - amount_u { return .Err(.MoneyOverflow) }
+        subtotal += amount_u
+        lines.push(ChargeLine {
+            id: expense.id.clone(), kind: .Expense,
+            amount: expense.amount.clone(),
+            quantity: 1, unit: "expense",
+            unit_rate_minor: expense.amount.amount_minor,
+            rate_snapshot: .None, rule_snapshot: .None,
+            calculation: "expense_amount"
+        })
+    }
+
+    let discounted: u64 = subtotal
+    let discount_total: u64 = 0
+    for discount in input.discounts {
+        if !stable_id(discount.id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+        if seen.contains(discount.id) { return .Err(.InvalidLine) }
+        seen.push(discount.id.clone())
+        if discount.percent_bp == 0 || discount.percent_bp > 10_000 {
+            return .Err(.InvalidPercentage)
+        }
+        if discounted == 0 { return .Err(.InvalidCharge) }
+        if discounted > std.u64.MAX / discount.percent_bp {
+            return .Err(.MoneyOverflow)
+        }
+        let product = discounted * discount.percent_bp
+        let amount_u = round_div_half_up(product, 10_000)
+        if amount_u > discounted { return .Err(.InvalidCharge) }
+        discounted -= amount_u
+        discount_total += amount_u
+        lines.push(ChargeLine {
+            id: discount.id.clone(), kind: .Discount,
+            amount: Money { amount_minor: 0 - amount_u.to_i64(), currency: input.currency.clone() },
+            quantity: discount.percent_bp, unit: "basis_point",
+            unit_rate_minor: 0,
+            rate_snapshot: .None,
+            rule_snapshot: .Some(input.rule.clone()),
+            calculation: "percent_bp * running_subtotal / 10000 half_up"
+        })
+    }
+    if discount_total > subtotal { return .Err(.NegativeTotal) }
+    if input.taxes.len() > 0 && discounted == 0 { return .Err(.InvalidCharge) }
+
+    let tax_total: u64 = 0
+    for tax in input.taxes {
+        if !stable_id(tax.id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+        if seen.contains(tax.id) { return .Err(.InvalidLine) }
+        seen.push(tax.id.clone())
+        if tax.percent_bp == 0 || tax.percent_bp > 10_000 {
+            return .Err(.InvalidPercentage)
+        }
+        if discounted > std.u64.MAX / tax.percent_bp {
+            return .Err(.MoneyOverflow)
+        }
+        let product = discounted * tax.percent_bp
+        let amount_u = round_div_half_up(product, 10_000)
+        if amount_u > max - tax_total { return .Err(.MoneyOverflow) }
+        tax_total += amount_u
+        lines.push(ChargeLine {
+            id: tax.id.clone(), kind: .Tax,
+            amount: Money { amount_minor: amount_u.to_i64(), currency: input.currency.clone() },
+            quantity: tax.percent_bp, unit: "basis_point",
+            unit_rate_minor: 0,
+            rate_snapshot: .None,
+            rule_snapshot: .Some(input.rule.clone()),
+            calculation: "percent_bp * discounted_subtotal / 10000 half_up"
+        })
+    }
+
+    if tax_total > max - discounted { return .Err(.MoneyOverflow) }
+    let total = discounted + tax_total
+    if total == 0 { return .Err(.NegativeTotal) }
+    if total > max { return .Err(.MoneyOverflow) }
+
+    .Ok(ChargeBreakdown {
+        tenant_id: input.tenant_id.clone(), project_id: input.project_id.clone(),
+        work_order_id: input.work_order_id.clone(), asset_id: input.asset_id.clone(),
+        customer_id: input.customer_id.clone(), currency: input.currency.clone(),
+        lines, subtotal_minor: subtotal, discount_minor: discount_total,
+        tax_minor: tax_total, total_minor: total,
+        rounding_policy: ROUNDING_POLICY, rule: input.rule.clone()
+    })
+}
+
+priv fn breakdown_lines_sum(lines: Vec<ChargeLine>, currency: str) -> Result<i64, BillingError> {
+    let sum: i64 = 0
+    for line in lines {
+        if !stable_id(line.id, MAX_ID_LEN) ||
+            !valid_text(line.calculation, 120) || line.quantity == 0 ||
+            !valid_currency(line.amount.currency) ||
+            line.amount.currency != currency ||
+            line.amount.amount_minor == 0 {
+            return .Err(.InvalidLine)
+        }
+        if line.kind != .Labor && line.kind != .Parts && line.kind != .Expense &&
+            line.kind != .Tax && line.kind != .Discount {
+            return .Err(.InvalidLine)
+        }
+        if line.rate_snapshot is .Some(rate) {
+            if !rate_snapshot_valid(rate) { return .Err(.InvalidRateSnapshot) }
+        }
+        if line.rule_snapshot is .Some(rule) {
+            if !rule_snapshot_valid(rule) { return .Err(.InvalidRuleSnapshot) }
+        }
+        let next = sum + line.amount.amount_minor
+        if abs_i64(next) > MAX_MONEY_MINOR { return .Err(.MoneyOverflow) }
+        sum = next
+    }
+    .Ok(sum)
+}
+
+pub fn breakdown_valid(breakdown: ChargeBreakdown) -> bool {
+    if !stable_id(breakdown.tenant_id, MAX_ID_LEN) ||
+        !stable_id(breakdown.project_id, MAX_ID_LEN) ||
+        !stable_id(breakdown.work_order_id, MAX_ID_LEN) ||
+        !stable_id(breakdown.asset_id, MAX_ID_LEN) ||
+        !stable_id(breakdown.customer_id, MAX_ID_LEN) ||
+        !valid_currency(breakdown.currency) ||
+        !rule_snapshot_valid(breakdown.rule) ||
+        breakdown.rounding_policy != ROUNDING_POLICY ||
+        breakdown.lines.len() > MAX_CHARGE_LINES || breakdown.lines.is_empty() {
+        return false
+    }
+    let max = MAX_MONEY_MINOR.to_u64()
+    if breakdown.subtotal_minor > max || breakdown.discount_minor > max ||
+        breakdown.tax_minor > max || breakdown.total_minor > max ||
+        breakdown.total_minor == 0 ||
+        breakdown.discount_minor > breakdown.subtotal_minor {
+        return false
+    }
+    let discounted = breakdown.subtotal_minor - breakdown.discount_minor
+    if discounted > max || breakdown.tax_minor > max - discounted { return false }
+    if discounted + breakdown.tax_minor != breakdown.total_minor { return false }
+    let .Ok(sum) = breakdown_lines_sum(breakdown.lines, breakdown.currency) else {
+        return false
+    }
+    sum == breakdown.total_minor.to_i64() &&
+        sum == (discounted + breakdown.tax_minor).to_i64()
+}
+
+// Freeze a calculated breakdown into an immutable charge snapshot with a
+// content digest. The snapshot carries the rule revision and every captured
+// rate revision, so later rate/rule changes cannot alter an issued amount.
+pub fn freeze_charge(
+    breakdown: ChargeBreakdown,
+    id: str,
+    frozen_at: str
+) -> Result<ChargeSnapshot, BillingError> {
+    if !breakdown_valid(breakdown) { return .Err(.InvalidCharge) }
+    if !stable_id(id, MAX_ID_LEN) { return .Err(.InvalidIdentifier) }
+    if !canonical_utc(frozen_at) { return .Err(.InvalidTimestamp) }
+    let snapshot = ChargeSnapshot {
+        id: id.clone(),
+        tenant_id: breakdown.tenant_id.clone(),
+        project_id: breakdown.project_id.clone(),
+        work_order_id: breakdown.work_order_id.clone(),
+        asset_id: breakdown.asset_id.clone(),
+        customer_id: breakdown.customer_id.clone(),
+        currency: breakdown.currency.clone(),
+        lines: breakdown.lines.clone(),
+        subtotal_minor: breakdown.subtotal_minor,
+        discount_minor: breakdown.discount_minor,
+        tax_minor: breakdown.tax_minor,
+        total_minor: breakdown.total_minor,
+        rounding_policy: breakdown.rounding_policy.clone(),
+        rule: breakdown.rule.clone(),
+        digest: "",
+        frozen_at: frozen_at.clone()
+    }
+    let digest = charge_snapshot_digest(snapshot)
+    let frozen = snapshot.clone()
+    frozen.digest = digest
+    .Ok(frozen)
+}
+
+pub fn snapshot_valid(snapshot: ChargeSnapshot) -> bool {
+    if !stable_id(snapshot.id, MAX_ID_LEN) ||
+        !stable_id(snapshot.tenant_id, MAX_ID_LEN) ||
+        !stable_id(snapshot.project_id, MAX_ID_LEN) ||
+        !stable_id(snapshot.work_order_id, MAX_ID_LEN) ||
+        !stable_id(snapshot.asset_id, MAX_ID_LEN) ||
+        !stable_id(snapshot.customer_id, MAX_ID_LEN) ||
+        !valid_currency(snapshot.currency) ||
+        !rule_snapshot_valid(snapshot.rule) ||
+        !canonical_utc(snapshot.frozen_at) ||
+        !hash_hex_valid(snapshot.digest) ||
+        snapshot.rounding_policy != ROUNDING_POLICY ||
+        snapshot.lines.len() > MAX_CHARGE_LINES ||
+        snapshot.lines.is_empty() {
+        return false
+    }
+    let max = MAX_MONEY_MINOR.to_u64()
+    if snapshot.subtotal_minor > max || snapshot.discount_minor > max ||
+        snapshot.tax_minor > max || snapshot.total_minor > max ||
+        snapshot.total_minor == 0 ||
+        snapshot.discount_minor > snapshot.subtotal_minor {
+        return false
+    }
+    let discounted = snapshot.subtotal_minor - snapshot.discount_minor
+    if snapshot.tax_minor > max - discounted { return false }
+    if discounted + snapshot.tax_minor != snapshot.total_minor { return false }
+    let .Ok(sum) = breakdown_lines_sum(snapshot.lines, snapshot.currency) else {
+        return false
+    }
+    if sum != snapshot.total_minor.to_i64() { return false }
+    snapshot.digest == charge_snapshot_digest(snapshot)
+}

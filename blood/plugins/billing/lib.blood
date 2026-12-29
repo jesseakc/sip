@@ -1,0 +1,391 @@
+namespace billing
+
+// SIP Billing foundation: exact minor-unit money, explicit exchange-rate
+// provenance, an immutable work-order financial ledger, deterministic charge
+// calculation with rate/rule snapshots, and an approved/issued/paid invoice
+// state machine with replay protection, secure attachment metadata, recipient
+// redaction and synthetic accounting reconciliation. Pure domain only; the
+// package depends on the SDK for its read binding and conformance hooks.
+
+pub const MAX_MONEY_MINOR: i64 = 1_000_000_000_000_000
+pub const MAX_ID_LEN: u64 = 64
+pub const MAX_REASON_LEN: u64 = 256
+pub const MAX_KEY_LEN: u64 = 128
+pub const MAX_QUANTITY: u64 = 1_000_000_000
+pub const MAX_LEDGER_ENTRIES: u64 = 512
+pub const MAX_LEDGER_IDEMPOTENCY: u64 = 512
+pub const MAX_CHARGE_LINES: u64 = 256
+pub const MAX_INVOICE_IDEMPOTENCY: u64 = 256
+pub const MAX_INVOICE_HISTORY: u64 = 256
+pub const MAX_ATTACHMENTS: u64 = 8
+pub const MAX_EXPORTS: u64 = 8
+pub const MAX_ATTACHMENT_BYTES: u64 = 5_242_880
+pub const HARD_MAX_ATTACHMENT_BYTES: u64 = 10_485_760
+pub const ROUNDING_POLICY: str = "half_up"
+pub const SCHEMA_VERSION: u64 = 1
+
+// ---------------------------------------------------------------------------
+// SDK binding and synthetic north/south fixtures
+// ---------------------------------------------------------------------------
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-billing", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["billing:read"], capabilities: ["sip_billing_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+@derive(std.Json)
+priv struct FixtureLink {
+    target_type: str
+    target_id: str
+}
+
+@derive(std.Json)
+priv struct FixtureLedgerEntry {
+    id: str
+    kind: str
+    amount_minor: i64
+    currency: str
+    work_order_id: str
+    asset_id: str
+    customer_id: str
+}
+
+@derive(std.Json)
+priv struct FixtureLedger {
+    tenant_id: str
+    project_id: str
+    currency: str
+    total_minor: i64
+    entries: Vec<FixtureLedgerEntry>
+}
+
+@derive(std.Json)
+priv struct FixtureChargeLine {
+    kind: str
+    amount_minor: i64
+    currency: str
+}
+
+@derive(std.Json)
+priv struct FixtureCharge {
+    snapshot_id: str
+    digest: str
+    currency: str
+    subtotal_minor: u64
+    discount_minor: u64
+    tax_minor: u64
+    total_minor: u64
+    rounding_policy: str
+    rule_id: str
+    rule_revision: u64
+    lines: Vec<FixtureChargeLine>
+}
+
+@derive(std.Json)
+priv struct FixtureAttachment {
+    id: str
+    content_type: str
+    byte_size: u64
+    sha256: str
+}
+
+@derive(std.Json)
+priv struct FixtureInvoice {
+    id: str
+    status: str
+    version: u64
+    currency: str
+    total_minor: u64
+    approval_required: bool
+    linked_refs: Vec<FixtureLink>
+    attachment: FixtureAttachment
+}
+
+@derive(std.Json)
+priv struct BillingSnapshot {
+    ledger: FixtureLedger
+    charge: FixtureCharge
+    invoice: FixtureInvoice
+}
+
+@derive(std.Json)
+priv struct Detail { data: BillingSnapshot }
+
+// Deliberately reuse an ID across synthetic organizations. The projection is
+// bounded and contains metadata only: no raw attachment bytes, credentials or
+// rate tables.
+priv fn find(organization: str, key: str) -> Option<str> {
+    if key != "INV1" { return .None }
+    let fixture = match organization {
+        "north" => BillingSnapshot {
+            ledger: FixtureLedger {
+                tenant_id: "north", project_id: "proj-north", currency: "USD",
+                total_minor: 22700,
+                entries: [
+                    FixtureLedgerEntry {
+                        id: "L1", kind: "labor", amount_minor: 17000, currency: "USD",
+                        work_order_id: "W1", asset_id: "A1", customer_id: "C1"
+                    },
+                    FixtureLedgerEntry {
+                        id: "L2", kind: "parts", amount_minor: 4500, currency: "USD",
+                        work_order_id: "W1", asset_id: "A1", customer_id: "C1"
+                    },
+                    FixtureLedgerEntry {
+                        id: "L3", kind: "expense", amount_minor: 1800, currency: "USD",
+                        work_order_id: "W1", asset_id: "A1", customer_id: "C1"
+                    },
+                    FixtureLedgerEntry {
+                        id: "L4", kind: "discount", amount_minor: -2330, currency: "USD",
+                        work_order_id: "W1", asset_id: "A1", customer_id: "C1"
+                    },
+                    FixtureLedgerEntry {
+                        id: "L5", kind: "tax", amount_minor: 1730, currency: "USD",
+                        work_order_id: "W1", asset_id: "A1", customer_id: "C1"
+                    }
+                ]
+            },
+            charge: FixtureCharge {
+                snapshot_id: "CS1",
+                digest: "2f6c1b5e4a7d3c8f0b9e2d6a1c5f7e8b3d4a6c9e0f1b2d3c4e5f6a7b8c9d0e1f",
+                currency: "USD", subtotal_minor: 23300, discount_minor: 2330,
+                tax_minor: 1730, total_minor: 22700, rounding_policy: "half_up",
+                rule_id: "RATE-2026", rule_revision: 3,
+                lines: [
+                    FixtureChargeLine { kind: "labor", amount_minor: 17000, currency: "USD" },
+                    FixtureChargeLine { kind: "parts", amount_minor: 4500, currency: "USD" },
+                    FixtureChargeLine { kind: "expense", amount_minor: 1800, currency: "USD" },
+                    FixtureChargeLine { kind: "discount", amount_minor: -2330, currency: "USD" },
+                    FixtureChargeLine { kind: "tax", amount_minor: 1730, currency: "USD" }
+                ]
+            },
+            invoice: FixtureInvoice {
+                id: key.clone(), status: "issued", version: 3,
+                currency: "USD", total_minor: 22700, approval_required: true,
+                linked_refs: [
+                    FixtureLink { target_type: "work_order", target_id: "W1" },
+                    FixtureLink { target_type: "asset", target_id: "A1" },
+                    FixtureLink { target_type: "customer", target_id: "C1" }
+                ],
+                attachment: FixtureAttachment {
+                    id: "ATT1", content_type: "application/pdf", byte_size: 2048,
+                    sha256: "8d1f0b6a4c2e7f9a1b3d5e7c9f0a2b4d6e8f1a3c5e7b9d0f2a4c6e8b1d3f5a7c"
+                }
+            }
+        },
+        "south" => BillingSnapshot {
+            ledger: FixtureLedger {
+                tenant_id: "south", project_id: "proj-south", currency: "AUD",
+                total_minor: 12920,
+                entries: [
+                    FixtureLedgerEntry {
+                        id: "L1", kind: "labor", amount_minor: 9600, currency: "AUD",
+                        work_order_id: "W2", asset_id: "A2", customer_id: "C2"
+                    },
+                    FixtureLedgerEntry {
+                        id: "L2", kind: "parts", amount_minor: 3200, currency: "AUD",
+                        work_order_id: "W2", asset_id: "A2", customer_id: "C2"
+                    },
+                    FixtureLedgerEntry {
+                        id: "L3", kind: "tax", amount_minor: 1200, currency: "AUD",
+                        work_order_id: "W2", asset_id: "A2", customer_id: "C2"
+                    },
+                    FixtureLedgerEntry {
+                        id: "L4", kind: "discount", amount_minor: -1080, currency: "AUD",
+                        work_order_id: "W2", asset_id: "A2", customer_id: "C2"
+                    }
+                ]
+            },
+            charge: FixtureCharge {
+                snapshot_id: "CS1",
+                digest: "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+                currency: "AUD", subtotal_minor: 12800, discount_minor: 1080,
+                tax_minor: 1200, total_minor: 12920, rounding_policy: "half_up",
+                rule_id: "RATE-2025", rule_revision: 2,
+                lines: [
+                    FixtureChargeLine { kind: "labor", amount_minor: 9600, currency: "AUD" },
+                    FixtureChargeLine { kind: "parts", amount_minor: 3200, currency: "AUD" },
+                    FixtureChargeLine { kind: "discount", amount_minor: -1080, currency: "AUD" },
+                    FixtureChargeLine { kind: "tax", amount_minor: 1200, currency: "AUD" }
+                ]
+            },
+            invoice: FixtureInvoice {
+                id: key.clone(), status: "draft", version: 1,
+                currency: "AUD", total_minor: 12920, approval_required: true,
+                linked_refs: [
+                    FixtureLink { target_type: "work_order", target_id: "W2" },
+                    FixtureLink { target_type: "asset", target_id: "A2" },
+                    FixtureLink { target_type: "customer", target_id: "C2" }
+                ],
+                attachment: FixtureAttachment {
+                    id: "ATT1", content_type: "application/pdf", byte_size: 1024,
+                    sha256: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b"
+                }
+            }
+        },
+        _ => { return .None }
+    }
+    .Some(std.json.encode(Detail { data: fixture }))
+}
+
+// ---------------------------------------------------------------------------
+// Stable error codes (never contain raw content or financial details)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum BillingError {
+    InvalidMoney,
+    InvalidCurrency,
+    MoneyOverflow,
+    InvalidDecimal,
+    InvalidRate,
+    MissingRateProvenance,
+    RateCurrencyMismatch,
+    InvalidIdentifier,
+    InvalidTimestamp,
+    InvalidLink,
+    InvalidQuantity,
+    InvalidRateSnapshot,
+    InvalidRuleSnapshot,
+    InvalidLine,
+    InvalidLedger,
+    DuplicateEntry,
+    LedgerLimit,
+    EntryNotFound,
+    EntryAlreadyReversed,
+    EntryNotReversible,
+    ReasonRequired,
+    IdempotencyKeyRequired,
+    IdempotencyConflict,
+    IdempotencyLimit,
+    Unauthorized,
+    CrossTenantDenied,
+    ProjectDenied,
+    TargetDenied,
+    InvalidCharge,
+    TooManyLines,
+    InvalidPercentage,
+    NegativeTotal,
+    InvalidInvoice,
+    InvoiceLimit,
+    VersionConflict,
+    InvalidTransition,
+    ApprovalRequired,
+    ApprovalMismatch,
+    ApprovalExpired,
+    ContentsLocked,
+    AlreadyIssued,
+    InvalidAttachment,
+    AttachmentEmpty,
+    AttachmentTooLarge,
+    AttachmentLimitInvalid,
+    UnsupportedAttachmentType,
+    InvalidPayment,
+    PaymentMismatch,
+    AlreadyPaid,
+    ExportLimit,
+    AlreadyExported,
+    InvalidExport,
+    InvalidReconciliation,
+    ReconciliationConflict,
+    RecipientDenied
+}
+
+pub fn error_code(err: BillingError) -> str {
+    match err {
+        .InvalidMoney => "invalid_money",
+        .InvalidCurrency => "invalid_currency",
+        .MoneyOverflow => "money_overflow",
+        .InvalidDecimal => "invalid_decimal",
+        .InvalidRate => "invalid_rate",
+        .MissingRateProvenance => "missing_rate_provenance",
+        .RateCurrencyMismatch => "rate_currency_mismatch",
+        .InvalidIdentifier => "invalid_identifier",
+        .InvalidTimestamp => "invalid_timestamp",
+        .InvalidLink => "invalid_link",
+        .InvalidQuantity => "invalid_quantity",
+        .InvalidRateSnapshot => "invalid_rate_snapshot",
+        .InvalidRuleSnapshot => "invalid_rule_snapshot",
+        .InvalidLine => "invalid_line",
+        .InvalidLedger => "invalid_ledger",
+        .DuplicateEntry => "duplicate_entry",
+        .LedgerLimit => "ledger_limit",
+        .EntryNotFound => "entry_not_found",
+        .EntryAlreadyReversed => "entry_already_reversed",
+        .EntryNotReversible => "entry_not_reversible",
+        .ReasonRequired => "reason_required",
+        .IdempotencyKeyRequired => "idempotency_key_required",
+        .IdempotencyConflict => "idempotency_conflict",
+        .IdempotencyLimit => "idempotency_limit",
+        .Unauthorized => "unauthorized",
+        .CrossTenantDenied => "cross_tenant_denied",
+        .ProjectDenied => "project_denied",
+        .TargetDenied => "target_denied",
+        .InvalidCharge => "invalid_charge",
+        .TooManyLines => "too_many_lines",
+        .InvalidPercentage => "invalid_percentage",
+        .NegativeTotal => "negative_total",
+        .InvalidInvoice => "invalid_invoice",
+        .InvoiceLimit => "invoice_limit",
+        .VersionConflict => "version_conflict",
+        .InvalidTransition => "invalid_transition",
+        .ApprovalRequired => "approval_required",
+        .ApprovalMismatch => "approval_mismatch",
+        .ApprovalExpired => "approval_expired",
+        .ContentsLocked => "contents_locked",
+        .AlreadyIssued => "already_issued",
+        .InvalidAttachment => "invalid_attachment",
+        .AttachmentEmpty => "attachment_empty",
+        .AttachmentTooLarge => "attachment_too_large",
+        .AttachmentLimitInvalid => "attachment_limit_invalid",
+        .UnsupportedAttachmentType => "unsupported_attachment_type",
+        .InvalidPayment => "invalid_payment",
+        .PaymentMismatch => "payment_mismatch",
+        .AlreadyPaid => "already_paid",
+        .ExportLimit => "export_limit",
+        .AlreadyExported => "already_exported",
+        .InvalidExport => "invalid_export",
+        .InvalidReconciliation => "invalid_reconciliation",
+        .ReconciliationConflict => "reconciliation_conflict",
+        .RecipientDenied => "recipient_denied"
+    }
+}

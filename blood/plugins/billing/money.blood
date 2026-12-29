@@ -1,0 +1,431 @@
+namespace billing
+
+// ---------------------------------------------------------------------------
+// Shared validation and digest helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+pub fn is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+pub fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+pub fn is_alpha_num(b: u8) -> bool {
+    is_ascii_upper(b) || is_ascii_lower(b) || is_digit(b)
+}
+
+pub fn stable_id(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len { return false }
+    let first = value.byte(0)
+    if !(is_alpha_num(first) || first == 95 || first == 45) { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(is_alpha_num(b) || b == 95 || b == 45 || b == 46) { return false }
+    }
+    true
+}
+
+pub fn valid_text(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len || value.trim() != value {
+        return false
+    }
+    let visible = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+        if b != 32 { visible = true }
+    }
+    visible
+}
+
+pub fn valid_reason(reason: str) -> bool {
+    if reason.is_empty() || reason.len() > MAX_REASON_LEN ||
+        reason.trim() != reason {
+        return false
+    }
+    for i in 0..reason.len() {
+        let b = reason.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+pub fn valid_key(key: str) -> bool {
+    stable_id(key, MAX_KEY_LEN)
+}
+
+pub fn sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+pub fn hash_hex_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(is_digit(b) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+pub fn canonical_date(value: str) -> bool {
+    if value.len() != 10 { return false }
+    for i in 0..10 {
+        let b = value.byte(i)
+        if i == 4 || i == 7 {
+            if b != 45 { return false }
+        } else if !is_digit(b) { return false }
+    }
+    let iso = "${value}T00:00:00Z"
+    let parsed = try std.time.parse_rfc3339(iso)
+    let .Ok(ts) = parsed else { return false }
+    std.time.format_rfc3339(ts) == iso
+}
+
+pub fn canonical_utc(value: str) -> bool {
+    if value.is_empty() || value.len() > 40 || !value.ends_with("Z") {
+        return false
+    }
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(ts) = parsed else { return false }
+    std.time.format_rfc3339(ts) == value
+}
+
+pub fn parse_canonical_utc(value: str) -> Option<std.time.Timestamp> {
+    if !canonical_utc(value) { return .None }
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(ts) = parsed else { return .None }
+    .Some(ts)
+}
+
+pub fn expiry_passed(occurred_at: str, expires_at: str) -> bool {
+    let .Some(at) = parse_canonical_utc(occurred_at) else { return true }
+    let .Some(exp) = parse_canonical_utc(expires_at) else { return true }
+    at.ns > exp.ns
+}
+
+pub fn rule_source_valid(source: str) -> bool {
+    if source.is_empty() || source.len() > 64 || source.trim() != source {
+        return false
+    }
+    for i in 0..source.len() {
+        let b = source.byte(i)
+        if !(is_alpha_num(b) || b == 95 || b == 45 || b == 46 || b == 58) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// ISO currency table and exact minor-unit money
+// ---------------------------------------------------------------------------
+
+pub fn iso_codes() -> Vec<str> {
+    [
+        "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN",
+        "BAM", "BBD", "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BOV",
+        "BRL", "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", "CDF", "CHE", "CHF",
+        "CHW", "CLF", "CLP", "CNY", "COP", "COU", "CRC", "CUC", "CUP", "CVE",
+        "CZK", "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD",
+        "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD",
+        "HNL", "HTG", "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", "JMD",
+        "JOD", "JPY", "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD",
+        "KZT", "LAK", "LBP", "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA",
+        "MKD", "MMK", "MNT", "MOP", "MRU", "MUR", "MVR", "MWK", "MXN", "MXV",
+        "MYR", "MZN", "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB",
+        "PEN", "PGK", "PHP", "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB",
+        "RWF", "SAR", "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SLL",
+        "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL", "THB", "TJS", "TMT",
+        "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "USN",
+        "UYI", "UYU", "UYW", "UZS", "VED", "VES", "VND", "VUV", "WST", "XAF",
+        "XAG", "XAU", "XBA", "XBB", "XBC", "XBD", "XCD", "XDR", "XOF", "XPD",
+        "XPF", "XPT", "XSU", "XUA", "YER", "ZAR", "ZMW", "ZWL"
+    ]
+}
+
+pub fn currency_exponent(code: str) -> Option<u64> {
+    if !iso_codes().contains(code) { return .None }
+    if code == "CLF" || code == "UYW" || code == "UYI" { return .Some(4) }
+    if code == "BHD" || code == "IQD" || code == "JOD" || code == "KWD" ||
+        code == "LYD" || code == "OMR" || code == "TND" {
+        return .Some(3)
+    }
+    if code == "BIF" || code == "CLP" || code == "DJF" || code == "GNF" ||
+        code == "ISK" || code == "JPY" || code == "KMF" || code == "KRW" ||
+        code == "PYG" || code == "RWF" || code == "UGX" || code == "VND" ||
+        code == "VUV" || code == "XAF" || code == "XOF" || code == "XPF" {
+        return .Some(0)
+    }
+    .Some(2)
+}
+
+pub fn valid_currency(code: str) -> bool {
+    currency_exponent(code).is_some()
+}
+
+pub fn minor_units(code: str) -> Option<u64> {
+    let .Some(exp) = currency_exponent(code) else { return .None }
+    let scale: u64 = 1
+    for _ in 0..exp { scale *= 10 }
+    .Some(scale)
+}
+
+@derive(Eq, std.Json)
+pub struct Money {
+    pub amount_minor: i64
+    pub currency: str
+}
+
+pub fn abs_i64(value: i64) -> i64 {
+    if value < 0 { 0 - value } else { value }
+}
+
+pub fn money_valid(money: Money) -> bool {
+    valid_currency(money.currency) &&
+        abs_i64(money.amount_minor) <= MAX_MONEY_MINOR
+}
+
+pub fn money_nonzero(money: Money) -> bool {
+    money_valid(money) && money.amount_minor != 0
+}
+
+pub fn money_positive(money: Money) -> bool {
+    money_valid(money) && money.amount_minor > 0
+}
+
+pub fn money_neg(money: Money) -> Result<Money, BillingError> {
+    if !money_valid(money) { return .Err(.InvalidMoney) }
+    if money.amount_minor == -MAX_MONEY_MINOR && money.amount_minor < 0 {
+        return .Err(.MoneyOverflow)
+    }
+    .Ok(Money {
+        amount_minor: 0 - money.amount_minor,
+        currency: money.currency.clone()
+    })
+}
+
+pub fn money_add(a: Money, b: Money) -> Result<Money, BillingError> {
+    if !money_valid(a) || !money_valid(b) { return .Err(.InvalidMoney) }
+    if a.currency != b.currency { return .Err(.InvalidCurrency) }
+    let total = a.amount_minor + b.amount_minor
+    if abs_i64(total) > MAX_MONEY_MINOR { return .Err(.MoneyOverflow) }
+    .Ok(Money { amount_minor: total, currency: a.currency.clone() })
+}
+
+pub fn money_sub(a: Money, b: Money) -> Result<Money, BillingError> {
+    if !money_valid(a) || !money_valid(b) { return .Err(.InvalidMoney) }
+    if a.currency != b.currency { return .Err(.InvalidCurrency) }
+    let total = a.amount_minor - b.amount_minor
+    if abs_i64(total) > MAX_MONEY_MINOR { return .Err(.MoneyOverflow) }
+    .Ok(Money { amount_minor: total, currency: a.currency.clone() })
+}
+
+// Parse an exact signed decimal string into minor units without floats.
+// Excess precision, exponent notation, signs other than a leading '-' and
+// amounts beyond the bound fail with stable errors.
+pub fn parse_decimal_minor(text: str, currency: str) -> Result<i64, BillingError> {
+    let .Some(exp) = currency_exponent(currency) else {
+        return .Err(.InvalidCurrency)
+    }
+    if text.is_empty() || text.len() > 64 { return .Err(.InvalidDecimal) }
+    let negative = text.byte(0) == 45
+    let start: u64 = if negative { 1 } else { 0 }
+    if start >= text.len() { return .Err(.InvalidDecimal) }
+    let dot: Option<u64> = .None
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let saw_digit = false
+    for i in start..text.len() {
+        let b = text.byte(i)
+        if b == 46 {
+            if dot.is_some() || i == start { return .Err(.InvalidDecimal) }
+            dot = .Some(i)
+            continue
+        }
+        if !is_digit(b) { return .Err(.InvalidDecimal) }
+        saw_digit = true
+        let digit = (b - 48).to_u64()
+        if dot.is_none() {
+            if whole > MAX_MONEY_MINOR.to_u64() / 10 { return .Err(.InvalidDecimal) }
+            whole = whole * 10 + digit
+            if whole > MAX_MONEY_MINOR.to_u64() { return .Err(.InvalidDecimal) }
+        } else {
+            if frac_digits >= exp { return .Err(.InvalidDecimal) }
+            frac = frac * 10 + digit
+            frac_digits += 1
+        }
+    }
+    if !saw_digit { return .Err(.InvalidDecimal) }
+    if dot.is_some() && frac_digits == 0 { return .Err(.InvalidDecimal) }
+    let scale = minor_units(currency) ?? 1
+    let max_minor = MAX_MONEY_MINOR.to_u64()
+    if whole > max_minor / scale { return .Err(.InvalidDecimal) }
+    let value = whole * scale
+    let pad = frac_digits
+    let padded = frac
+    while pad < exp {
+        padded *= 10
+        pad += 1
+    }
+    if value > max_minor - padded { return .Err(.InvalidDecimal) }
+    let magnitude = value + padded
+    if magnitude == 0 { return .Ok(0) }
+    let signed = magnitude.to_i64()
+    if negative { return .Ok(0 - signed) }
+    .Ok(signed)
+}
+
+pub fn round_div_half_up(numerator: u64, denominator: u64) -> u64 {
+    if denominator == 0 { return 0 }
+    (numerator + denominator / 2) / denominator
+}
+
+// ---------------------------------------------------------------------------
+// Exchange rate provenance and conversion
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ExchangeRate {
+    pub source_currency: str
+    pub target_currency: str
+    pub rate_micros: u64
+    pub effective_date: str
+    pub source: str
+}
+
+pub fn rate_provenance_valid(rate: ExchangeRate) -> bool {
+    if !valid_currency(rate.source_currency) || !valid_currency(rate.target_currency) {
+        return false
+    }
+    if rate.rate_micros == 0 || rate.rate_micros > 1_000_000_000_000 {
+        return false
+    }
+    if !canonical_date(rate.effective_date) { return false }
+    rule_source_valid(rate.source)
+}
+
+// Convert using an explicit source currency, integer micros rate and effective
+// date. The result is rounded half-up in target minor units; no floats.
+pub fn convert_money(money: Money, rate: ExchangeRate) -> Result<Money, BillingError> {
+    if !money_valid(money) { return .Err(.InvalidMoney) }
+    let .Some(source_exp) = currency_exponent(money.currency) else {
+        return .Err(.InvalidCurrency)
+    }
+    if rate.source_currency.is_empty() || rate.target_currency.is_empty() ||
+        rate.effective_date.is_empty() || rate.source.is_empty() ||
+        rate.rate_micros == 0 {
+        return .Err(.MissingRateProvenance)
+    }
+    if !rate_provenance_valid(rate) { return .Err(.InvalidRate) }
+    if rate.source_currency != money.currency {
+        return .Err(.RateCurrencyMismatch)
+    }
+    let .Some(target_exp) = currency_exponent(rate.target_currency) else {
+        return .Err(.InvalidCurrency)
+    }
+    let num = rate.rate_micros
+    for _ in 0..target_exp {
+        if num > std.u64.MAX / 10 { return .Err(.InvalidRate) }
+        num *= 10
+    }
+    let den = 1_000_000
+    for _ in 0..source_exp {
+        if den > std.u64.MAX / 10 { return .Err(.InvalidRate) }
+        den *= 10
+    }
+    while num % 10 == 0 && den % 10 == 0 {
+        num /= 10
+        den /= 10
+    }
+    let magnitude = abs_i64(money.amount_minor).to_u64()
+    if magnitude == 0 {
+        return .Ok(Money { amount_minor: 0, currency: rate.target_currency.clone() })
+    }
+    if num > std.u64.MAX / magnitude { return .Err(.MoneyOverflow) }
+    let product = magnitude * num
+    let half = den / 2
+    if product > std.u64.MAX - half { return .Err(.MoneyOverflow) }
+    let rounded = (product + half) / den
+    if rounded > MAX_MONEY_MINOR.to_u64() { return .Err(.MoneyOverflow) }
+    let signed = rounded.to_i64()
+    let amount = if money.amount_minor < 0 { 0 - signed } else { signed }
+    .Ok(Money { amount_minor: amount, currency: rate.target_currency.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Rate and rule revision snapshots
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct RateSnapshot {
+    pub rate_id: str
+    pub revision: u64
+    pub unit: str
+    pub unit_price_minor: i64
+    pub currency: str
+    pub effective_date: str
+    pub source: str
+}
+
+pub fn rate_snapshot_valid(rate: RateSnapshot) -> bool {
+    if !stable_id(rate.rate_id, MAX_ID_LEN) || rate.revision == 0 {
+        return false
+    }
+    if rate.unit != "hour" && rate.unit != "unit" { return false }
+    if rate.unit_price_minor <= 0 || rate.unit_price_minor > MAX_MONEY_MINOR {
+        return false
+    }
+    if !valid_currency(rate.currency) { return false }
+    if !canonical_date(rate.effective_date) { return false }
+    rule_source_valid(rate.source)
+}
+
+@derive(Eq)
+pub struct RuleSnapshot {
+    pub rule_id: str
+    pub revision: u64
+    pub rounding_policy: str
+    pub effective_date: str
+    pub source: str
+}
+
+pub fn rule_snapshot_valid(rule: RuleSnapshot) -> bool {
+    if !stable_id(rule.rule_id, MAX_ID_LEN) || rule.revision == 0 {
+        return false
+    }
+    if rule.rounding_policy != ROUNDING_POLICY { return false }
+    if !canonical_date(rule.effective_date) { return false }
+    rule_source_valid(rule.source)
+}
+
+pub fn rate_snapshot_key(rate: Option<RateSnapshot>) -> str {
+    match rate {
+        .Some(r) => "${r.rate_id}:${r.revision}:${r.unit}:${r.unit_price_minor}:${r.currency}:${r.effective_date}:${r.source}",
+        .None => "-"
+    }
+}
+
+pub fn rule_snapshot_key(rule: Option<RuleSnapshot>) -> str {
+    match rule {
+        .Some(r) => "${r.rule_id}:${r.revision}:${r.rounding_policy}:${r.effective_date}:${r.source}",
+        .None => "-"
+    }
+}
+
+pub fn opt_text(value: Option<str>) -> str {
+    match value {
+        .Some(v) => v.clone(),
+        .None => "-"
+    }
+}
+
+pub fn digest_parts(parts: Vec<str>) -> str {
+    sha256_hex(std.text.join(parts, "|"))
+}
