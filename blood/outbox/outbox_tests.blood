@@ -1,0 +1,747 @@
+namespace outbox
+
+priv fn test_config() -> Config {
+    let c = default_config()
+    c.max_events = 16
+    c.max_bytes = 131072
+    c.max_event_bytes = 16384
+    c.max_events_per_tenant = 8
+    c.max_bytes_per_tenant = 65536
+    c.max_tenants = 4
+    c.max_subscribers = 8
+    c.max_subscribers_per_tenant = 4
+    c.max_dedup_entries = 32
+    c.max_dead_letters = 8
+    c.max_attempts = 3
+    c.base_backoff_ns = 100
+    c.max_backoff_ns = 250
+    c.lease_ns = 50
+    c.max_batch = 8
+    c
+}
+
+priv fn env(
+    id: str,
+    tenant_ref: u64,
+    event_type: str,
+    payload: str
+) -> Envelope fails { std.Malformed } {
+    let built = build_envelope(EnvelopeDraft {
+        event_id: id.clone(),
+        tenant_ref,
+        producer: "work_orders",
+        event_type: event_type.clone(),
+        resource_ref: "work_order_1",
+        occurred_at: "2026-12-25T00:00:00Z",
+        correlation_id: "corr-1",
+        traceparent: .None,
+        payload: payload.clone()
+    })
+    let .Some(event) = built else { fail std.Malformed { at: 0 } }
+    event
+}
+
+priv fn sub(
+    tenant_ref: u64,
+    subscriber_id: str,
+    event_types: Vec<str>,
+    ordered: bool
+) -> Subscription {
+    Subscription {
+        tenant_ref,
+        subscriber_id: subscriber_id.clone(),
+        event_types: event_types.clone(),
+        permission: "outbox:receive",
+        ordered,
+        active: true
+    }
+}
+
+priv fn policy(org: str) -> kernel.Policy {
+    kernel.Policy { organization: org.clone(), enabled: [] }
+}
+
+priv fn session(org: str, tenant_ref: u64, permissions: Vec<str>) -> kernel.Session {
+    kernel.Session {
+        organization: org.clone(),
+        actor: "synthetic-worker",
+        active: true,
+        epoch: 1,
+        current_epoch: 1,
+        permissions: permissions.clone(),
+        membership_active: true,
+        revoked: false,
+        purpose: "access",
+        tenant_ref,
+        actor_ref: 7
+    }
+}
+
+priv fn worker_session(tenant_ref: u64) -> kernel.Session {
+    session("north", tenant_ref, ["outbox:receive"])
+}
+
+test "envelope encoding is deterministic and rejects malformed fields" {
+    let event = env("evt-1", 1, "work_order.transitioned", "status=closed")?
+    assert envelope_valid(event)
+    let encoded = encode_envelope(event) ?? ""
+    assert encoded.len() > 0
+    assert encoded == (encode_envelope(event) ?? "")
+    assert validate_envelope(encoded)
+    assert encoded.contains("\"event_id\":\"evt-1\"")
+    assert encoded.contains("\"schema_version\":1")
+    assert encoded.contains("\"tenant_ref\":1")
+    assert encoded.contains("\"producer\":\"work_orders\"")
+    assert encoded.contains("\"event_type\":\"work_order.transitioned\"")
+    assert encoded.contains("\"resource_ref\":\"work_order_1\"")
+    assert encoded.contains("\"occurred_at\":\"2026-12-25T00:00:00Z\"")
+    assert encoded.contains("\"correlation_id\":\"corr-1\"")
+    assert encoded.contains("\"payload_size\":13")
+    assert event.payload_digest.len() == 64
+    let .Some(decoded) = decode_envelope(encoded) else { assert false; return }
+    assert decoded == event
+
+    // Unknown, duplicate, missing and non-canonical fields are rejected.
+    let injected = encoded.replace(
+        "\"payload\":",
+        "\"private_input\":\"secret-marker\",\"payload\":"
+    )
+    assert !validate_envelope(injected)
+    let duplicate = encoded.replace(
+        "\"event_id\":\"evt-1\",",
+        "\"event_id\":\"evt-1\",\"event_id\":\"evt-2\","
+    )
+    assert !validate_envelope(duplicate)
+    assert !validate_envelope(encoded.replace("\"schema_version\":1", "\"schema_version\":2"))
+    assert !validate_envelope(encoded.replace("\"schema_version\":1", "\"schema_version\":\"1\""))
+    assert !validate_envelope(encoded.replace("\"tenant_ref\":1", "\"tenant_ref\":0"))
+    assert !validate_envelope(encoded.replace(
+        "\"occurred_at\":\"2026-12-25T00:00:00Z\"",
+        "\"occurred_at\":\"2026-12-25T00:00:00+00:00\""
+    ))
+    assert !validate_envelope(encoded.replace(event.payload_digest, "0000000000000000000000000000000000000000000000000000000000000000"))
+    assert !validate_envelope(encoded.replace("\"payload_size\":13", "\"payload_size\":12"))
+    assert !validate_envelope(encoded.replace("\"traceparent\":null", "\"traceparent\":\"bad\""))
+    assert !validate_envelope(" ${encoded}")
+
+    let missing = env("evt-2", 1, "work_order.transitioned", "ok")?
+    let encoded_missing = encode_envelope(missing) ?? ""
+    let no_type = encoded_missing.replace("\"event_type\":\"work_order.transitioned\",", "")
+    assert !validate_envelope(no_type)
+
+    // Build validation also rejects invalid references, payloads and bounds.
+    assert build_envelope(EnvelopeDraft {
+        event_id: "evt bad", tenant_ref: 1, producer: "work_orders",
+        event_type: "work_order.transitioned", resource_ref: "work_order_1",
+        occurred_at: "2026-12-25T00:00:00Z", correlation_id: "corr-1",
+        traceparent: .None, payload: "ok"
+    }).is_none()
+    assert build_envelope(EnvelopeDraft {
+        event_id: "evt-3", tenant_ref: 0, producer: "work_orders",
+        event_type: "work_order.transitioned", resource_ref: "work_order_1",
+        occurred_at: "2026-12-25T00:00:00Z", correlation_id: "corr-1",
+        traceparent: .None, payload: "ok"
+    }).is_none()
+    assert build_envelope(EnvelopeDraft {
+        event_id: "evt-3", tenant_ref: 1, producer: "bad producer",
+        event_type: "work_order.transitioned", resource_ref: "work_order_1",
+        occurred_at: "2026-12-25T00:00:00Z", correlation_id: "corr-1",
+        traceparent: .None, payload: "ok"
+    }).is_none()
+    let huge: Vec<u8> = Vec.filled(MAX_PAYLOAD_BYTES + 1, 65)
+    let huge_text = std.text.from_utf8(huge)?
+    assert build_envelope(EnvelopeDraft {
+        event_id: "evt-3", tenant_ref: 1, producer: "work_orders",
+        event_type: "work_order.transitioned", resource_ref: "work_order_1",
+        occurred_at: "2026-12-25T00:00:00Z", correlation_id: "corr-1",
+        traceparent: .None, payload: huge_text.clone()
+    }).is_none()
+    let .Some(traced) = build_envelope(EnvelopeDraft {
+        event_id: "evt-4", tenant_ref: 1, producer: "work_orders",
+        event_type: "work_order.transitioned", resource_ref: "work_order_1",
+        occurred_at: "2026-12-25T00:00:00Z", correlation_id: "corr-1",
+        traceparent: .Some("00-0123456789abcdef0123456789abcdef-1111111111111111-01"),
+        payload: "ok"
+    }) else { assert false; return }
+    let traced_encoded = encode_envelope(traced) ?? ""
+    assert validate_envelope(traced_encoded)
+}
+
+test "transactional enqueue commits with hook and rolls back on hook failure" {
+    provide { std.sys.MemFs } {
+        let base = "/outbox-tx"
+        let config = test_config()
+        let .Some(outbox) = Outbox.open(base, config.clone()) else { assert false; return }
+        assert outbox.register_subscriber(sub(1, "worker", ["work_order.transitioned"], true)) == .Registered
+        let first = env("evt-1", 1, "work_order.transitioned", "status=closed")?
+        let hook_called = false
+        let committed = outbox.enqueue_with_commit(first.clone(), { => hook_called = true; true })
+        assert committed.outcome == .Accepted
+        assert committed.sequence == 1
+        assert hook_called
+        assert outbox.queued_events() == 1
+        let bytes_after_commit = outbox.queued_bytes()
+        assert bytes_after_commit > 0
+
+        let second = env("evt-2", 1, "work_order.transitioned", "status=reopened")?
+        let failed_hook = false
+        let failed = outbox.enqueue_with_commit(second.clone(), { => failed_hook = true; false })
+        assert failed.outcome == .CommitFailed
+        assert failed.sequence == 0
+        assert failed_hook
+        // Rollback leaves neither event bytes nor a reclaimable pending record.
+        assert outbox.queued_events() == 1
+        assert outbox.queued_bytes() == bytes_after_commit
+        let .Some(reopened) = Outbox.open(base, config.clone()) else { assert false; return }
+        assert reopened.queued_events() == 1
+        assert reopened.queued_bytes() == bytes_after_commit
+        assert reopened.stats().enqueued == 1
+        // The failed transaction did not advance the next sequence.
+        let committed_after = reopened.enqueue_with_commit(second, { => true })
+        assert committed_after.outcome == .Accepted
+        assert committed_after.sequence == 2
+        assert reopened.queued_events() == 2
+
+        // Duplicate/conflict/invalid events never invoke the commit hook.
+        let hook_on_duplicate = false
+        let duplicate = reopened.enqueue_with_commit(first, { => hook_on_duplicate = true; true })
+        assert duplicate.outcome == .Duplicate
+        assert !hook_on_duplicate
+        assert reopened.queued_events() == 2
+        let conflict_event = env("evt-1", 1, "work_order.transitioned", "status=different")?
+        let hook_on_conflict = false
+        let conflict = reopened.enqueue_with_commit(conflict_event, { => hook_on_conflict = true; true })
+        assert conflict.outcome == .Conflict
+        assert !hook_on_conflict
+
+        // An unavailable durable directory refuses the transaction without running the hook.
+        std.sys.write_text("/blocked-outbox", "not-a-directory")?
+        let .Some(blocked) = Outbox.open("/blocked-outbox", config) else { assert false; return }
+        let hook_unavailable = false
+        let blocked_result = blocked.enqueue_with_commit(
+            env("evt-3", 1, "work_order.transitioned", "ok")?,
+            { => hook_unavailable = true; true }
+        )
+        assert blocked_result.outcome == .PersistFailed
+        assert !hook_unavailable
+    }
+}
+
+test "duplicate enqueue, replay and duplicate ack have no duplicate side effects" {
+    provide { std.sys.MemFs } {
+        let base = "/outbox-dedup"
+        let config = test_config()
+        let .Some(outbox) = Outbox.open(base, config.clone()) else { assert false; return }
+        assert outbox.register_subscriber(sub(1, "worker", [], false)) == .Registered
+        let event = env("evt-1", 1, "work_order.transitioned", "status=closed")?
+        let accepted = outbox.enqueue(event)
+        assert accepted.outcome == .Accepted && accepted.sequence == 1
+        let duplicate = outbox.enqueue(event)
+        assert duplicate.outcome == .Duplicate && duplicate.sequence == 0
+        assert outbox.queued_events() == 1
+        assert outbox.stats().enqueued == 1 && outbox.stats().duplicates == 1
+        let changed = env("evt-1", 1, "work_order.transitioned", "status=reopened")?
+        assert outbox.enqueue(changed).outcome == .Conflict
+        assert outbox.stats().conflicts == 1
+        // Event ids are scoped per tenant, not globally.
+        let same_id_other_tenant = env("evt-1", 2, "work_order.transitioned", "status=closed")?
+        assert outbox.enqueue(same_id_other_tenant).outcome == .Accepted
+        assert outbox.queued_events() == 2
+        // Tenant 2 has no subscriber, so only tenant 1 has delivery work.
+        let claimed = outbox.claim_kernel(
+            policy("north"), worker_session(1), 1, "worker", 4, 1000
+        )
+        assert claimed.outcome == .Claimed && claimed.deliveries.len() == 1
+        let lease = claimed.deliveries[0].clone()
+        assert lease.event_id == "evt-1"
+        assert outbox.ack(lease) == .Acked
+        assert outbox.stats().delivered == 1
+        // Duplicate acknowledgement is idempotent and does not count again.
+        assert outbox.ack(lease) == .Duplicate
+        assert outbox.stats().delivered == 1
+        let idle = outbox.claim_kernel(policy("north"), worker_session(1), 1, "worker", 4, 1001)
+        assert idle.outcome == .Idle && idle.deliveries.len() == 0
+        // Replaying an already delivered event is refused with zero new work.
+        assert outbox.replay_kernel(
+            policy("north"), worker_session(1), 1, "worker", "evt-1", 1002
+        ) == .AlreadyDelivered
+        assert outbox.replay_kernel(
+            policy("north"), worker_session(1), 1, "worker", "evt-1", 1003
+        ) == .AlreadyDelivered
+        assert outbox.stats().replayed == 2
+        let after_replay = outbox.claim_kernel(policy("north"), worker_session(1), 1, "worker", 4, 1004)
+        assert after_replay.outcome == .Idle && after_replay.deliveries.len() == 0
+        // Re-enqueueing the delivered event is detected by the bounded seen set.
+        assert outbox.enqueue(event).outcome == .Duplicate
+        let .Some(reopened) = Outbox.open(base, config) else { assert false; return }
+        assert reopened.claim_kernel(policy("north"), worker_session(1), 1, "worker", 4, 2000).outcome == .Idle
+        assert reopened.replay_kernel(
+            policy("north"), worker_session(1), 1, "worker", "evt-1", 2001
+        ) == .AlreadyDelivered
+    }
+}
+
+test "restart honors persisted leases and reclaims expired leases" {
+    provide { std.sys.MemFs } {
+        let base = "/outbox-lease"
+        let config = test_config()
+        let .Some(outbox) = Outbox.open(base, config.clone()) else { assert false; return }
+        assert outbox.register_subscriber(sub(1, "worker", [], false)) == .Registered
+        assert outbox.enqueue(env("evt-1", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        let first = outbox.claim_kernel(policy("north"), worker_session(1), 1, "worker", 2, 1000)
+        assert first.outcome == .Claimed && first.deliveries.len() == 1
+        let old_lease = first.deliveries[0].clone()
+        assert old_lease.attempts == 1
+        assert old_lease.lease_until_ns == 1050
+
+        // A restart loads the leased state from disk; the lease is still held.
+        let .Some(restarted) = Outbox.open(base, config.clone()) else { assert false; return }
+        let held = restarted.claim_kernel(policy("north"), worker_session(1), 1, "worker", 2, 1020)
+        assert held.outcome == .Backoff && held.deliveries.len() == 0
+        assert restarted.stats().claimed == 1
+
+        // After expiry a new lease is issued; the stale lease cannot ack.
+        let reclaimed = restarted.claim_kernel(policy("north"), worker_session(1), 1, "worker", 2, 1050)
+        assert reclaimed.outcome == .Claimed && reclaimed.deliveries.len() == 1
+        let new_lease = reclaimed.deliveries[0].clone()
+        assert new_lease.attempts == 2
+        assert new_lease.lease_id != old_lease.lease_id
+        assert old_lease.lease_id == "lease:1:worker:evt-1:1"
+        assert restarted.ack(old_lease) == .LeaseLost
+        assert restarted.ack(new_lease) == .Acked
+        assert restarted.queued_events() == 0
+        assert restarted.stats().expired_leases == 1
+        assert restarted.stats().delivered == 1
+
+        // Explicit recovery sweep also survives restart.
+        let .Some(sweep) = Outbox.open("/outbox-sweep", config.clone()) else { assert false; return }
+        assert sweep.register_subscriber(sub(1, "worker", [], false)) == .Registered
+        assert sweep.enqueue(env("evt-9", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        let lease = sweep.claim_kernel(policy("north"), worker_session(1), 1, "worker", 1, 5000)
+        assert lease.outcome == .Claimed
+        assert sweep.recover_expired(5049) == 0
+        assert sweep.recover_expired(5050) == 1
+        let recovered = sweep.claim_kernel(policy("north"), worker_session(1), 1, "worker", 1, 5050)
+        assert recovered.outcome == .Claimed && recovered.deliveries[0].attempts == 2
+    }
+}
+
+test "bounded retry backoff exhausts attempts into dead-letter quarantine" {
+    provide { std.sys.MemFs } {
+        let base = "/outbox-dlq"
+        let config = test_config()
+        let .Some(outbox) = Outbox.open(base, config.clone()) else { assert false; return }
+        assert outbox.register_subscriber(sub(1, "worker", [], false)) == .Registered
+        assert outbox.enqueue(env("evt-1", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        let one = outbox.claim_kernel(policy("north"), worker_session(1), 1, "worker", 1, 1000)
+        assert one.outcome == .Claimed
+        let lease = one.deliveries[0].clone()
+        assert outbox.fail(lease, 1000, "adapter_error") == .RetryScheduled
+        assert outbox.stats().failed == 1
+        // Backoff after attempt 1 is 100ns.
+        let early = outbox.claim_kernel(policy("north"), worker_session(1), 1, "worker", 1, 1099)
+        assert early.outcome == .Backoff && early.deliveries.len() == 0
+        let two = outbox.claim_kernel(policy("north"), worker_session(1), 1, "worker", 1, 1100)
+        assert two.outcome == .Claimed && two.deliveries[0].attempts == 2
+        assert outbox.fail(two.deliveries[0].clone(), 1100, "adapter_error") == .RetryScheduled
+        // Backoff after attempt 2 is 200ns.
+        let early2 = outbox.claim_kernel(policy("north"), worker_session(1), 1, "worker", 1, 1299)
+        assert early2.outcome == .Backoff
+        let three = outbox.claim_kernel(policy("north"), worker_session(1), 1, "worker", 1, 1300)
+        assert three.outcome == .Claimed && three.deliveries[0].attempts == 3
+        assert outbox.fail(three.deliveries[0].clone(), 1300, "adapter_error") == .DeadLettered
+        assert outbox.dead_letter_count() == 1
+        assert outbox.queued_events() == 0
+        assert outbox.stats().dead_lettered == 1
+        let .Some(letter) = outbox.dead_letter(0) else { assert false; return }
+        assert letter.tenant_ref == 1
+        assert letter.subscriber_id == "worker"
+        assert letter.event_id == "evt-1"
+        assert letter.attempts == 3
+        assert letter.error == "adapter_error"
+        assert outbox.claim_kernel(policy("north"), worker_session(1), 1, "worker", 1, 2000).outcome == .Idle
+        // Invalid error codes are rejected without altering delivery state.
+        let stale = outbox.fail(lease, 2000, "Bad Code")
+        assert stale == .Invalid
+        // The quarantined event was removed from the active queue; replay sees
+        // only the bounded dead-letter record and creates no new delivery.
+        assert outbox.replay_kernel(
+            policy("north"), worker_session(1), 1, "worker", "evt-1", 2100
+        ) == .NotFound
+        assert outbox.dead_letter_count() == 1
+    }
+}
+
+test "ordered subscribers keep FIFO delivery while retries block later events" {
+    provide { std.sys.MemFs } {
+        let base = "/outbox-order"
+        let config = test_config()
+        let .Some(outbox) = Outbox.open(base, config.clone()) else { assert false; return }
+        assert outbox.register_subscriber(sub(1, "ordered", [], true)) == .Registered
+        assert outbox.enqueue(env("evt-1", 1, "order.created", "one")?).outcome == .Accepted
+        assert outbox.enqueue(env("evt-2", 1, "order.created", "two")?).outcome == .Accepted
+        assert outbox.enqueue(env("evt-3", 1, "order.created", "three")?).outcome == .Accepted
+        let first = outbox.claim_kernel(policy("north"), worker_session(1), 1, "ordered", 8, 1000)
+        assert first.outcome == .Claimed && first.deliveries.len() == 1
+        assert first.deliveries[0].event_id == "evt-1"
+        assert first.deliveries[0].sequence == 1
+        assert outbox.fail(first.deliveries[0].clone(), 1000, "adapter_error") == .RetryScheduled
+        // Ordered subscription is blocked behind evt-1 during backoff.
+        let blocked = outbox.claim_kernel(policy("north"), worker_session(1), 1, "ordered", 8, 1050)
+        assert blocked.outcome == .Backoff && blocked.deliveries.len() == 0
+        let retry = outbox.claim_kernel(policy("north"), worker_session(1), 1, "ordered", 8, 1100)
+        assert retry.outcome == .Claimed && retry.deliveries.len() == 1
+        assert retry.deliveries[0].event_id == "evt-1" && retry.deliveries[0].attempts == 2
+        assert outbox.ack(retry.deliveries[0].clone()) == .Acked
+        let second = outbox.claim_kernel(policy("north"), worker_session(1), 1, "ordered", 8, 1101)
+        assert second.outcome == .Claimed && second.deliveries[0].event_id == "evt-2"
+        assert outbox.ack(second.deliveries[0].clone()) == .Acked
+        let third = outbox.claim_kernel(policy("north"), worker_session(1), 1, "ordered", 8, 1102)
+        assert third.outcome == .Claimed && third.deliveries[0].event_id == "evt-3"
+        assert outbox.ack(third.deliveries[0].clone()) == .Acked
+        assert outbox.queued_events() == 0
+
+        // An unordered subscriber can skip a blocked event and claim later work.
+        let .Some(other) = Outbox.open("/outbox-unordered", config) else { assert false; return }
+        assert other.register_subscriber(sub(1, "unordered", [], false)) == .Registered
+        assert other.enqueue(env("u-1", 1, "order.created", "one")?).outcome == .Accepted
+        assert other.enqueue(env("u-2", 1, "order.created", "two")?).outcome == .Accepted
+        let u1 = other.claim_kernel(policy("north"), worker_session(1), 1, "unordered", 1, 1000)
+        assert u1.outcome == .Claimed && u1.deliveries[0].event_id == "u-1"
+        assert other.fail(u1.deliveries[0].clone(), 1000, "adapter_error") == .RetryScheduled
+        let u2 = other.claim_kernel(policy("north"), worker_session(1), 1, "unordered", 1, 1050)
+        assert u2.outcome == .Claimed && u2.deliveries[0].event_id == "u-2"
+    }
+}
+
+test "subscriber authorization recheck denies stale revoked foreign and inactive with zero delivery" {
+    provide { std.sys.MemFs } {
+        let base = "/outbox-auth"
+        let config = test_config()
+        let .Some(outbox) = Outbox.open(base, config.clone()) else { assert false; return }
+        assert outbox.register_subscriber(sub(1, "worker", [], false)) == .Registered
+        assert outbox.register_subscriber(sub(2, "worker", [], false)) == .Registered
+        assert outbox.enqueue(env("evt-1", 1, "work_order.transitioned", "tenant-one")?).outcome == .Accepted
+        assert outbox.enqueue(env("evt-2", 2, "work_order.transitioned", "tenant-two")?).outcome == .Accepted
+
+        let good = worker_session(1)
+        // Foreign tenant session cannot reach tenant 1 or inspect subscriber existence.
+        let foreign = session("north", 2, ["outbox:receive"])
+        let foreign_claim = outbox.claim_kernel(policy("north"), foreign, 1, "worker", 4, 1000)
+        assert foreign_claim.outcome == .Denied && foreign_claim.deliveries.len() == 0
+        let foreign_missing = outbox.claim_kernel(policy("north"), foreign, 1, "ghost", 4, 1000)
+        assert foreign_missing.outcome == .Denied && foreign_missing.deliveries.len() == 0
+        // Stale epoch, revoked session and wrong organization are denied.
+        let stale = worker_session(1)
+        stale.current_epoch = 2
+        let stale_claim = outbox.claim_kernel(policy("north"), stale, 1, "worker", 4, 1000)
+        assert stale_claim.outcome == .Denied && stale_claim.deliveries.len() == 0
+        let revoked = worker_session(1)
+        revoked.revoked = true
+        let revoked_claim = outbox.claim_kernel(policy("north"), revoked, 1, "worker", 4, 1000)
+        assert revoked_claim.outcome == .Denied && revoked_claim.deliveries.len() == 0
+        let wrong_org = session("south", 1, ["outbox:receive"])
+        let org_claim = outbox.claim_kernel(policy("north"), wrong_org, 1, "worker", 4, 1000)
+        assert org_claim.outcome == .Denied && org_claim.deliveries.len() == 0
+        // Missing permission is denied with no delivery.
+        let no_perm = session("north", 1, ["asset:read"])
+        let denied_perm = outbox.claim_kernel(policy("north"), no_perm, 1, "worker", 4, 1000)
+        assert denied_perm.outcome == .Denied && denied_perm.deliveries.len() == 0
+        assert outbox.queued_events() == 2
+        assert outbox.stats().claimed == 0
+        assert outbox.stats().denied > 0
+
+        // A valid tenant 1 claim receives only tenant 1 data, never tenant 2.
+        let allowed = outbox.claim_kernel(policy("north"), good, 1, "worker", 4, 1000)
+        assert allowed.outcome == .Claimed && allowed.deliveries.len() == 1
+        let lease = allowed.deliveries[0].clone()
+        assert lease.tenant_ref == 1
+        assert lease.event_id == "evt-1"
+        assert lease.encoded.contains("tenant-one")
+        assert !lease.encoded.contains("tenant-two")
+        assert !lease.encoded.contains("tenant_ref\":2")
+
+        // Callback authorizer supports explicit revocation without kernel state.
+        let allow_delivery = true
+        let callback_denied = outbox.claim_callback(
+            { _tenant, _sub, _perm => allow_delivery && false },
+            1, "worker", 4, 1001
+        )
+        assert callback_denied.outcome == .Denied && callback_denied.deliveries.len() == 0
+
+        // Deactivating the subscription blocks delivery even for a fresh session.
+        assert outbox.ack(lease) == .Acked
+        assert outbox.set_subscription_active(1, "worker", false)
+        let inactive = outbox.claim_kernel(policy("north"), good, 1, "worker", 4, 1100)
+        assert inactive.outcome == .Inactive && inactive.deliveries.len() == 0
+
+        // Tenant 2's valid worker still gets its own isolated event.
+        let tenant_two = outbox.claim_kernel(policy("north"), worker_session(2), 2, "worker", 4, 1100)
+        assert tenant_two.outcome == .Claimed && tenant_two.deliveries.len() == 1
+        assert tenant_two.deliveries[0].encoded.contains("tenant-two")
+        assert !tenant_two.deliveries[0].encoded.contains("tenant-one")
+    }
+}
+
+test "queue bytes cardinality and subscriber bounds reject without mutation" {
+    provide { std.sys.MemFs } {
+        let event = env("evt-0", 1, "work_order.transitioned", "ok")?
+        let encoded = encode_envelope(event) ?? ""
+        let size = encoded.len()
+
+        // Queue cardinality bound.
+        let queue_cfg = test_config()
+        queue_cfg.max_events = 2
+        queue_cfg.max_events_per_tenant = 2
+        queue_cfg.max_bytes = 100000
+        queue_cfg.max_bytes_per_tenant = 100000
+        queue_cfg.max_event_bytes = 100000
+        queue_cfg.max_batch = 2
+        let .Some(queue) = Outbox.open("/outbox-bound-queue", queue_cfg) else { assert false; return }
+        assert queue.enqueue(env("evt-1", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        assert queue.enqueue(env("evt-2", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        // A second tenant stays below its own quota but hits global queue capacity.
+        let full = queue.enqueue(env("evt-3", 2, "work_order.transitioned", "ok")?)
+        assert full.outcome == .QueueFull
+        assert queue.queued_events() == 2
+        assert queue.queued_bytes() == size * 2
+        assert queue.stats().rejected == 1
+
+        // Tenant cardinality bound.
+        let tenant_cfg = test_config()
+        tenant_cfg.max_events = 4
+        tenant_cfg.max_events_per_tenant = 3
+        tenant_cfg.max_tenants = 1
+        tenant_cfg.max_batch = 4
+        let .Some(tenant) = Outbox.open("/outbox-bound-tenant", tenant_cfg) else { assert false; return }
+        assert tenant.enqueue(env("t1-1", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        let limited = tenant.enqueue(env("t2-1", 2, "work_order.transitioned", "ok")?)
+        assert limited.outcome == .TenantLimit
+        assert tenant.queued_events() == 1
+
+        // Byte bound (per-tenant bytes are the first applicable quota).
+        let bytes_cfg = test_config()
+        bytes_cfg.max_events = 10
+        bytes_cfg.max_events_per_tenant = 10
+        bytes_cfg.max_event_bytes = size + 1
+        bytes_cfg.max_bytes = size * 2 + 1
+        bytes_cfg.max_bytes_per_tenant = size * 2 + 1
+        let .Some(bytes_outbox) = Outbox.open("/outbox-bound-bytes", bytes_cfg.clone()) else { assert false; return }
+        assert bytes_outbox.enqueue(env("evt-1", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        assert bytes_outbox.enqueue(env("evt-2", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        let too_many_bytes = bytes_outbox.enqueue(env("evt-3", 1, "work_order.transitioned", "ok")?)
+        assert too_many_bytes.outcome == .TenantBytesFull
+        assert bytes_outbox.queued_events() == 2
+        assert bytes_outbox.queued_bytes() == size * 2
+
+        // Per-event size bound.
+        let size_cfg = test_config()
+        size_cfg.max_event_bytes = size - 1
+        size_cfg.max_bytes = size * 2
+        size_cfg.max_bytes_per_tenant = size * 2
+        assert config_valid(size_cfg)
+        let .Some(size_outbox) = Outbox.open("/outbox-bound-size", size_cfg) else { assert false; return }
+        let oversized = size_outbox.enqueue(event)
+        assert oversized.outcome == .Oversized
+        assert size_outbox.queued_events() == 0 && size_outbox.queued_bytes() == 0
+
+        // Subscriber cardinality bounds.
+        let sub_cfg = test_config()
+        sub_cfg.max_subscribers = 2
+        sub_cfg.max_subscribers_per_tenant = 1
+        let .Some(subs) = Outbox.open("/outbox-bound-subs", sub_cfg) else { assert false; return }
+        assert subs.register_subscriber(sub(1, "worker-a", [], false)) == .Registered
+        assert subs.register_subscriber(sub(1, "worker-b", [], false)) == .LimitReached
+        assert subs.register_subscriber(sub(2, "worker-c", [], false)) == .Registered
+        assert subs.register_subscriber(sub(3, "worker-d", [], false)) == .LimitReached
+        assert subs.subscription_count() == 2
+        // Invalid configuration or corrupt state fails closed.
+        assert !config_valid(Config {
+            max_events: 0, max_bytes: 1, max_event_bytes: 1, max_events_per_tenant: 1,
+            max_bytes_per_tenant: 1, max_tenants: 1, max_subscribers: 1,
+            max_subscribers_per_tenant: 1, max_dedup_entries: 1, max_dead_letters: 1,
+            max_attempts: 1, base_backoff_ns: 0, max_backoff_ns: 0, lease_ns: 1, max_batch: 1
+        })
+    }
+}
+
+test "synthetic adapters drive delivery retry and permanent rejection" {
+    provide { std.sys.MemFs } {
+        let base = "/outbox-adapter"
+        let config = test_config()
+        config.base_backoff_ns = 0
+        config.max_backoff_ns = 0
+        let .Some(outbox) = Outbox.open(base, config.clone()) else { assert false; return }
+        assert outbox.register_subscriber(sub(1, "worker", [], false)) == .Registered
+        assert outbox.enqueue(env("evt-1", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        let accepted = outbox.dispatch_kernel(
+            policy("north"), worker_session(1), 1, "worker", synthetic_adapter(.AcceptAll), 4, 1000
+        )
+        assert accepted.outcome == .Processed
+        assert accepted.delivered == 1 && accepted.retried == 0 && accepted.dead_lettered == 0
+        assert outbox.queued_events() == 0
+        assert outbox.stats().delivered == 1
+        assert synthetic_adapter(.AcceptAll).name == "synthetic-accept"
+
+        // Fail-first adapter retries once, then delivers on the next claim.
+        let .Some(retry) = Outbox.open("/outbox-adapter-retry", config.clone()) else { assert false; return }
+        assert retry.register_subscriber(sub(1, "worker", [], false)) == .Registered
+        assert retry.enqueue(env("evt-2", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        let failed = retry.dispatch_kernel(
+            policy("north"), worker_session(1), 1, "worker", synthetic_adapter(.FailFirst), 4, 1000
+        )
+        assert failed.outcome == .Processed && failed.retried == 1 && failed.delivered == 0
+        let recovered = retry.dispatch_kernel(
+            policy("north"), worker_session(1), 1, "worker", synthetic_adapter(.FailUntilThird), 4, 1001
+        )
+        assert recovered.outcome == .Processed
+        assert recovered.retried == 1 && recovered.delivered == 0
+        let done = retry.dispatch_kernel(
+            policy("north"), worker_session(1), 1, "worker", synthetic_adapter(.FailUntilThird), 4, 1002
+        )
+        assert done.delivered == 1 && retry.queued_events() == 0
+
+        // Permanent adapter rejection quarantines immediately.
+        let .Some(reject) = Outbox.open("/outbox-adapter-reject", config) else { assert false; return }
+        assert reject.register_subscriber(sub(1, "worker", [], false)) == .Registered
+        assert reject.enqueue(env("evt-3", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        let rejected = reject.dispatch_kernel(
+            policy("north"), worker_session(1), 1, "worker", synthetic_adapter(.RejectPermanent), 4, 1000
+        )
+        assert rejected.outcome == .Processed && rejected.dead_lettered == 1
+        assert reject.dead_letter_count() == 1
+        let .Some(letter) = reject.dead_letter(0) else { assert false; return }
+        assert letter.error == "adapter_rejected"
+    }
+}
+
+test "corrupt durable state fails closed on open" {
+    provide { std.sys.MemFs } {
+        let base = "/outbox-corrupt"
+        let config = test_config()
+        let .Some(outbox) = Outbox.open(base, config.clone()) else { assert false; return }
+        assert outbox.enqueue(env("evt-1", 1, "work_order.transitioned", "ok")?).outcome == .Accepted
+        let path = Outbox.path(outbox)
+        let original = std.sys.Fs.read_text(path) ?? ""
+        std.sys.write_text(path, "{not-json")?
+        assert Outbox.open(base, config.clone()).is_none()
+        // Semantically invalid packed envelopes are rejected even when JSON parses.
+        let tampered = original.replace("evt-1", "evt 1")
+        std.sys.write_text(path, tampered)?
+        assert Outbox.open(base, config).is_none()
+    }
+}
+
+test "deduplication is independent per tenant and subscriber" {
+    provide { std.sys.MemFs } {
+        let base = "/outbox-multi-sub"
+        let config = test_config()
+        let .Some(outbox) = Outbox.open(base, config.clone()) else { assert false; return }
+        assert outbox.register_subscriber(sub(1, "sub-a", [], false)) == .Registered
+        assert outbox.register_subscriber(sub(1, "sub-b", [], false)) == .Registered
+        let event = env("evt-shared", 1, "work_order.transitioned", "ok")?
+        assert outbox.enqueue(event).outcome == .Accepted
+        let claim_a = outbox.claim_kernel(policy("north"), worker_session(1), 1, "sub-a", 4, 1000)
+        assert claim_a.outcome == .Claimed && claim_a.deliveries.len() == 1
+        assert outbox.ack(claim_a.deliveries[0].clone()) == .Acked
+        // A second subscriber still receives the same event once.
+        let claim_b = outbox.claim_kernel(policy("north"), worker_session(1), 1, "sub-b", 4, 1001)
+        assert claim_b.outcome == .Claimed && claim_b.deliveries.len() == 1
+        assert claim_b.deliveries[0].event_id == "evt-shared"
+        // Subscriber A replay protection does not disturb subscriber B.
+        assert outbox.replay_kernel(
+            policy("north"), worker_session(1), 1, "sub-a", "evt-shared", 1002
+        ) == .AlreadyDelivered
+        assert outbox.ack(claim_b.deliveries[0].clone()) == .Acked
+        assert outbox.ack(claim_b.deliveries[0].clone()) == .Duplicate
+        assert outbox.queued_events() == 0
+        let again_a = outbox.claim_kernel(policy("north"), worker_session(1), 1, "sub-a", 4, 1003)
+        let again_b = outbox.claim_kernel(policy("north"), worker_session(1), 1, "sub-b", 4, 1004)
+        assert again_a.outcome == .Idle && again_b.outcome == .Idle
+        // The delivered event is still protected by the tenant seen set.
+        assert outbox.enqueue(event).outcome == .Duplicate
+        assert outbox.stats().delivered == 2
+    }
+}
+
+test "background jobs are tenant-scoped durable and retry into DLQ" {
+    provide { std.sys.MemFs } {
+        let base = "/outbox-jobs"
+        let config = test_config()
+        config.base_backoff_ns = 0
+        config.max_backoff_ns = 0
+        let .Some(queue) = JobQueue.open(base, config.clone()) else { assert false; return }
+        let accepted = queue.enqueue_job(1, "job-1", "work_order.reindex", "payload-one")
+        assert accepted.outcome == .Accepted && accepted.sequence == 1
+        let duplicate = queue.enqueue_job(1, "job-1", "work_order.reindex", "payload-one")
+        assert duplicate.outcome == .Duplicate
+        let conflict = queue.enqueue_job(1, "job-1", "work_order.reindex", "payload-two")
+        assert conflict.outcome == .Conflict
+        assert queue.enqueue_job(2, "job-2", "work_order.reindex", "tenant-two").outcome == .Accepted
+        assert queue.queued_jobs() == 2
+        assert queue.stats().enqueued == 2 && queue.stats().duplicates == 1 && queue.stats().conflicts == 1
+
+        let job_session = session("north", 1, ["jobs:run"])
+        let foreign = session("north", 2, ["jobs:run"])
+        let denied = queue.claim_jobs(policy("north"), foreign, 1, 2, 1000)
+        assert denied.outcome == .Denied && denied.leases.len() == 0
+        let stale = session("north", 1, ["jobs:run"])
+        stale.current_epoch = 99
+        let stale_claim = queue.claim_jobs(policy("north"), stale, 1, 2, 1000)
+        assert stale_claim.outcome == .Denied && stale_claim.leases.len() == 0
+        let no_perm = session("north", 1, ["asset:read"])
+        let no_perm_claim = queue.claim_jobs(policy("north"), no_perm, 1, 2, 1000)
+        assert no_perm_claim.outcome == .Denied && no_perm_claim.leases.len() == 0
+
+        let claimed = queue.claim_jobs(policy("north"), job_session, 1, 2, 1000)
+        assert claimed.outcome == .Claimed && claimed.leases.len() == 1
+        let lease = claimed.leases[0].clone()
+        assert lease.tenant_ref == 1 && lease.job_id == "job-1"
+        assert lease.payload == "payload-one" && lease.attempts == 1
+
+        // Restart preserves the lease; expiry issues a new attempt.
+        let .Some(restarted) = JobQueue.open(base, config.clone()) else { assert false; return }
+        let held = restarted.claim_jobs(policy("north"), job_session, 1, 2, 1020)
+        assert held.outcome == .Backoff && held.leases.len() == 0
+        let reclaimed = restarted.claim_jobs(policy("north"), job_session, 1, 2, 1050)
+        assert reclaimed.outcome == .Claimed && reclaimed.leases.len() == 1
+        assert reclaimed.leases[0].attempts == 2
+        assert restarted.complete_job(lease) == .LeaseLost
+        assert restarted.complete_job(reclaimed.leases[0].clone()) == .Acked
+        assert restarted.complete_job(reclaimed.leases[0].clone()) == .Duplicate
+        assert restarted.queued_jobs() == 1
+
+        // Tenant 2 job executes under its own scope and is not visible to tenant 1.
+        let two = restarted.run_jobs(
+            policy("north"), session("north", 2, ["jobs:run"]), 2,
+            synthetic_job_handler(.AcceptAll), 4, 1100
+        )
+        assert two.outcome == .Processed && two.delivered == 1
+        assert restarted.queued_jobs() == 0
+
+        // Retry then dead-letter on permanent rejection, scoped to tenant 1.
+        assert restarted.enqueue_job(1, "job-retry", "work_order.reindex", "retry-me").outcome == .Accepted
+        let retry_result = restarted.run_jobs(
+            policy("north"), job_session, 1, synthetic_job_handler(.FailFirst), 4, 2000
+        )
+        assert retry_result.outcome == .Processed && retry_result.retried == 1
+        let done = restarted.run_jobs(
+            policy("north"), job_session, 1, synthetic_job_handler(.FailFirst), 4, 2001
+        )
+        assert done.outcome == .Processed && done.delivered == 1
+        assert restarted.enqueue_job(1, "job-dead", "work_order.reindex", "dead").outcome == .Accepted
+        let rejected = restarted.run_jobs(
+            policy("north"), job_session, 1, synthetic_job_handler(.RejectPermanent), 4, 3000
+        )
+        assert rejected.outcome == .Processed && rejected.dead_lettered == 1
+        assert restarted.dead_letter_count() == 1
+        let .Some(letter) = restarted.dead_letter(0) else { assert false; return }
+        assert letter.tenant_ref == 1 && letter.job_id == "job-dead"
+        assert letter.error == "handler_rejected"
+
+        // Corrupt job state fails closed.
+        let path = JobQueue.path(restarted)
+        std.sys.write_text(path, "{}")?
+        assert JobQueue.open(base, config).is_none()
+    }
+}

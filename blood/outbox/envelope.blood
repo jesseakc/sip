@@ -1,0 +1,192 @@
+namespace outbox
+
+// Versioned event envelope with an explicit field allowlist, bounded payload
+// metadata and deterministic canonical JSON encoding. The envelope never
+// carries credentials, caller lookup keys or unbounded free-form data.
+
+pub const ENVELOPE_SCHEMA_VERSION: u64 = 1
+pub const MAX_EVENT_ID_BYTES: u64 = 128
+pub const MAX_CORRELATION_ID_BYTES: u64 = 128
+pub const MAX_PAYLOAD_BYTES: u64 = 4096
+pub const MAX_ENVELOPE_BYTES: u64 = 16384
+
+@derive(Eq, std.Json)
+pub struct Envelope {
+    pub event_id: str
+    pub schema_version: u64
+    pub tenant_ref: u64
+    pub producer: str
+    pub event_type: str
+    pub resource_ref: str
+    pub occurred_at: str
+    pub correlation_id: str
+    pub traceparent: Option<str>
+    pub payload: str
+    pub payload_digest: str
+    pub payload_size: u64
+}
+
+priv fn hex_lower_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+pub fn digest_hex_valid(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        if !hex_lower_byte(value.byte(i)) { return false }
+    }
+    true
+}
+
+// Opaque event and correlation references allow the separator characters used
+// by audit identifiers while staying bounded and free of whitespace/control
+// characters. Producer, type, resource and permission codes use the stricter
+// SDK stable-code grammar.
+pub fn reference_valid(value: str, max_bytes: u64) -> bool {
+    if value.is_empty() || value.len() > max_bytes { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let letter = b >= 97 && b <= 122
+        let upper = b >= 65 && b <= 90
+        let digit = b >= 48 && b <= 57
+        let separator = b == 95 || b == 46 || b == 58 || b == 45
+        if !(letter || upper || digit || separator) { return false }
+        if i == 0 && !(letter || upper) { return false }
+    }
+    true
+}
+
+pub fn occurred_at_valid(s: str) -> bool {
+    if !s.ends_with("Z") { return false }
+    let parsed = try std.time.parse_rfc3339(s)
+    let .Ok(t) = parsed else { return false }
+    std.time.format_rfc3339(t) == s
+}
+
+pub fn payload_digest(payload: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(payload))
+    std.enc.hex_32(digest)
+}
+
+pub fn envelope_valid(event: Envelope) -> bool {
+    if event.schema_version != ENVELOPE_SCHEMA_VERSION { return false }
+    if event.tenant_ref == 0 { return false }
+    if !reference_valid(event.event_id, MAX_EVENT_ID_BYTES) { return false }
+    if !sdk.stable_code_valid(event.producer) { return false }
+    if !sdk.stable_code_valid(event.event_type) { return false }
+    if !sdk.stable_code_valid(event.resource_ref) { return false }
+    if !occurred_at_valid(event.occurred_at) { return false }
+    if !reference_valid(event.correlation_id, MAX_CORRELATION_ID_BYTES) { return false }
+    match event.traceparent {
+        .Some(value) => {
+            if !sdk.validate_traceparent(value) { return false }
+        }
+        .None => {}
+    }
+    if event.payload.len() > MAX_PAYLOAD_BYTES { return false }
+    if event.payload_size != event.payload.len() { return false }
+    if !digest_hex_valid(event.payload_digest) { return false }
+    if event.payload_digest != payload_digest(event.payload) { return false }
+    std.json.encode(event).len() <= MAX_ENVELOPE_BYTES
+}
+
+@derive(Eq, std.Json)
+pub struct EnvelopeDraft {
+    pub event_id: str
+    pub tenant_ref: u64
+    pub producer: str
+    pub event_type: str
+    pub resource_ref: str
+    pub occurred_at: str
+    pub correlation_id: str
+    pub traceparent: Option<str>
+    pub payload: str
+}
+
+// Construct a valid envelope from caller metadata. Computes the digest and
+// size from the bounded payload and returns None when any field is malformed.
+pub fn build_envelope(draft: EnvelopeDraft) -> Option<Envelope> {
+    let event = Envelope {
+        event_id: draft.event_id.clone(),
+        schema_version: ENVELOPE_SCHEMA_VERSION,
+        tenant_ref: draft.tenant_ref,
+        producer: draft.producer.clone(),
+        event_type: draft.event_type.clone(),
+        resource_ref: draft.resource_ref.clone(),
+        occurred_at: draft.occurred_at.clone(),
+        correlation_id: draft.correlation_id.clone(),
+        traceparent: draft.traceparent.clone(),
+        payload: draft.payload.clone(),
+        payload_digest: payload_digest(draft.payload),
+        payload_size: draft.payload.len()
+    }
+    if !envelope_valid(event) { return .None }
+    .Some(event)
+}
+
+// Deterministic canonical encoding: validation first, then fixed field order
+// from the struct and compact JSON without whitespace. Unknown fields never
+// survive because only the allowlisted struct fields are encoded.
+pub fn encode_envelope(event: Envelope) -> Option<str> {
+    if !envelope_valid(event) { return .None }
+    let encoded = std.json.encode(event)
+    if encoded.len() > MAX_ENVELOPE_BYTES { return .None }
+    .Some(encoded)
+}
+
+priv fn field_allowed(name: str) -> bool {
+    match name {
+        "event_id" => true,
+        "schema_version" => true,
+        "tenant_ref" => true,
+        "producer" => true,
+        "event_type" => true,
+        "resource_ref" => true,
+        "occurred_at" => true,
+        "correlation_id" => true,
+        "traceparent" => true,
+        "payload" => true,
+        "payload_digest" => true,
+        "payload_size" => true,
+        _ => false
+    }
+}
+
+// Strict decoded validation: allowlisted fields only, each exactly once, no
+// unknown or trailing fields, semantic checks, and exact canonical round-trip.
+pub fn validate_envelope(encoded: str) -> bool {
+    if encoded.len() > MAX_ENVELOPE_BYTES { return false }
+    let c = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let names: Vec<str> = []
+    loop {
+        let next = try c.next_field()
+        let .Ok(item) = next else { return false }
+        let .Some(field) = item else { break }
+        let key = try field.key_str()
+        let .Ok(name) = key else { return false }
+        if !field_allowed(name) || names.contains(name) { return false }
+        names.push(name)
+    }
+    if !std.json.Cursor.at_end(c) { return false }
+    if names.len() != 12 { return false }
+    let required: Vec<str> = [
+        "event_id", "schema_version", "tenant_ref", "producer", "event_type",
+        "resource_ref", "occurred_at", "correlation_id", "traceparent",
+        "payload", "payload_digest", "payload_size"
+    ]
+    for name in required {
+        if !names.contains(name) { return false }
+    }
+    let decoded = try std.json.decode<Envelope>(encoded)
+    let .Ok(event) = decoded else { return false }
+    if !envelope_valid(event.clone()) { return false }
+    let canonical = std.json.encode(event)
+    canonical == encoded
+}
+
+pub fn decode_envelope(encoded: str) -> Option<Envelope> {
+    if !validate_envelope(encoded) { return .None }
+    let decoded = try std.json.decode<Envelope>(encoded)
+    let .Ok(event) = decoded else { return .None }
+    .Some(event)
+}
