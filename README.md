@@ -90,13 +90,12 @@ Technical details stay available under an optional **Details for IT** area. A te
 
 The Blood workspace is the active next-generation SIPcore effort. The integrated conversion branch currently contains:
 
-- **Core packages:** `sdk`, `kernel`, `manifest`, `providers`, `collector`, `assistant`, `identity`, `audit_store`, `alerts`, `bundle`, `diagnostics`, `viewer`, `state_store`, `storage`, `outbox`, `transport`, `mcp_gateway`, `host`, `asset_host`, `app`.
-- **Service plugin foundations:** `plugins/assets`, `plugins/locations`, `plugins/parts`, `plugins/orders`, `plugins/schedules`, `plugins/inspections`, `plugins/inventory`, `plugins/expenses`, `plugins/notifications`.
-- **Verification:** `./blood/verify.sh` — physical/logical checks, **262 native tests**, **34 contract tests**, three binaries, manifest/permission negative gates, reproducible build identity and recovery rehearsal.
+- **Core packages:** `sdk`, `kernel`, `manifest`, `providers`, `collector`, `assistant`, `identity`, `audit_store`, `alerts`, `bundle`, `diagnostics`, `viewer`, `state_store`, `storage`, `outbox`, `transport`, `mcp_gateway`, `api_engine`, `ai`, `installer`, `host`, `asset_host`, `app`.
+- **Plugin foundations:** `plugins/assets`, `plugins/locations`, `plugins/parts`, `plugins/orders`, `plugins/schedules`, `plugins/inspections`, `plugins/inventory`, `plugins/expenses`, `plugins/notifications`, `plugins/field_service`, `plugins/dispatch`, `plugins/knowledge`, `plugins/relationships`, `plugins/contracts`, `plugins/billing`, `plugins/logistics`, `plugins/activity`.
+- **Installer/catalog:** `blood/installer` includes a 22-entry plain-language plugin library (core mandatory components + implemented/in-development/planned/external plugins), business profiles, core/default/optional toggle selection, dependency planning, trades-question recommendations and explicit optional AI configuration.
+- **Verification:** `./blood/verify.sh` — physical/logical checks, **395 native tests**, **34 contract tests**, three binaries, manifest/permission negative gates, reproducible build identity and recovery rehearsal.
 
-Some new core packages and plugins are currently foundations with synthetic fixtures and native domain tests; the full write/UI/provider workflows are being built in the priority plan ([blood/NEXT-PRIORITIES.md](blood/NEXT-PRIORITIES.md)) and the proposals below.
-
-**Next wave in progress:** unified API engine and AI provider registry/router; removable plugin foundations for knowledge/SIPmem, field service scheduling, dispatch board, asset relationships/components, contracts/coverage, billing/invoices, logistics and service activity; plus the plugin catalog/installer engine with trades-first plain-language profiles.
+The newly integrated plugin and core packages are working foundations with synthetic fixtures and native domain tests; common write/UI/provider workflows are being built in the priority plan ([blood/NEXT-PRIORITIES.md](blood/NEXT-PRIORITIES.md)) and the proposals below.
 
 ### Existing web application (`main`)
 

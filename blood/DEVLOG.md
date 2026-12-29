@@ -2,6 +2,23 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 28 December 2026 · API engine, AI, installer and second plugin wave
+
+Added the unified `api_engine` (read/mutation discovery, AI/MCP tool metadata and
+execute envelopes), the AI provider/router contract package (`ai`), and the
+`installer` catalog/library and selection engine with plain-language trades-first
+profiles and 22 plugin entries. Integrated 11 further plugin foundations:
+field service, dispatch, knowledge/SIPmem, relationships/components, contracts/
+coverage, billing/invoices, logistics/custody and service activity/history.
+Installer catalog distinguishes mandatory core components, toggleable default
+business plugins, optional plugins and planned/in-development items, with explicit
+optional AI configuration and no preselected model.
+
+Full verification passes with **395 native tests**, 34 contract tests, 17 shipped
+Blood plugin manifests, three binaries, negative gates, build identity and recovery
+rehearsal. All remain synthetic/domain foundations; app/UI wiring and production
+providers are next.
+
 ## 28 December 2026 · Integrated core packages and plugin wave
 
 Merged the core conversion packages (`storage`, `outbox`, `transport`, `mcp_gateway`,

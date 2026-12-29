@@ -1,6 +1,6 @@
 # SIP in Blood
 
-[Development log](DEVLOG.md) · [Build verification](VERIFICATION.md) · [Host lifecycle](LIFECYCLE.md) · [Storage](STORAGE.md) · [Outbox](OUTBOX.md) · [Transport](TRANSPORT.md) · [MCP gateway](MCP.md) · [Event contract](EVENTS.md) · [Identity boundaries](IDENTITY.md) · [Trades-first README](../README.md) · [Roadmap](ROADMAP.md) · [PR register](MIGRATION.md#pr-register)
+[Development log](DEVLOG.md) · [Build verification](VERIFICATION.md) · [Host lifecycle](LIFECYCLE.md) · [Storage](STORAGE.md) · [Outbox](OUTBOX.md) · [Transport](TRANSPORT.md) · [MCP gateway](MCP.md) · [API engine](API_ENGINE.md) · [AI](AI.md) · [Installer](INSTALLER.md) · [Event contract](EVENTS.md) · [Identity boundaries](IDENTITY.md) · [Trades-first README](../README.md) · [Roadmap](ROADMAP.md) · [PR register](MIGRATION.md#pr-register)
 
 The [SIPcore decision](SIPCORE.md) puts the host and native SDK entirely in Blood. See the [plugin contract plan](PLUGIN-CONTRACT.md) for execution models and [contributor guidance](AGENTS.md) for the rule on adding features to the core.
 
@@ -20,7 +20,7 @@ cd sip-blood/blood
 ./verify.sh
 ```
 
-The [verification script](verify.sh) checks the pinned toolchain, verifies `package.lock` with `pkg fetch`/`pkg update --dry-run` and leaves it unchanged, runs `--frozen` type/ownership checks, lint, native tests and builds three binaries, then runs [Python contract tests](tests/contracts.py), manifest and permission negative gates, reproducible build identity/artifact verification and a local-state backup/restore rehearsal. Keep the full checkout: those tests validate the existing web plugin manifests, all nine shipped first-party Blood plugin manifests, and the Rust work-order source, but need neither a Rust build nor running services. See [build verification](VERIFICATION.md) for the clean runner, negative gates, build identity and recovery steps. The [Blood workflow](../.github/workflows/blood-verify.yml) runs this on a clean Linux runner without service credentials; SQL migrations and secret checks remain separate.
+The [verification script](verify.sh) checks the pinned toolchain, verifies `package.lock` with `pkg fetch`/`pkg update --dry-run` and leaves it unchanged, runs `--frozen` type/ownership checks, lint, native tests and builds three binaries, then runs [Python contract tests](tests/contracts.py), manifest and permission negative gates, reproducible build identity/artifact verification and a local-state backup/restore rehearsal. Keep the full checkout: those tests validate the existing web plugin manifests, all 17 shipped first-party Blood plugin manifests, and the Rust work-order source, but need neither a Rust build nor running services. See [build verification](VERIFICATION.md) for the clean runner, negative gates, build identity and recovery steps. The [Blood workflow](../.github/workflows/blood-verify.yml) runs this on a clean Linux runner without service credentials; SQL migrations and secret checks remain separate.
 
 | Binary | Linked domain packages | Purpose |
 | --- | --- | --- |
@@ -62,7 +62,7 @@ Read-only commands do not create state. A missing snapshot uses the explicit com
 
 ## Try the demo
 
-Run from `blood/` so the CLI can find `plugins/assets/plugin.toml`, `plugins/locations/plugin.toml`, `plugins/parts/plugin.toml` and `plugins/orders/plugin.toml`. The shipped schedules, inspections, inventory, expenses and notifications plugins are available in the workspace but not selected by this four-plugin demo composition.
+Run from `blood/` so the CLI can find `plugins/assets/plugin.toml`, `plugins/locations/plugin.toml`, `plugins/parts/plugin.toml` and `plugins/orders/plugin.toml`. The other shipped plugins (schedules, inspections, inventory, expenses, notifications, field service, dispatch, knowledge, relationships, contracts, billing, logistics and activity) are available in the workspace but not selected by this four-plugin demo composition.
 
 ```sh
 ./out/sip list north
@@ -141,6 +141,17 @@ Use `inspect` only on trusted local manifests. It reads [eight fields](../docs/p
 | [plugins/inventory](plugins/inventory/lib.blood) | Products, units, locations, movement ledger, balances and reservations (foundation) | sdk |
 | [plugins/expenses](plugins/expenses/lib.blood) | Exact money, allocations, approvals and cost rollups (foundation) | sdk |
 | [plugins/notifications](plugins/notifications/lib.blood) | Event rules, audiences, cooldown/dedup and delivery boundary (foundation) | sdk |
+| [api_engine](api_engine/lib.blood) | Unified operation registry, AI/MCP tool metadata and read/mutation execute envelopes | sdk, kernel |
+| [ai](ai/lib.blood) | Model-agnostic AI provider/router contracts, explicit profiles/secrets, budgets and deterministic synthetic adapter | providers, sdk |
+| [installer](installer/lib.blood) | Plugin catalog/library, profiles, trades-first recommendations and core/default/optional selection plans | embedded catalog |
+| [plugins/field_service](plugins/field_service/lib.blood) | Field service visits, PM/disposables, briefings, customer coordination and calendar adapter contracts | sdk |
+| [plugins/dispatch](plugins/dispatch/lib.blood) | Dispatch availability board, candidate ranking and quick assignment/conflict controls | sdk |
+| [plugins/knowledge](plugins/knowledge/lib.blood) | SIPmem document revisions, lexical retrieval, citations and optional grounded AI contract | sdk |
+| [plugins/relationships](plugins/relationships/lib.blood) | Asset relationship graph, component lifecycle history and BOM foundations | sdk |
+| [plugins/contracts](plugins/contracts/lib.blood) | Service agreements and deterministic coverage decisions | sdk |
+| [plugins/billing](plugins/billing/lib.blood) | Work-order ledger, charges, invoices and replay-safe billing foundations | sdk |
+| [plugins/logistics](plugins/logistics/lib.blood) | Shipments, cargo custody, multimodal journeys and observation freshness | sdk |
+| [plugins/activity](plugins/activity/lib.blood) | Immutable hash-chained service history/timeline and summaries | sdk |
 | [app](app/main.blood) | Demo composition plus demo-only transitions, clocks, trace IDs, conformance, collector, audit, provider reports and identity fixtures | All workspace packages |
 
 The four demo plugins declare `enabled_by_default = false`; all optional shipped plugins are also disabled by default. The demo explicitly seeds the four service plugins in its installation and tenant selections and grants `asset:read`, `part:read` and `work_order:read`. The host checks that each parsed descriptor matches its compiled binding and the durable selection record. Simply changing `false` to `true` breaks that match. A work-order read also requires the asset plugin and its permission. The kernel recomputes availability on each call. The demo-only `transitions` command stays in `app`; `out/sip-host` does not expose it.
