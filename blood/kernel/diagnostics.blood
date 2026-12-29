@@ -1,0 +1,17 @@
+namespace kernel
+
+// OBS-008 diagnostics access check. Authorization stays in the host: the
+// assistant receives only the host-selected tenant reference and an active
+// matching session with the explicit diagnostics:read permission. Cross-tenant
+// requests and stale or foreign sessions fail closed.
+pub fn diagnostics_read_allowed(
+    policy: Policy,
+    session: Session,
+    target_tenant_ref: u64,
+    current_tenant_ref: u64
+) -> bool {
+    if stale(policy, session) { return false }
+    if target_tenant_ref == 0 || current_tenant_ref == 0 { return false }
+    if target_tenant_ref != current_tenant_ref { return false }
+    session.permissions.contains("diagnostics:read")
+}

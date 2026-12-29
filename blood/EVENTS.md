@@ -15,7 +15,8 @@ documented in [SDK.md](SDK.md); bounded telemetry collection under OBS-004 is
 documented in [COLLECTOR.md](COLLECTOR.md); durable security audit under
 OBS-005 is documented in [AUDIT.md](AUDIT.md); the opt-in tenant-scoped
 timeline and trace explorer under OBS-007 is documented in
-[DIAGNOSTICS.md](DIAGNOSTICS.md).
+[DIAGNOSTICS.md](DIAGNOSTICS.md); the optional, disabled-by-default read-only
+diagnostics assistant under OBS-008 is documented in [ASSISTANT.md](ASSISTANT.md).
 
 ## Envelope
 

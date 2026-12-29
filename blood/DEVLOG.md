@@ -193,6 +193,52 @@ ID and span ID without inventing parent span IDs. No SQL migration or stored
 schema change is involved; rollback removes the package, demo command and
 synthetic local files.
 
+## 28 December 2026 · OBS-008 optional diagnostics assistant
+
+Added the replaceable [assistant package](assistant/lib.blood) and a host-owned
+`kernel.diagnostics_read_allowed` check. The assistant is optional and disabled
+by default, has no network/filesystem capability and never exposes a mutation
+or remediation path. `Assistant.new` requires explicit configuration and an
+injected `Provider` plus tenant-scoped `EvidenceSource`; the default local
+provider and fixture adapter are deterministic and need no real model.
+
+`Assistant.ask` authorizes the host-selected target/current tenant references
+through the kernel (active non-stale matching session plus `diagnostics:read`)
+before reading evidence, validates evidence tenant/schema fields, bounds the
+question, evidence count/text and answer size, and verifies every provider
+citation against the authorized evidence set. Answers without verified
+citations become `insufficient_evidence` with "Cannot answer" and empty
+citations; grounded answers include structured event/trace/record citations and
+cite them in text. Untrusted log text is data only: the synthetic fixture
+includes prompt injection and a fake citation, and the synthetic provider
+neither obeys nor echoes instructions. Integration is limited to the workspace,
+app composition dependency, `./out/sip assistant-demo` CLI demo, native tests
+and contract tests; existing kernel events and plugins are unchanged.
+
+### What we tested
+
+Tested revision: working tree based on `79cefa6` on
+`blood/obs-008-diagnostics-assistant`, using Blood 0.0.23, Clang 21.1.8 and
+Python 3.14.4 on Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+./out/sip assistant-demo
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 62 passed, including 8 assistant tests for default disablement, explicit enable/provider injection, grounded citations, insufficient evidence, cross-tenant/stale/foreign/unprivileged denial, misleading log/injection handling, bounded inputs/outputs and read-only results |
+| [Contract tests](tests/contracts.py) | 20 passed, including the five-scenario CLI demo, grounded citations, cross-tenant denial, injection non-echo and read-only package isolation |
+| `blood build app.main -o out/sip` | succeeded |
+
+Limitations: synthetic provider and fixture evidence adapter only; no real
+model, embeddings, persistent evidence store, network adapter, alerting or
+offline viewer. Production evidence adapters and model providers must preserve
+the same kernel authorization, tenant filtering, grounding, bounds and
+read-only boundaries. No stored schema or SQL migration changes are involved.
+
 ## 26 December 2026 · OBS-005 durable security audit
 
 Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable

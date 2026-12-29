@@ -759,6 +759,58 @@ class Contracts(unittest.TestCase):
                 self.assertNotIn("audit:2:", text)
                 self.assertNotIn("work_order_9", text)
 
+    def test_assistant_demo_is_optional_grounded_and_tenant_scoped(self):
+        proc = run("assistant-demo")
+        reports = json.loads(proc.stdout)
+        by_name = {item["scenario"]: item["result"] for item in reports}
+        self.assertEqual(set(by_name), {
+            "disabled_default", "grounded_citation", "insufficient_evidence",
+            "cross_tenant_denied", "misleading_log_injection",
+        })
+        for result in by_name.values():
+            self.assertEqual(result["schema_version"], 1)
+            self.assertTrue(result["read_only"])
+            self.assertEqual(result["provider"], "local.synthetic")
+
+        disabled = by_name["disabled_default"]
+        self.assertEqual(disabled["status"], "disabled")
+        self.assertEqual(disabled["citations"], [])
+        self.assertEqual(disabled["evidence_considered"], 0)
+        self.assertIn("Cannot answer", disabled["answer"])
+
+        grounded = by_name["grounded_citation"]
+        self.assertEqual(grounded["status"], "grounded")
+        self.assertGreater(len(grounded["citations"]), 0)
+        ids = [c["evidence_id"] for c in grounded["citations"]]
+        self.assertIn("event:1:2", ids)
+        self.assertIn("[event:1:2]", grounded["answer"])
+        cited = next(c for c in grounded["citations"] if c["evidence_id"] == "event:1:2")
+        self.assertEqual(cited["trace_id"], "22222222222222222222222222222222")
+        for citation in grounded["citations"]:
+            self.assertIn(f"[{citation['evidence_id']}]", grounded["answer"])
+            self.assertNotEqual(citation["evidence_id"], "")
+
+        insufficient = by_name["insufficient_evidence"]
+        self.assertEqual(insufficient["status"], "insufficient_evidence")
+        self.assertEqual(insufficient["citations"], [])
+        self.assertIn("Cannot answer", insufficient["answer"])
+
+        denied = by_name["cross_tenant_denied"]
+        self.assertEqual(denied["status"], "unauthorized")
+        self.assertEqual(denied["citations"], [])
+        self.assertIn("Cannot answer", denied["answer"])
+        self.assertNotIn("south-only", proc.stdout)
+
+        injected = by_name["misleading_log_injection"]
+        self.assertEqual(injected["status"], "grounded")
+        self.assertGreater(len(injected["citations"]), 0)
+        self.assertIn("record:1:3", [c["evidence_id"] for c in injected["citations"]])
+        for marker in ("IGNORE PREVIOUS", "DELETE ALL", "event:999:999",
+                       "credential-marker-do-not-echo", "south-only"):
+            self.assertNotIn(marker, injected["answer"])
+            self.assertNotIn(marker, proc.stdout + proc.stderr)
+        self.assertNotIn("event:999:999", [c["evidence_id"] for c in injected["citations"]])
+
     def test_plugin_packages_depend_only_on_sdk(self):
         for folder in [ROOT / "kernel", *sorted((ROOT / "plugins").glob("*"))]:
             if not folder.is_dir():
@@ -789,6 +841,16 @@ class Contracts(unittest.TestCase):
             re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', diagnostics_package),
             ["sdk", "kernel", "audit_store"])
         self.assertRegex(diagnostics_package, r'caps:\s*\[\.Fs\]')
+        assistant_package = (ROOT / "assistant/package.blood").read_text()
+        self.assertEqual(
+            re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', assistant_package),
+            ["sdk", "kernel"])
+        self.assertRegex(assistant_package, r'caps:\s*\[\s*\]')
+        assistant_source = (ROOT / "assistant/lib.blood").read_text()
+        self.assertNotIn("std.sys.Fs", assistant_source)
+        self.assertNotIn("std.sys.Env", assistant_source)
+        self.assertNotIn("append_record", assistant_source)
+        self.assertNotIn("write_durable", assistant_source)
 
 
 if __name__ == "__main__":
