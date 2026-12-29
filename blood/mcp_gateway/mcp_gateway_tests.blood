@@ -1,0 +1,992 @@
+namespace mcp_gateway
+
+priv fn t_health() -> sdk.Health { sdk.healthy() }
+priv fn t_unhealthy() -> sdk.Health {
+    sdk.Health { status: .Unavailable, code: "unavailable" }
+}
+priv fn t_errors(code: sdk.ErrorCode) -> str { sdk.error_text(code) }
+priv fn t_log(sink: sdk.Sink, code: str) -> bool { sdk.emit_log(sink, code) }
+priv fn t_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+priv fn t_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+priv fn t_audit(sink: sdk.AuditSink, code: str) -> bool { sdk.emit_audit(sink, code) }
+
+priv fn telemetry_with(health: fn() -> sdk.Health) -> sdk.Telemetry {
+    sdk.Telemetry {
+        interface_version: 1,
+        health,
+        errors: t_errors,
+        log: t_log,
+        metric: t_metric,
+        trace: t_trace,
+        audit: t_audit
+    }
+}
+
+priv fn telemetry() -> sdk.Telemetry {
+    telemetry_with(t_health)
+}
+
+priv fn binding_with(
+    id: str,
+    capability: str,
+    permission: str,
+    dependencies: Vec<str>,
+    lookup: fn(str, str) -> Option<str>,
+    telemetry_in: sdk.Telemetry
+) -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: id.clone(),
+            version: "0.1.0",
+            sip_version: "0.1.0",
+            plugin_type: "functional",
+            enabled_by_default: false,
+            permissions: [permission.clone()],
+            capabilities: [capability.clone()],
+            dependencies: dependencies.clone()
+        },
+        lookup,
+        telemetry: .Some(telemetry_in.clone())
+    }
+}
+
+priv fn binding(
+    id: str,
+    capability: str,
+    permission: str,
+    lookup: fn(str, str) -> Option<str>
+) -> sdk.Binding {
+    binding_with(id, capability, permission, [], lookup, telemetry())
+}
+
+priv fn probe_lookup(org: str, key: str) -> Option<str> {
+    if key != "K1" { return .None }
+    if org == "north" {
+        return .Some("{\"id\":\"K1\",\"value\":\"north-record\"}")
+    }
+    if org == "south" {
+        return .Some("{\"id\":\"K1\",\"value\":\"south-record\"}")
+    }
+    .None
+}
+
+priv fn list_lookup(org: str, key: str) -> Option<str> {
+    if key != "L1" { return .None }
+    .Some("[{\"id\":\"1\",\"org\":\"${org}\"},{\"id\":\"2\"},{\"id\":\"3\"},{\"id\":\"4\"}]")
+}
+
+priv fn sentinel_lookup(_org: str, _key: str) -> Option<str> {
+    .Some("{\"marker\":\"HANDLER-SENTINEL-EXECUTED\"}")
+}
+
+priv fn trap_lookup(_org: str, _key: str) -> Option<str> {
+    assert false
+    .Some("{\"marker\":\"HANDLER-TRAP-EXECUTED\"}")
+}
+
+priv fn big_lookup(_org: str, _key: str) -> Option<str> {
+    let data = std.text.repeat("x", 2048)
+    .Some("{\"data\":\"$data\"}")
+}
+
+priv fn install(b: sdk.Binding) -> kernel.Installation {
+    kernel.Installation {
+        binding: b.clone(),
+        discovered: .Some(b.expected.clone()),
+        healthy: true
+    }
+}
+
+priv fn install_healthy(b: sdk.Binding, healthy: bool) -> kernel.Installation {
+    kernel.Installation {
+        binding: b.clone(),
+        discovered: .Some(b.expected.clone()),
+        healthy
+    }
+}
+
+priv fn host_of(bindings: Vec<sdk.Binding>) -> kernel.Host {
+    let installed: Vec<kernel.Installation> = []
+    let enabled: Vec<str> = []
+    for b in bindings {
+        installed.push(install(b))
+        enabled.push(b.expected.id.clone())
+    }
+    kernel.Host { installed, enabled }
+}
+
+priv fn host_healthy(bindings: Vec<sdk.Binding>, healthy: bool) -> kernel.Host {
+    let installed: Vec<kernel.Installation> = []
+    let enabled: Vec<str> = []
+    for b in bindings {
+        installed.push(install_healthy(b, healthy))
+        enabled.push(b.expected.id.clone())
+    }
+    kernel.Host { installed, enabled }
+}
+
+priv fn policy(org: str, enabled: Vec<str>) -> kernel.Policy {
+    kernel.Policy { organization: org.clone(), enabled: enabled.clone() }
+}
+
+priv fn session_with(
+    org: str,
+    actor: str,
+    tenant_ref: u64,
+    actor_ref: u64,
+    permissions: Vec<str>
+) -> kernel.Session {
+    kernel.Session {
+        organization: org.clone(),
+        actor: actor.clone(),
+        active: true,
+        epoch: 1,
+        current_epoch: 1,
+        permissions: permissions.clone(),
+        membership_active: true,
+        revoked: false,
+        purpose: "access",
+        tenant_ref,
+        actor_ref
+    }
+}
+
+priv fn north_session() -> kernel.Session {
+    session_with("north", "alice", 1, 1, ["probe:read"])
+}
+
+priv fn north_context(perms: Vec<str>) -> Context {
+    let s = session_with("north", "alice", 1, 1, perms)
+    let result = context_from_session(s, "client-a", .None, 4096)
+    let .Some(ctx) = result else {
+        assert false
+        Context {
+            session: north_session(),
+            client_id: "client-a",
+            traceparent: .None,
+            metadata_budget: 4096
+        }
+    }
+    ctx
+}
+
+priv fn base_context() -> Context {
+    north_context(["probe:read"])
+}
+
+priv fn traced_context() -> Context {
+    let ctx = base_context()
+    ctx.traceparent = .Some(
+        "00-11111111111111111111111111111111-1111111111111111-01"
+    )
+    ctx
+}
+
+priv fn rpc_request(method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":\"r1\",\"method\":\"${method}\",\"params\":${params_json}}"
+}
+
+priv fn list_request(params_json: str) -> str {
+    rpc_request("tools/list", params_json)
+}
+
+priv fn call_request(tool: str, args_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":\"r1\",\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args_json}}}"
+}
+
+priv fn check(
+    host: kernel.Host,
+    policy_in: kernel.Policy,
+    ctx: Context,
+    config: Config,
+    request: str
+) -> std.json.Value {
+    parse_json(handle(host, policy_in, ctx, config, request))
+}
+
+priv fn parse_json(text: str) -> std.json.Value {
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(value) = parsed else {
+        assert false
+        std.json.Value.Null
+    }
+    value
+}
+
+priv fn tfield(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != values.len() { return .None }
+            for i in 0..keys.len() {
+                if keys.get(i) == key { return .Some(values.get(i).clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn t_str(v: std.json.Value, key: str) -> str {
+    let .Some(found) = tfield(v, key) else { return "" }
+    match found {
+        .Str { value } => value.clone(),
+        _ => ""
+    }
+}
+
+priv fn t_bool(v: std.json.Value, key: str) -> bool {
+    let .Some(found) = tfield(v, key) else { return false }
+    match found {
+        .Bool { value } => value,
+        _ => false
+    }
+}
+
+priv fn t_i64(v: std.json.Value, key: str) -> i64 {
+    let .Some(found) = tfield(v, key) else { return 0 }
+    match found {
+        .Number { value } => {
+            let decoded = try std.json.decode<i64>(value.text)
+            match decoded {
+                .Ok(number) => number,
+                .Err(_) => 0
+            }
+        }
+        _ => 0
+    }
+}
+
+priv fn t_u64(v: std.json.Value, key: str) -> u64 {
+    let .Some(found) = tfield(v, key) else { return 0 }
+    match found {
+        .Number { value } => {
+            let decoded = try std.json.decode<u64>(value.text)
+            match decoded {
+                .Ok(number) => number,
+                .Err(_) => 0
+            }
+        }
+        _ => 0
+    }
+}
+
+priv fn result_of(resp: std.json.Value) -> std.json.Value {
+    match tfield(resp, "result") {
+        .Some(value) => value.clone(),
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn error_code(resp: std.json.Value) -> i64 {
+    let .Some(err) = tfield(resp, "error") else { return 0 }
+    t_i64(err, "code")
+}
+
+priv fn error_message(resp: std.json.Value) -> str {
+    let .Some(err) = tfield(resp, "error") else { return "" }
+    t_str(err, "message")
+}
+
+priv fn result_list(resp: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let result = result_of(resp)
+    let .Some(found) = tfield(result, key) else { return [] }
+    match found {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+priv fn tool_names(resp: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    for item in result_list(resp, "tools") {
+        let name = t_str(item, "name")
+        if !name.is_empty() { names.push(name) }
+    }
+    names
+}
+
+priv fn call_text(resp: std.json.Value) -> str {
+    let result = result_of(resp)
+    let contents = result_list_field(result, "content")
+    if contents.len() == 0 { return "" }
+    t_str(contents[0], "text")
+}
+
+priv fn result_list_field(result: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(found) = tfield(result, key) else { return [] }
+    match found {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+priv fn call_is_error(resp: std.json.Value) -> bool {
+    t_bool(result_of(resp), "isError")
+}
+
+priv fn call_meta(resp: std.json.Value) -> std.json.Value {
+    let result = result_of(resp)
+    match tfield(result, "_meta") {
+        .Some(value) => value.clone(),
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn nested_str(v: std.json.Value, key: str, inner: str) -> str {
+    let .Some(child) = tfield(v, key) else { return "" }
+    t_str(child, inner)
+}
+
+priv fn list_meta(resp: std.json.Value) -> std.json.Value {
+    let result = result_of(resp)
+    match tfield(result, "_meta") {
+        .Some(value) => value.clone(),
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn tamper_cursor(cursor: str) -> str {
+    if cursor.is_empty() { return "v1:1:1:bad" }
+    let last = cursor.byte(cursor.len() - 1)
+    let replacement = if last == 48 { "1" } else { "0" }
+    "${cursor[0..cursor.len() - 1]}$replacement"
+}
+
+priv fn array_length(value: std.json.Value) -> u64 {
+    match value {
+        .List { items } => items.len(),
+        _ => 0
+    }
+}
+
+test "initialize list and call over a read-only authorized catalog" {
+    let probe = binding("probe-a", "probe_get", "probe:read", probe_lookup)
+    let host = host_of([probe])
+    let pol = policy("north", ["probe-a"])
+    let ctx = traced_context()
+    let cfg = default_config()
+
+    let init = check(
+        host, pol, ctx, cfg,
+        rpc_request("initialize", "{\"protocolVersion\":\"${PROTOCOL_VERSION}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}")
+    )
+    assert error_code(init) == 0
+    let init_result = result_of(init)
+    assert t_str(init_result, "protocolVersion") == PROTOCOL_VERSION
+    assert t_bool(init_result, "readOnly")
+    assert nested_str(init_result, "serverInfo", "name") == SERVER_NAME
+
+    let listed = check(host, pol, ctx, cfg, list_request("{}"))
+    assert error_code(listed) == 0
+    assert tool_names(listed) == ["probe_get"]
+    let listed_text = std.json.encode(listed.clone())
+    assert listed_text.contains("Read-only lookup for probe_get from probe-a 0.1.0.")
+    assert listed_text.contains("\"readOnlyHint\":true")
+    assert listed_text.contains("\"additionalProperties\":false")
+    assert !listed_text.contains("probe:read")
+    assert !listed_text.contains("\"total\"")
+
+    let call = check(
+        host, pol, ctx, cfg, call_request("probe_get", "{\"key\":\"K1\"}")
+    )
+    assert error_code(call) == 0
+    assert !call_is_error(call)
+    let payload = parse_json(call_text(call))
+    assert t_str(payload, "id") == "K1"
+    assert t_str(payload, "value") == "north-record"
+    let meta = call_meta(call)
+    assert t_str(meta, "outcome") == "ok"
+    assert t_str(meta, "kind") == "lookup"
+    assert t_bool(meta, "readOnly")
+    assert t_str(meta, "evidenceId").starts_with("ev:")
+    assert t_str(meta, "traceparent") == "00-11111111111111111111111111111111-1111111111111111-01"
+    let meta_text = std.json.encode(meta)
+    assert !meta_text.contains("K1")
+    assert !meta_text.contains("north-record")
+
+    let repeat = check(
+        host, pol, ctx, cfg, call_request("probe_get", "{\"key\":\"K1\"}")
+    )
+    assert std.json.encode(call) == std.json.encode(repeat)
+
+    let missing = check(
+        host, pol, ctx, cfg, call_request("probe_get", "{\"key\":\"NOPE\"}")
+    )
+    assert error_code(missing) == 0
+    assert call_is_error(missing)
+    assert call_text(missing) == "unavailable"
+    assert t_str(call_meta(missing), "outcome") == "unavailable"
+}
+
+test "permission and session revocation after listing deny with zero handler execution" {
+    let trapped = binding("trap-b", "trap_get", "probe:read", trap_lookup)
+    let host = host_of([trapped])
+    let pol = policy("north", ["trap-b"])
+    let cfg = default_config()
+
+    let listed = check(host, pol, base_context(), cfg, list_request("{}"))
+    assert tool_names(listed) == ["trap_get"]
+
+    let revoked = check(host, pol, north_context([]), cfg, list_request("{}"))
+    assert tool_names(revoked).is_empty()
+    let direct = check(
+        host, pol, north_context([]), cfg,
+        call_request("trap_get", "{\"key\":\"K1\"}")
+    )
+    assert call_is_error(direct)
+    assert call_text(direct) == "unavailable"
+
+    let active = session_with("north", "alice", 1, 1, ["probe:read"])
+    active.active = false
+    let inactive_context = context_from_session(active, "client-a", .None, 4096)
+    let .Some(inactive_ctx) = inactive_context else {
+        assert false
+        return
+    }
+    let inactive_list = check(host, pol, inactive_ctx, cfg, list_request("{}"))
+    assert tool_names(inactive_list).is_empty()
+    let inactive_call = check(
+        host, pol, inactive_ctx, cfg, call_request("trap_get", "{\"key\":\"K1\"}")
+    )
+    assert call_is_error(inactive_call)
+    assert call_text(inactive_call) == "unavailable"
+}
+
+test "disabled dependency unhealthy telemetry and ambiguous tools fail closed" {
+    let base = binding("base-a", "base_get", "probe:read", probe_lookup)
+    let dependent = binding_with(
+        "dep-a", "dep_get", "probe:read", ["base-a"], trap_lookup, telemetry()
+    )
+    let host = host_of([base.clone(), dependent.clone()])
+    let pol = policy("north", ["base-a", "dep-a"])
+    let cfg = default_config()
+    let listed = check(host, pol, base_context(), cfg, list_request("{}"))
+    assert tool_names(listed) == ["base_get", "dep_get"]
+
+    let dep_only_host = kernel.Host {
+        installed: [install(base), install(dependent)],
+        enabled: ["dep-a"]
+    }
+    let hidden = check(dep_only_host, pol, base_context(), cfg, list_request("{}"))
+    assert tool_names(hidden).is_empty()
+    let blocked = check(
+        dep_only_host, pol, base_context(), cfg,
+        call_request("dep_get", "{\"key\":\"K1\"}")
+    )
+    assert call_is_error(blocked)
+    assert call_text(blocked) == "unavailable"
+
+    let unhealthy = binding_with(
+        "sick-a", "sick_get", "probe:read", [], trap_lookup, telemetry_with(t_unhealthy)
+    )
+    let sick_host = host_of([unhealthy])
+    let sick_pol = policy("north", ["sick-a"])
+    assert tool_names(check(sick_host, sick_pol, base_context(), cfg, list_request("{}"))).is_empty()
+    let sick_call = check(
+        sick_host, sick_pol, base_context(), cfg,
+        call_request("sick_get", "{\"key\":\"K1\"}")
+    )
+    assert call_is_error(sick_call)
+    assert call_text(sick_call) == "unavailable"
+
+    let unmigrated = binding_with(
+        "old-a", "old_get", "probe:read", [], trap_lookup, sdk.unmigrated_telemetry()
+    )
+    let old_host = host_of([unmigrated])
+    let old_pol = policy("north", ["old-a"])
+    assert tool_names(check(old_host, old_pol, base_context(), cfg, list_request("{}"))).is_empty()
+    let old_call = check(
+        old_host, old_pol, base_context(), cfg, call_request("old_get", "{\"key\":\"K1\"}")
+    )
+    assert call_is_error(old_call)
+    assert call_text(old_call) == "unavailable"
+
+    let dup_a = binding("dup-a", "dup_get", "probe:read", trap_lookup)
+    let dup_b = binding("dup-b", "dup_get", "probe:read", trap_lookup)
+    let dup_host = host_of([dup_a, dup_b])
+    let dup_pol = policy("north", ["dup-a", "dup-b"])
+    assert tool_names(check(dup_host, dup_pol, base_context(), cfg, list_request("{}"))).is_empty()
+    let dup_call = check(
+        dup_host, dup_pol, base_context(), cfg, call_request("dup_get", "{\"key\":\"K1\"}")
+    )
+    assert call_is_error(dup_call)
+    assert call_text(dup_call) == "unavailable"
+
+    let unhealthy_install = host_healthy([binding("probe-a", "probe_get", "probe:read", trap_lookup)], false)
+    let install_pol = policy("north", ["probe-a"])
+    assert tool_names(check(unhealthy_install, install_pol, base_context(), cfg, list_request("{}"))).is_empty()
+    let install_call = check(
+        unhealthy_install, install_pol, base_context(), cfg,
+        call_request("probe_get", "{\"key\":\"K1\"}")
+    )
+    assert call_is_error(install_call)
+    assert call_text(install_call) == "unavailable"
+}
+
+test "hidden tool direct call is indistinguishable from unknown and sentinel never runs" {
+    let hidden = binding("hidden-a", "hidden_get", "probe:read", sentinel_lookup)
+    let hidden_host = host_of([hidden])
+    let hidden_pol = policy("north", [])
+    let other_host = kernel.Host { installed: [], enabled: [] }
+    let cfg = default_config()
+    let ctx = base_context()
+
+    let hidden_list = check(hidden_host, hidden_pol, ctx, cfg, list_request("{}"))
+    assert tool_names(hidden_list).is_empty()
+    let hidden_resp = check(
+        hidden_host, hidden_pol, ctx, cfg,
+        call_request("hidden_get", "{\"key\":\"K1\"}")
+    )
+    let unknown_resp = check(
+        other_host, hidden_pol, ctx, cfg,
+        call_request("hidden_get", "{\"key\":\"K1\"}")
+    )
+    assert std.json.encode(hidden_resp.clone()) == std.json.encode(unknown_resp)
+    assert call_is_error(hidden_resp)
+    assert call_text(hidden_resp) == "unavailable"
+    assert !std.json.encode(hidden_resp).contains("HANDLER-SENTINEL-EXECUTED")
+}
+
+test "server resolved tenant context isolates tenants and rejects authority arguments" {
+    let probe = binding("probe-a", "probe_get", "probe:read", probe_lookup)
+    let trapped = binding("trap-b", "trap_get", "trap:read", trap_lookup)
+    let host = host_of([probe, trapped])
+    let north_pol = policy("north", ["probe-a", "trap-b"])
+    let south_pol = policy("south", ["probe-a", "trap-b"])
+    let cfg = default_config()
+
+    let north = check(
+        host, north_pol, north_context(["probe:read"]), cfg,
+        call_request("probe_get", "{\"key\":\"K1\"}")
+    )
+    let north_payload = parse_json(call_text(north))
+    assert t_str(north_payload, "value") == "north-record"
+
+    let south_s = session_with("south", "bob", 2, 2, ["probe:read"])
+    let south_ctx = context_from_session(south_s, "client-b", .None, 4096)
+    let .Some(south) = south_ctx else {
+        assert false
+        return
+    }
+    let south_resp = check(
+        host, south_pol, south, cfg,
+        call_request("probe_get", "{\"key\":\"K1\"}")
+    )
+    let south_payload = parse_json(call_text(south_resp))
+    assert t_str(south_payload, "value") == "south-record"
+
+    let mismatch_s = session_with("south", "bob", 2, 2, ["probe:read", "trap:read"])
+    let mismatch_ctx = context_from_session(mismatch_s, "client-b", .None, 4096)
+    let .Some(mismatch) = mismatch_ctx else {
+        assert false
+        return
+    }
+    let mismatch_resp = check(
+        host, north_pol, mismatch, cfg,
+        call_request("trap_get", "{\"key\":\"K1\"}")
+    )
+    assert error_code(mismatch_resp) == 0
+    assert call_is_error(mismatch_resp)
+    assert call_text(mismatch_resp) == "unavailable"
+
+    let authority_resp = check(
+        host, north_pol, north_context(["probe:read"]), cfg,
+        call_request("trap_get", "{\"key\":\"K1\",\"organization\":\"south\",\"actor\":\"bob\"}")
+    )
+    assert error_code(authority_resp) == -32602
+    let authority_text = std.json.encode(authority_resp)
+    assert !authority_text.contains("south")
+    assert !authority_text.contains("bob")
+
+    let tenant_resp = check(
+        host, north_pol, north_context(["probe:read"]), cfg,
+        call_request("probe_get", "{\"key\":\"K1\",\"tenant_ref\":2}")
+    )
+    assert error_code(tenant_resp) == -32602
+
+    let no_refs = session_with("north", "alice", 0, 0, ["probe:read"])
+    let invalid_ctx = context_from_session(no_refs, "client-a", .None, 4096)
+    assert invalid_ctx.is_none()
+}
+
+test "bounded pagination deterministic order and cursor tamper resistance" {
+    let a = binding("a-plugin", "a_get", "probe:read", probe_lookup)
+    let b = binding("b-plugin", "b_get", "probe:read", probe_lookup)
+    let c = binding("c-plugin", "c_get", "probe:read", probe_lookup)
+    let d = binding("d-plugin", "d_get", "probe:read", probe_lookup)
+    let e = binding("e-plugin", "e_get", "probe:read", probe_lookup)
+    let list = binding("list-plugin", "list_get", "probe:read", list_lookup)
+    let host = host_of([e.clone(), c.clone(), a.clone(), list.clone(), d.clone(), b.clone()])
+    let pol = policy("north", ["a-plugin", "b-plugin", "c-plugin", "d-plugin", "e-plugin", "list-plugin"])
+    let cfg = default_config()
+    cfg.max_page_size = 2
+    let ctx = base_context()
+
+    let page1 = check(host, pol, ctx, cfg, list_request("{\"limit\":2}"))
+    assert tool_names(page1) == ["a_get", "b_get"]
+    let cursor1 = t_str(result_of(page1), "nextCursor")
+    assert !cursor1.is_empty()
+    assert !std.json.encode(page1).contains("\"total\"")
+    assert t_u64(list_meta(page1), "metadataBytes") <= 4096
+
+    let page2 = check(host, pol, ctx, cfg, list_request("{\"cursor\":\"${cursor1}\"}"))
+    assert tool_names(page2) == ["c_get", "d_get"]
+    let cursor2 = t_str(result_of(page2), "nextCursor")
+    assert !cursor2.is_empty()
+    let page3 = check(host, pol, ctx, cfg, list_request("{\"cursor\":\"${cursor2}\"}"))
+    assert tool_names(page3) == ["e_get", "list_get"]
+
+    let tampered = tamper_cursor(cursor1)
+    let bad = check(host, pol, ctx, cfg, list_request("{\"cursor\":\"${tampered}\"}"))
+    assert error_code(bad) == -32602
+
+    let medium = binding("medium", "medium_get", "probe:read", probe_lookup)
+    let medium_host = host_of([medium.clone()])
+    let medium_pol = policy("north", ["medium"])
+    let cross_client_s = session_with("north", "alice", 1, 1, ["probe:read"])
+    let cross_client = context_from_session(cross_client_s, "client-z", .None, 4096)
+    let .Some(other_ctx) = cross_client else {
+        assert false
+        return
+    }
+    let cross_resp = check(
+        medium_host, medium_pol, other_ctx, cfg,
+        list_request("{\"cursor\":\"${cursor1}\"}")
+    )
+    assert error_code(cross_resp) == -32602
+
+    let missing_cursor_ctx = check(
+        medium_host, medium_pol, ctx, cfg,
+        call_request("medium_get", "{\"key\":\"K1\",\"cursor\":\"${cursor1}\"}")
+    )
+    assert error_code(missing_cursor_ctx) == -32602
+
+    let list_call1 = check(
+        host, pol, ctx, cfg,
+        call_request("list_get", "{\"key\":\"L1\",\"limit\":2}")
+    )
+    assert !call_is_error(list_call1)
+    let content1 = parse_json(call_text(list_call1))
+    assert array_length(content1) == 2
+    let result_cursor = t_str(call_meta(list_call1), "nextCursor")
+    assert !result_cursor.is_empty()
+
+    let list_call2 = check(
+        host, pol, ctx, cfg,
+        call_request("list_get", "{\"key\":\"L1\",\"cursor\":\"${result_cursor}\"}")
+    )
+    let content2 = parse_json(call_text(list_call2))
+    assert array_length(content2) == 2
+    assert t_str(call_meta(list_call2), "nextCursor") == ""
+
+    let bad_result_cursor = check(
+        host, pol, ctx, cfg,
+        call_request("list_get", "{\"key\":\"L1\",\"cursor\":\"${tamper_cursor(result_cursor)}\"}")
+    )
+    assert error_code(bad_result_cursor) == -32602
+    let wrong_key_cursor = check(
+        host, pol, ctx, cfg,
+        call_request("list_get", "{\"key\":\"K1\",\"cursor\":\"${result_cursor}\"}")
+    )
+    assert error_code(wrong_key_cursor) == -32602
+
+    let too_large = check(
+        host_of([medium.clone()]), policy("north", ["medium"]), ctx, cfg,
+        list_request("{\"limit\":3}")
+    )
+    assert error_code(too_large) == -32602
+    let zero = check(
+        host_of([medium]), policy("north", ["medium"]), ctx, cfg,
+        list_request("{\"limit\":0}")
+    )
+    assert error_code(zero) == -32602
+}
+
+test "non disclosure count hiding and metadata redaction" {
+    let allowed = binding("probe-a", "probe_get", "probe:read", probe_lookup)
+    let hidden = binding("secret-a", "secret_get", "secret:read", sentinel_lookup)
+    let host = host_of([allowed, hidden])
+    let pol = policy("north", ["probe-a", "secret-a"])
+    let cfg = default_config()
+    let ctx = north_context(["probe:read"])
+
+    let listed = check(host, pol, ctx, cfg, list_request("{}"))
+    assert tool_names(listed) == ["probe_get"]
+    let listed_text = std.json.encode(listed)
+    assert !listed_text.contains("secret_get")
+    assert !listed_text.contains("secret:read")
+    assert !listed_text.contains("HANDLER-SENTINEL-EXECUTED")
+    assert !listed_text.contains("\"total\"")
+    assert !listed_text.contains("\"count\"")
+
+    let secret = check(
+        host, pol, ctx, cfg,
+        call_request("secret_get", "{\"key\":\"K1\"}")
+    )
+    assert call_is_error(secret)
+    assert call_text(secret) == "unavailable"
+    let secret_text = std.json.encode(secret)
+    assert !secret_text.contains("HANDLER-SENTINEL-EXECUTED")
+    assert !secret_text.contains("secret_get")
+    assert !secret_text.contains("denied")
+    assert !secret_text.contains("dependency_disabled")
+    assert !secret_text.contains("stale_session")
+    assert !secret_text.contains("not_found")
+    assert !secret_text.contains("ambiguous")
+
+    let marker_key = "secret-key-marker-do-not-echo"
+    let missing = check(
+        host, pol, ctx, cfg,
+        call_request("probe_get", "{\"key\":\"${marker_key}\"}")
+    )
+    let missing_text = std.json.encode(missing.clone())
+    assert call_is_error(missing)
+    assert !missing_text.contains(marker_key)
+    assert !missing_text.contains("denied")
+    assert !missing_text.contains("not_found")
+
+    let denied = check(
+        host, pol, north_context([]), cfg,
+        call_request("probe_get", "{\"key\":\"K1\"}")
+    )
+    assert std.json.encode(missing) == std.json.encode(denied)
+
+    let arg_secret = check(
+        host, pol, ctx, cfg,
+        call_request("probe_get", "{\"key\":\"K1\",\"tenant\":\"south\",\"actor\":\"bob\"}")
+    )
+    let arg_text = std.json.encode(arg_secret)
+    assert error_code(arg_secret) == -32602
+    assert !arg_text.contains("south")
+    assert !arg_text.contains("bob")
+}
+
+test "malformed jsonrpc and unsupported protocol versions are rejected" {
+    let probe = binding("probe-a", "probe_get", "probe:read", probe_lookup)
+    let host = host_of([probe])
+    let pol = policy("north", ["probe-a"])
+    let ctx = base_context()
+    let cfg = default_config()
+
+    let malformed = check(host, pol, ctx, cfg, "{")
+    assert error_code(malformed) == -32700
+    let trailing = check(host, pol, ctx, cfg, "{}{}" )
+    assert error_code(trailing) == -32700
+    let arr = parse_json(handle(host, pol, ctx, cfg, "[]"))
+    assert error_code(arr) == -32600
+    let missing_version = parse_json(handle(
+        host, pol, ctx, cfg,
+        "{\"id\":\"1\",\"method\":\"tools/list\",\"params\":{}}"
+    ))
+    assert error_code(missing_version) == -32600
+    let wrong_version = parse_json(handle(
+        host, pol, ctx, cfg,
+        "{\"jsonrpc\":\"1.0\",\"id\":\"1\",\"method\":\"tools/list\",\"params\":{}}"
+    ))
+    assert error_code(wrong_version) == -32600
+    let missing_id = parse_json(handle(
+        host, pol, ctx, cfg,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"params\":{}}"
+    ))
+    assert error_code(missing_id) == -32600
+    let null_id = parse_json(handle(
+        host, pol, ctx, cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"tools/list\",\"params\":{}}"
+    ))
+    assert error_code(null_id) == -32600
+    let unknown = check(host, pol, ctx, cfg, rpc_request("tools/delete", "{}"))
+    assert error_code(unknown) == -32601
+    assert error_message(unknown) == "Method not found"
+    let weird_method = parse_json(handle(
+        host, pol, ctx, cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"m1\",\"method\":\"method-marker-do-not-echo\",\"params\":{}}"
+    ))
+    assert error_code(weird_method) == -32601
+    assert !std.json.encode(weird_method).contains("method-marker-do-not-echo")
+    let duplicate = parse_json(handle(
+        host, pol, ctx, cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/list\",\"method\":\"tools/call\",\"params\":{}}"
+    ))
+    assert error_code(duplicate) == -32600
+    let unknown_field = parse_json(handle(
+        host, pol, ctx, cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/list\",\"params\":{},\"extra\":true}"
+    ))
+    assert error_code(unknown_field) == -32600
+    let bad_params = check(host, pol, ctx, cfg, list_request("[]"))
+    assert error_code(bad_params) == -32602
+    let no_version = check(
+        host, pol, ctx, cfg,
+        rpc_request("initialize", "{}")
+    )
+    assert error_code(no_version) == -32602
+    let old_version = check(
+        host, pol, ctx, cfg,
+        rpc_request("initialize", "{\"protocolVersion\":\"2099-01-01\"}")
+    )
+    assert error_code(old_version) == -32602
+    let numeric_version = check(
+        host, pol, ctx, cfg,
+        rpc_request("initialize", "{\"protocolVersion\":1}")
+    )
+    assert error_code(numeric_version) == -32602
+    let init_authority = check(
+        host, pol, ctx, cfg,
+        rpc_request("initialize", "{\"protocolVersion\":\"${PROTOCOL_VERSION}\",\"organization\":\"south\"}")
+    )
+    assert error_code(init_authority) == -32602
+    let missing_key = check(
+        host, pol, ctx, cfg,
+        call_request("probe_get", "{}")
+    )
+    assert error_code(missing_key) == -32602
+    let duplicate_arg = check(
+        host, pol, ctx, cfg,
+        call_request("probe_get", "{\"key\":\"K1\",\"key\":\"K2\"}")
+    )
+    assert error_code(duplicate_arg) == -32602
+    let write_arg = check(
+        host, pol, ctx, cfg, call_request("probe_get", "{\"key\":\"K1\",\"write\":true}")
+    )
+    assert error_code(write_arg) == -32602
+}
+
+test "request response and metadata bounds are enforced per client" {
+    let a = binding("a-plugin", "a_get", "probe:read", probe_lookup)
+    let b = binding("b-plugin", "b_get", "probe:read", probe_lookup)
+    let c = binding("c-plugin", "c_get", "probe:read", probe_lookup)
+    let d = binding("d-plugin", "d_get", "probe:read", probe_lookup)
+    let e = binding("e-plugin", "e_get", "probe:read", probe_lookup)
+    let big = binding("big-plugin", "big_get", "probe:read", big_lookup)
+    let host = host_of([a.clone(), b.clone(), c.clone(), d.clone(), e.clone(), big.clone()])
+    let pol = policy("north", [
+        "a-plugin", "b-plugin", "c-plugin", "d-plugin", "e-plugin", "big-plugin"
+    ])
+    let cfg = default_config()
+    cfg.max_request_bytes = 512
+    cfg.max_response_bytes = 512
+    cfg.max_metadata_bytes = 4096
+    let ctx = base_context()
+
+    let huge_key = std.text.repeat("k", 600)
+    let huge_req = call_request("a_get", "{\"key\":\"${huge_key}\"}")
+    let over_request = check(host, pol, ctx, cfg, huge_req)
+    assert error_code(over_request) == -32600
+    assert std.json.encode(over_request).len() <= 512
+    assert !std.json.encode(over_request).contains(huge_key)
+
+    let long_key = std.text.repeat("k", 129)
+    let key_req = call_request("a_get", "{\"key\":\"${long_key}\"}")
+    let over_key = check(host, pol, ctx, cfg, key_req)
+    assert error_code(over_key) == -32602
+
+    let big_resp = check(
+        host, pol, ctx, cfg,
+        call_request("big_get", "{\"key\":\"K1\"}")
+    )
+    assert error_code(big_resp) == -32603
+    assert std.json.encode(big_resp).len() <= 512
+
+    let small_s = session_with("north", "alice", 1, 1, ["probe:read"])
+    let small_ctx = context_from_session(small_s, "client-small", .None, 1000)
+    let .Some(small) = small_ctx else {
+        assert false
+        return
+    }
+    let large_s = session_with("north", "alice", 1, 1, ["probe:read"])
+    let large_ctx = context_from_session(large_s, "client-large", .None, 4000)
+    let .Some(large) = large_ctx else {
+        assert false
+        return
+    }
+    let meta_cfg = default_config()
+    meta_cfg.max_metadata_bytes = 4096
+    let small_list = check(host, pol, small, meta_cfg, list_request("{}"))
+    let large_list = check(host, pol, large, meta_cfg, list_request("{}"))
+    let small_names = tool_names(small_list)
+    let large_names = tool_names(large_list)
+    assert small_names.len() >= 1
+    assert small_names.len() < large_names.len()
+    assert t_u64(list_meta(small_list), "metadataBytes") <= 1000
+    assert t_u64(list_meta(large_list), "metadataBytes") <= 4000
+    assert large_names.len() <= 6
+
+    let capped = default_config()
+    capped.max_tools = 2
+    let capped_list = check(host, pol, ctx, capped, list_request("{}"))
+    assert tool_names(capped_list).len() == 2
+    assert t_str(result_of(capped_list), "nextCursor") == ""
+
+    let no_budget_s = session_with("north", "alice", 1, 1, ["probe:read"])
+    let no_budget = context_from_session(no_budget_s, "client-zero", .None, 0)
+    assert no_budget.is_none()
+
+    let invalid_cfg = default_config()
+    invalid_cfg.max_request_bytes = 0
+    let invalid = parse_json(handle(host, pol, ctx, invalid_cfg, "{}"))
+    assert error_code(invalid) == -32603
+    assert error_message(invalid) == "Unavailable"
+}
+
+test "no write method or write argument can invoke a handler" {
+    let probe = binding("probe-a", "probe_get", "probe:read", sentinel_lookup)
+    let host = host_of([probe])
+    let pol = policy("north", ["probe-a"])
+    let ctx = base_context()
+    let cfg = default_config()
+
+    for method in ["tools/update", "tools/create", "assets/write", "resources/write", "prompts/submit"] {
+        let resp = check(host, pol, ctx, cfg, rpc_request(method, "{}"))
+        assert error_code(resp) == -32601
+    }
+    for args in ["{\"key\":\"K1\",\"value\":\"changed\"}", "{\"key\":\"K1\",\"delete\":true}"] {
+        let resp = check(host, pol, ctx, cfg, call_request("probe_get", args))
+        assert error_code(resp) == -32602
+        assert !std.json.encode(resp).contains("HANDLER-SENTINEL-EXECUTED")
+    }
+    let listed = check(host, pol, ctx, cfg, list_request("{}"))
+    let listed_text = std.json.encode(listed.clone())
+    assert listed_text.contains("\"readOnlyHint\":true")
+    assert listed_text.contains("\"destructiveHint\":false")
+    assert tool_names(listed) == ["probe_get"]
+}
+
+test "invalid context or trace is unavailable without handler execution" {
+    let trapped = binding("trap-b", "trap_get", "probe:read", trap_lookup)
+    let host = host_of([trapped])
+    let pol = policy("north", ["trap-b"])
+    let cfg = default_config()
+    let base = base_context()
+    base.traceparent = .Some("not-a-traceparent")
+    let resp = check(
+        host, pol, base, cfg,
+        call_request("trap_get", "{\"key\":\"K1\"}")
+    )
+    assert error_code(resp) == -32001
+    assert error_message(resp) == "Unavailable"
+
+    let no_trace = context_from_session(
+        north_session(), "client-a", .Some("not-a-traceparent"), 4096
+    )
+    assert no_trace.is_none()
+    let invalid_client = context_from_session(
+        north_session(), "Bad Client", .None, 4096
+    )
+    assert invalid_client.is_none()
+}
