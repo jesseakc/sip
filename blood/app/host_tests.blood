@@ -6,17 +6,6 @@ priv fn loaded(binding: sdk.Binding) -> kernel.Installation {
     }
 }
 
-priv fn fixture(org: str) -> kernel.Session {
-    kernel.Session {
-        organization: org.clone(), actor: "demo", active: true, epoch: 1, current_epoch: 1,
-        permissions: ["asset:read", "work_order:read"]
-    }
-}
-
-priv fn policy(org: str) -> kernel.Policy {
-    kernel.Policy { organization: org.clone(), enabled: ["sip-assets", "sip-work-orders"] }
-}
-
 priv fn both() -> kernel.Host {
     kernel.Host {
         installed: [loaded(orders.binding()), loaded(assets.binding())],

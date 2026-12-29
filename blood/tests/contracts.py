@@ -1396,50 +1396,50 @@ class Contracts(unittest.TestCase):
             def listing(org="north", binary=BIN):
                 return json.loads(run_bin(binary, "list", org, env=env).stdout)
 
-            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get", "sip_work_orders_get"])
             self.assertEqual(json.loads(run("health", env=env).stdout)["status"], "healthy")
 
             # Incompatible upgrade is rejected and leaves selections unchanged.
             bad_upgrade = lifecycle("upgrade", "sip-work-orders", "9.9.9", rc=1)
             self.assertEqual(bad_upgrade["ok"], False)
             self.assertEqual(bad_upgrade["code"], "incompatible_version")
-            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get", "sip_work_orders_get"])
 
             # Durable tenant opt-out survives a fresh process.
             reply = lifecycle("tenant-disable", "north", "sip-work-orders")
             self.assertTrue(reply["ok"])
-            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get"])
             refused = run("get", "north", "sip_work_orders_get", "W1", env=env, rc=1)
             self.assertEqual(refused.stdout, "")
             check_event(parse_stderr(refused), EVENTS["events"]["public_refusal"])
             health = json.loads(run("health", env=env).stdout)
             self.assertEqual(health["state"], "loaded")
-            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get"])
 
             # Rollback restores the last compatible selection snapshot.
             rollback = lifecycle("rollback")
             self.assertTrue(rollback["ok"])
-            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get", "sip_work_orders_get"])
 
             # Grant revocation and restoration take effect across restarts.
             self.assertTrue(lifecycle("revoke", "north", "work_order:read")["ok"])
-            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get"])
             run("get", "north", "sip_work_orders_get", "W1", env=env, rc=1)
-            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get"])
             self.assertTrue(lifecycle("grant", "north", "work_order:read")["ok"])
-            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get", "sip_work_orders_get"])
 
             # Installation-level disable/enable hides and restores without data loss.
             self.assertTrue(lifecycle("disable", "sip-work-orders")["ok"])
-            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get"])
             self.assertTrue(lifecycle("enable", "sip-work-orders")["ok"])
-            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get", "sip_work_orders_get"])
 
             # Removing a dependency in use is refused with no state mutation.
             in_use = lifecycle("remove", "sip-assets", "preserve", rc=1)
             self.assertFalse(in_use["ok"])
             self.assertEqual(in_use["code"], "dependency_in_use")
-            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get", "sip_work_orders_get"])
 
             # Removal requires an explicit data decision; preserved data is
             # recorded and the capability disappears for all tenants.
@@ -1451,18 +1451,18 @@ class Contracts(unittest.TestCase):
             self.assertEqual(state["current"]["retired"],
                              [{"id": "sip-work-orders", "version": "0.1.0",
                                "data_preserved": True}])
-            self.assertEqual(listing(), ["sip_assets_get"])
-            self.assertEqual(listing("south"), ["sip_assets_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get"])
+            self.assertEqual(listing("south"), ["sip_assets_get", "sip_locations_get", "sip_parts_get"])
             run("get", "north", "sip_work_orders_get", "W1", env=env, rc=1)
 
             # Reinstall requires enable + tenant selection before serving again.
             self.assertTrue(lifecycle("install", "sip-work-orders")["ok"])
-            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get"])
             self.assertTrue(lifecycle("enable", "sip-work-orders")["ok"])
-            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get"])
             self.assertTrue(lifecycle("tenant-enable", "north", "sip-work-orders")["ok"])
-            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
-            self.assertEqual(listing("south"), ["sip_assets_get"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_locations_get", "sip_parts_get", "sip_work_orders_get"])
+            self.assertEqual(listing("south"), ["sip_assets_get", "sip_locations_get", "sip_parts_get"])
 
             # An explicit purge records the data-removal decision.
             self.assertTrue(lifecycle("remove", "sip-work-orders", "purge")["ok"])

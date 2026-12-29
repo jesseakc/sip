@@ -349,6 +349,23 @@ priv fn print_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } 
     std.sys.Stdio.write_out("$line\n")?
 }
 
+priv fn incoming_parent() -> Option<std.log.SpanContext> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("TRACEPARENT") ?? ""
+    sdk.parse_traceparent(raw)
+}
+
+priv fn trace_context() -> Option<std.log.SpanContext> needs { std.sys.Random, std.sys.Env } {
+    if (std.sys.Env.var("SIP_DEMO_TRACE") ?? "") == "failed" { return .None }
+    let bytes = std.sys.Random.bytes(24) ?? []
+    sdk.child_context(incoming_parent(), bytes)
+}
+
+priv fn emit_event(encoded: str) needs { std.sys.Stdio } {
+    if kernel.validate(encoded) {
+        std.sys.Stdio.eprintln(encoded)
+    }
+}
+
 priv fn env_ms(name: str, fallback: u64) -> Option<u64> needs { std.sys.Env } {
     let raw = (std.sys.Env.var(name) ?? "").trim()
     if raw.is_empty() { return .Some(fallback * 1000000) }

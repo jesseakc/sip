@@ -2,12 +2,16 @@
   "schema_version": 1,
   "enabled_plugins": [
     "sip-assets",
+    "sip-locations",
+    "sip-parts",
     "sip-work-orders"
   ],
   "tenants": {
     "north": {
       "capabilities": [
         "sip_assets_get",
+        "sip_locations_get",
+        "sip_parts_get",
         "sip_work_orders_get"
       ],
       "asset": {
@@ -23,6 +27,8 @@
     "south": {
       "capabilities": [
         "sip_assets_get",
+        "sip_locations_get",
+        "sip_parts_get",
         "sip_work_orders_get"
       ],
       "asset": {
@@ -39,7 +45,8 @@
   "sessions": {
     "denied": [],
     "partial": [
-      "sip_assets_get"
+      "sip_assets_get",
+      "sip_locations_get"
     ],
     "stale": [],
     "inactive": [],

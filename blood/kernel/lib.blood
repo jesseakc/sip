@@ -301,6 +301,8 @@ pub fn health(host: Host) -> HealthReport {
         providers,
         plugins
     }
+}
+
 // Explicit direct-call entry point for adapters that already know a capability
 // name without discovery. It deliberately repeats the same policy, dependency
 // and session checks as dispatch; no transport gets a shortcut.
