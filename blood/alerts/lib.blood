@@ -1,0 +1,1147 @@
+namespace alerts
+
+// OBS-009 optional anomaly detection, alert grouping/deduplication and
+// replaceable SIEM/notification export. This package is a replaceable provider
+// library, outside SIPcore and disabled by default. The host owns event
+// validation, redaction and opaque tenant references; alerting never performs
+// network I/O, never blocks ordinary reads and never executes remediation.
+
+@derive(Copy, Eq)
+pub enum Retention { DropNewest, DropOldest }
+
+@derive(Copy, Eq)
+pub enum AdapterKind { Siem, Notification }
+
+@derive(Eq)
+pub struct Config {
+    pub enabled: bool
+    pub denied_threshold: u64
+    pub failure_threshold: u64
+    pub slow_threshold_ns: u64
+    pub rule_window_ns: u64
+    pub dedup_cooldown_ns: u64
+    pub max_event_bytes: u64
+    pub max_alert_bytes: u64
+    pub max_alerts: u64
+    pub max_alerts_per_tenant: u64
+    pub max_tenants: u64
+    pub retention: Retention
+    pub max_batch: u64
+    pub max_attempts: u64
+    pub backoff_ns: u64
+    pub max_backoff_ns: u64
+    pub flush_deadline_ns: u64
+}
+
+// Alerting is disabled by default and must be explicitly selected.
+pub fn default_config() -> Config {
+    Config {
+        enabled: false,
+        denied_threshold: 3,
+        failure_threshold: 3,
+        slow_threshold_ns: 500000000,
+        rule_window_ns: 60000000000,
+        dedup_cooldown_ns: 120000000000,
+        max_event_bytes: 2048,
+        max_alert_bytes: 1024,
+        max_alerts: 64,
+        max_alerts_per_tenant: 16,
+        max_tenants: 16,
+        retention: .DropNewest,
+        max_batch: 8,
+        max_attempts: 3,
+        backoff_ns: 100000000,
+        max_backoff_ns: 1000000000,
+        flush_deadline_ns: 5000000000
+    }
+}
+
+pub fn config_valid(config: Config) -> bool {
+    if config.denied_threshold == 0 || config.failure_threshold == 0 ||
+        config.slow_threshold_ns == 0 { return false }
+    if config.rule_window_ns == 0 ||
+        config.rule_window_ns > std.i64.MAX.to_u64() { return false }
+    if config.dedup_cooldown_ns == 0 ||
+        config.dedup_cooldown_ns > std.i64.MAX.to_u64() { return false }
+    if config.max_event_bytes == 0 || config.max_alert_bytes == 0 { return false }
+    if config.max_alerts == 0 || config.max_alerts_per_tenant == 0 ||
+        config.max_alerts_per_tenant > config.max_alerts { return false }
+    if config.max_tenants == 0 { return false }
+    if config.max_batch == 0 || config.max_batch > config.max_alerts { return false }
+    if config.max_attempts == 0 { return false }
+    if config.backoff_ns > config.max_backoff_ns { return false }
+    if config.flush_deadline_ns == 0 { return false }
+    true
+}
+
+// Stable, allowlisted alert codes and deterministic identifiers.
+pub fn code_denied_burst() -> str { "alert.denied_burst" }
+pub fn code_failure_burst() -> str { "alert.failure_burst" }
+pub fn code_slow_lookup() -> str { "alert.slow_lookup" }
+
+pub fn alert_codes() -> Vec<str> {
+    [code_denied_burst(), code_failure_burst(), code_slow_lookup()]
+}
+
+pub fn valid_alert_code(code: str) -> bool {
+    match code {
+        "alert.denied_burst" => true,
+        "alert.failure_burst" => true,
+        "alert.slow_lookup" => true,
+        _ => false
+    }
+}
+
+pub fn alert_severity(code: str) -> str {
+    match code {
+        "alert.denied_burst" => "warning",
+        "alert.failure_burst" => "critical",
+        "alert.slow_lookup" => "warning",
+        _ => ""
+    }
+}
+
+// Group identifier: one stable ID per tenant and rule code. Repeated triggers
+// group under this ID; cooldown suppresses duplicate notifications.
+pub fn alert_id(tenant_ref: u64, code: str) -> str {
+    "alert:$tenant_ref:$code"
+}
+
+@derive(Eq, std.Json)
+pub struct Alert {
+    pub schema_version: u64
+    pub alert_id: str
+    pub tenant_ref: u64
+    pub code: str
+    pub severity: str
+    pub count: u64
+    pub observed_at: str
+    pub traceparent: Option<str>
+}
+
+pub fn valid_observed_at(s: str) -> bool {
+    if !s.ends_with("Z") { return false }
+    let parsed = try std.time.parse_rfc3339(s)
+    let .Ok(t) = parsed else { return false }
+    std.time.format_rfc3339(t) == s
+}
+
+pub fn alert_valid(alert: Alert) -> bool {
+    if alert.schema_version != 1 || alert.tenant_ref == 0 || alert.count == 0 {
+        return false
+    }
+    if !valid_alert_code(alert.code) || alert.severity != alert_severity(alert.code) {
+        return false
+    }
+    if alert.alert_id != alert_id(alert.tenant_ref, alert.code) { return false }
+    if !valid_observed_at(alert.observed_at) { return false }
+    match alert.traceparent {
+        .Some(value) => sdk.validate_traceparent(value),
+        .None => true
+    }
+}
+
+priv fn alert_field_allowed(name: str) -> bool {
+    match name {
+        "schema_version" => true,
+        "alert_id" => true,
+        "tenant_ref" => true,
+        "code" => true,
+        "severity" => true,
+        "count" => true,
+        "observed_at" => true,
+        "traceparent" => true,
+        _ => false
+    }
+}
+
+priv fn alert_string_field(value: std.json.Cursor) -> Option<str> {
+    let decoded = try value.as_str()
+    let .Ok(text) = decoded else { return .None }
+    .Some(text)
+}
+
+priv fn alert_u64_field(value: std.json.Cursor) -> Option<u64> {
+    let decoded = try value.as_u64()
+    let .Ok(number) = decoded else { return .None }
+    .Some(number)
+}
+
+priv fn alert_field_valid(name: str, value: std.json.Cursor) -> bool {
+    match name {
+        "schema_version" => match alert_u64_field(value) {
+            .Some(v) => v == 1,
+            .None => false
+        },
+        "alert_id" => match alert_string_field(value) {
+            .Some(text) => !text.is_empty(),
+            .None => false
+        },
+        "tenant_ref" => match alert_u64_field(value) {
+            .Some(v) => v > 0,
+            .None => false
+        },
+        "code" => match alert_string_field(value) {
+            .Some(text) => valid_alert_code(text),
+            .None => false
+        },
+        "severity" => match alert_string_field(value) {
+            .Some(text) => match text {
+                "warning" => true,
+                "critical" => true,
+                _ => false
+            },
+            .None => false
+        },
+        "count" => match alert_u64_field(value) {
+            .Some(v) => v > 0,
+            .None => false
+        },
+        "observed_at" => match alert_string_field(value) {
+            .Some(text) => valid_observed_at(text),
+            .None => false
+        },
+        "traceparent" => {
+            let peeked = try value.kind()
+            let .Ok(kind) = peeked else { return false }
+            match kind {
+                .Null => {
+                    let decoded = try value.as_null()
+                    let .Ok(()) = decoded else { return false }
+                    true
+                }
+                .Str => match alert_string_field(value) {
+                    .Some(text) => sdk.validate_traceparent(text),
+                    .None => false
+                },
+                _ => false
+            }
+        },
+        _ => false
+    }
+}
+
+// Strict allowlist validation for serialized alerts. Unknown, duplicate,
+// missing, malformed, wrong-type and trailing data are rejected.
+pub fn validate_alert(encoded: str) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let names: Vec<str> = []
+    loop {
+        let next = try c.next_field()
+        let .Ok(item) = next else { return false }
+        let .Some(field) = item else { break }
+        let key = try field.key_str()
+        let .Ok(name) = key else { return false }
+        if !alert_field_allowed(name) || names.contains(name) { return false }
+        if !alert_field_valid(name, field.value) { return false }
+        names.push(name)
+    }
+    if !std.json.Cursor.at_end(c) { return false }
+    if names.len() != 8 { return false }
+    let required: Vec<str> = [
+        "schema_version", "alert_id", "tenant_ref", "code", "severity",
+        "count", "observed_at", "traceparent"
+    ]
+    for name in required {
+        if !names.contains(name) { return false }
+    }
+    let decoded = try std.json.decode<Alert>(encoded)
+    let .Ok(alert) = decoded else { return false }
+    alert_valid(alert)
+}
+
+@derive(Eq)
+pub struct ExportAuthorization {
+    pub destination: str
+    pub tenant_ref: u64
+    pub kind: AdapterKind
+    pub granted: bool
+}
+
+@derive(Copy, Eq)
+pub enum AdapterOutcome { Delivered, Partial { accepted: u64 }, Disconnected }
+
+// Replaceable SIEM or notification adapter boundary. Deployments supply their
+// own implementation; tests use synthetic adapters and no network is shipped.
+pub struct Adapter {
+    pub name: str
+    pub destination: str
+    pub kind: AdapterKind
+    pub deliver: fn(Vec<str>, u64) -> AdapterOutcome
+}
+
+@derive(Copy, Eq)
+pub enum SyntheticMode { Connected, Disconnected, PartialOnce, RecoverOnThird }
+
+priv fn deliver_connected(_alerts: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    .Delivered
+}
+
+priv fn deliver_disconnected(_alerts: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    .Disconnected
+}
+
+priv fn deliver_partial(alert_batch: Vec<str>, attempt: u64) -> AdapterOutcome {
+    if attempt == 1 && !alert_batch.is_empty() {
+        .Partial { accepted: alert_batch.len() / 2 }
+    } else {
+        .Delivered
+    }
+}
+
+priv fn deliver_recovering(alert_batch: Vec<str>, attempt: u64) -> AdapterOutcome {
+    if attempt < 3 && !alert_batch.is_empty() {
+        .Disconnected
+    } else {
+        .Delivered
+    }
+}
+
+pub fn synthetic_adapter(mode: SyntheticMode, kind: AdapterKind, destination: str) -> Adapter {
+    let base = match mode {
+        .Connected => "synthetic-connected",
+        .Disconnected => "synthetic-disconnected",
+        .PartialOnce => "synthetic-partial",
+        .RecoverOnThird => "synthetic-recovering"
+    }
+    let name = match kind {
+        .Siem => "${base}-siem",
+        .Notification => "${base}-notification"
+    }
+    let deliver: fn(Vec<str>, u64) -> AdapterOutcome = match mode {
+        .Connected => deliver_connected,
+        .Disconnected => deliver_disconnected,
+        .PartialOnce => deliver_partial,
+        .RecoverOnThird => deliver_recovering
+    }
+    Adapter { name, destination: destination.clone(), kind, deliver }
+}
+
+priv fn authorized(auth: ExportAuthorization, adapter: Adapter) -> bool {
+    auth.granted && auth.tenant_ref > 0 &&
+        auth.destination == adapter.destination &&
+        !auth.destination.trim().is_empty() &&
+        auth.kind == adapter.kind
+}
+
+@derive(Copy, Eq)
+pub enum EvalStatus { Disabled, Invalid, Oversized, DroppedOverflow, Evaluated }
+
+@derive(Copy, Eq)
+pub struct EvalResult {
+    pub status: EvalStatus
+    pub triggers: u64
+    pub generated: u64
+    pub deduplicated: u64
+    pub dropped: u64
+}
+
+priv struct Entry {
+    tenant_ref: u64
+    encoded: str
+    bytes: u64
+}
+
+priv struct GroupState {
+    code: str
+    has_emitted: bool
+    last_emitted_ns: i64
+    pending: u64
+    total: u64
+    emitted: u64
+    suppressed: u64
+}
+
+priv struct TenantState {
+    tenant_ref: u64
+    events_seen: u64
+    rule_triggers: u64
+    alerts_generated: u64
+    alerts_accepted: u64
+    alerts_deduplicated: u64
+    alerts_dropped_quota: u64
+    alerts_dropped_overflow: u64
+    alerts_dropped_oversized: u64
+    alerts_evicted: u64
+    queued_alerts: u64
+    queued_bytes: u64
+    delivered: u64
+    delivery_failures: u64
+    dropped_delivery: u64
+    attempts: u64
+    retry_remaining: u64
+    retry_after_ns: u64
+    denied_has_bucket: bool
+    denied_bucket: i64
+    denied_count: u64
+    failure_has_bucket: bool
+    failure_bucket: i64
+    failure_count: u64
+    groups: Vec<GroupState>
+}
+
+priv fn new_tenant(tenant_ref: u64) -> TenantState {
+    TenantState {
+        tenant_ref, events_seen: 0, rule_triggers: 0,
+        alerts_generated: 0, alerts_accepted: 0, alerts_deduplicated: 0,
+        alerts_dropped_quota: 0, alerts_dropped_overflow: 0,
+        alerts_dropped_oversized: 0, alerts_evicted: 0,
+        queued_alerts: 0, queued_bytes: 0, delivered: 0,
+        delivery_failures: 0, dropped_delivery: 0,
+        attempts: 0, retry_remaining: 0, retry_after_ns: 0,
+        denied_has_bucket: false, denied_bucket: 0, denied_count: 0,
+        failure_has_bucket: false, failure_bucket: 0, failure_count: 0,
+        groups: []
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FlushStatus { Disabled, Unauthorized, Idle, Delivered, Partial, Disconnected, Backoff, DroppedDelivery }
+
+@derive(Copy, Eq)
+pub struct FlushResult {
+    pub status: FlushStatus
+    pub delivered: u64
+    pub dropped: u64
+    pub remaining: u64
+}
+
+@derive(Eq, std.Json)
+pub struct Stats {
+    pub enabled: bool
+    pub events_seen: u64
+    pub events_valid: u64
+    pub events_invalid: u64
+    pub events_oversized: u64
+    pub events_disabled: u64
+    pub events_dropped_overflow: u64
+    pub rule_triggers: u64
+    pub alerts_generated: u64
+    pub alerts_accepted: u64
+    pub alerts_deduplicated: u64
+    pub alerts_dropped_quota: u64
+    pub alerts_dropped_overflow: u64
+    pub alerts_dropped_oversized: u64
+    pub alerts_evicted: u64
+    pub queued_alerts: u64
+    pub queued_bytes: u64
+    pub delivered: u64
+    pub delivery_failures: u64
+    pub dropped_delivery: u64
+    pub groups: u64
+    pub tenants: u64
+}
+
+@derive(Eq, std.Json)
+pub struct TenantStats {
+    pub tenant_ref: u64
+    pub events_seen: u64
+    pub rule_triggers: u64
+    pub alerts_generated: u64
+    pub alerts_accepted: u64
+    pub alerts_deduplicated: u64
+    pub alerts_dropped_quota: u64
+    pub alerts_dropped_overflow: u64
+    pub alerts_dropped_oversized: u64
+    pub alerts_evicted: u64
+    pub queued_alerts: u64
+    pub queued_bytes: u64
+    pub delivered: u64
+    pub delivery_failures: u64
+    pub dropped_delivery: u64
+    pub groups: u64
+}
+
+@derive(Eq, std.Json)
+pub struct AdapterHealth {
+    pub status: str
+    pub attempts: u64
+    pub successes: u64
+    pub consecutive_failures: u64
+    pub retry_pending: bool
+    pub dropped_delivery: u64
+}
+
+@derive(Eq, std.Json)
+pub struct ShutdownResult {
+    pub status: str
+    pub delivered: u64
+    pub dropped: u64
+    pub remaining_alerts: u64
+    pub remaining_bytes: u64
+    pub deadline_exceeded: bool
+}
+
+pub struct Alerts {
+    config: Config
+    entries: Vec<Entry>
+    tenants: Vec<TenantState>
+    total_bytes: u64
+    events_disabled: u64
+    events_seen: u64
+    events_valid: u64
+    events_invalid: u64
+    events_oversized: u64
+    events_dropped_overflow: u64
+    rule_triggers: u64
+    alerts_generated: u64
+    alerts_accepted: u64
+    alerts_deduplicated: u64
+    alerts_dropped_quota: u64
+    alerts_dropped_overflow: u64
+    alerts_dropped_oversized: u64
+    alerts_evicted: u64
+    delivered: u64
+    delivery_failures: u64
+    dropped_delivery: u64
+    adapter_attempts: u64
+    adapter_successes: u64
+    consecutive_failures: u64
+    retry_after_ns: u64
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn backoff_for(config: Config, attempt: u64) -> u64 {
+    if config.backoff_ns == 0 { return 0 }
+    let shift = if attempt <= 1 { 0 } else { attempt - 1 }
+    if shift >= 64 { return config.max_backoff_ns }
+    let factor: u64 = 1 << shift
+    if config.backoff_ns > config.max_backoff_ns / factor { return config.max_backoff_ns }
+    let value = config.backoff_ns * factor
+    if value > config.max_backoff_ns { config.max_backoff_ns } else { value }
+}
+
+priv fn tenant_index(a: Alerts, tenant_ref: u64) -> Option<u64> {
+    for i in 0..a.tenants.len() {
+        if a.tenants[i].tenant_ref == tenant_ref { return .Some(i) }
+    }
+    .None
+}
+
+priv fn group_index(groups: Vec<GroupState>, code: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].code == code { return .Some(i) }
+    }
+    .None
+}
+
+priv fn group_count(a: Alerts) -> u64 {
+    let count: u64 = 0
+    for t in a.tenants { count += t.groups.len() }
+    count
+}
+
+priv fn reset_retry(mut a: Alerts, ti: u64) {
+    a.tenants[ti].attempts = 0
+    a.tenants[ti].retry_remaining = 0
+    a.tenants[ti].retry_after_ns = 0
+}
+
+priv fn remove_entry_at(mut a: Alerts, index: u64) -> Option<Entry> {
+    let result = try a.entries.remove(index)
+    let .Ok(entry) = result else { return .None }
+    a.total_bytes -= entry.bytes
+    let .Some(ti) = tenant_index(a, entry.tenant_ref) else { return .Some(entry) }
+    a.tenants[ti].queued_alerts -= 1
+    a.tenants[ti].queued_bytes -= entry.bytes
+    .Some(entry)
+}
+
+priv fn evict_oldest_for_tenant(mut a: Alerts, ti: u64) -> bool {
+    let tenant_ref = a.tenants[ti].tenant_ref
+    let found: Vec<u64> = []
+    for i in 0..a.entries.len() {
+        if a.entries[i].tenant_ref == tenant_ref {
+            found.push(i)
+            break
+        }
+    }
+    if found.is_empty() { return false }
+    let .Some(entry) = remove_entry_at(mut a, found[0]) else { return false }
+    let _ = entry
+    a.tenants[ti].alerts_evicted += 1
+    a.alerts_evicted += 1
+    true
+}
+
+priv fn evict_oldest_global(mut a: Alerts) -> bool {
+    if a.entries.is_empty() { return false }
+    let .Some(entry) = remove_entry_at(mut a, 0) else { return false }
+    let _ = entry
+    let .Some(ti) = tenant_index(a, entry.tenant_ref) else { return false }
+    a.tenants[ti].alerts_evicted += 1
+    a.alerts_evicted += 1
+    true
+}
+
+priv fn remove_oldest_for_tenant(mut a: Alerts, tenant_ref: u64, count: u64) -> u64 {
+    loop (removed: u64 = 0) {
+        if removed >= count { break removed }
+        let found: Vec<u64> = []
+        for i in 0..a.entries.len() {
+            if a.entries[i].tenant_ref == tenant_ref {
+                found.push(i)
+                break
+            }
+        }
+        if found.is_empty() { break removed }
+        let .Some(entry) = remove_entry_at(mut a, found[0]) else { break removed }
+        let _ = entry
+        continue(removed + 1)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum EnqueueOutcome { Accepted, DroppedQuota, DroppedOverflow }
+
+priv fn enqueue_alert(mut a: Alerts, ti: u64, encoded: str, bytes: u64) -> EnqueueOutcome {
+    while a.tenants[ti].queued_alerts >= a.config.max_alerts_per_tenant {
+        match a.config.retention {
+            .DropNewest => {
+                a.tenants[ti].alerts_dropped_quota += 1
+                a.alerts_dropped_quota += 1
+                return .DroppedQuota
+            }
+            .DropOldest => {
+                if !evict_oldest_for_tenant(mut a, ti) {
+                    a.tenants[ti].alerts_dropped_quota += 1
+                    a.alerts_dropped_quota += 1
+                    return .DroppedQuota
+                }
+            }
+        }
+    }
+    while a.entries.len() >= a.config.max_alerts {
+        match a.config.retention {
+            .DropNewest => {
+                a.tenants[ti].alerts_dropped_overflow += 1
+                a.alerts_dropped_overflow += 1
+                return .DroppedOverflow
+            }
+            .DropOldest => {
+                if !evict_oldest_global(mut a) {
+                    a.tenants[ti].alerts_dropped_overflow += 1
+                    a.alerts_dropped_overflow += 1
+                    return .DroppedOverflow
+                }
+            }
+        }
+    }
+    a.entries.push(Entry { tenant_ref: a.tenants[ti].tenant_ref, encoded: encoded.clone(), bytes })
+    a.total_bytes += bytes
+    a.tenants[ti].queued_alerts += 1
+    a.tenants[ti].queued_bytes += bytes
+    a.tenants[ti].alerts_accepted += 1
+    a.alerts_accepted += 1
+    .Accepted
+}
+
+@derive(Copy, Eq)
+priv struct TriggerOutcome {
+    generated: bool
+    deduplicated: bool
+    dropped: u64
+}
+
+priv fn trigger(
+    mut a: Alerts,
+    ti: u64,
+    code: str,
+    observed: std.time.Timestamp,
+    observed_text: str,
+    traceparent: Option<str>
+) -> TriggerOutcome {
+    a.rule_triggers += 1
+    a.tenants[ti].rule_triggers += 1
+    let gi = match group_index(a.tenants[ti].groups, code) {
+        .Some(index) => {
+            a.tenants[ti].groups[index].total += 1
+            a.tenants[ti].groups[index].pending += 1
+            index
+        }
+        .None => {
+            a.tenants[ti].groups.push(GroupState {
+                code: code.clone(), has_emitted: false, last_emitted_ns: 0,
+                pending: 1, total: 1, emitted: 0, suppressed: 0
+            })
+            a.tenants[ti].groups.len() - 1
+        }
+    }
+    let due = if !a.tenants[ti].groups[gi].has_emitted {
+        true
+    } else if observed.ns < a.tenants[ti].groups[gi].last_emitted_ns {
+        false
+    } else {
+        kernel.offset_abs_ns(a.tenants[ti].groups[gi].last_emitted_ns, observed.ns)
+            >= a.config.dedup_cooldown_ns
+    }
+    if !due {
+        a.tenants[ti].groups[gi].suppressed += 1
+        a.alerts_deduplicated += 1
+        a.tenants[ti].alerts_deduplicated += 1
+        return TriggerOutcome { generated: false, deduplicated: true, dropped: 0 }
+    }
+    let count = a.tenants[ti].groups[gi].pending
+    a.tenants[ti].groups[gi].pending = 0
+    a.tenants[ti].groups[gi].emitted += 1
+    a.tenants[ti].groups[gi].has_emitted = true
+    a.tenants[ti].groups[gi].last_emitted_ns = observed.ns
+    a.alerts_generated += 1
+    a.tenants[ti].alerts_generated += 1
+    let alert = Alert {
+        schema_version: 1,
+        alert_id: alert_id(a.tenants[ti].tenant_ref, code),
+        tenant_ref: a.tenants[ti].tenant_ref,
+        code: code.clone(),
+        severity: alert_severity(code).clone(),
+        count,
+        observed_at: observed_text.clone(),
+        traceparent: traceparent.clone()
+    }
+    let encoded = std.json.encode(alert)
+    let bytes = encoded.len()
+    if bytes > a.config.max_alert_bytes || !validate_alert(encoded) {
+        a.alerts_dropped_oversized += 1
+        a.tenants[ti].alerts_dropped_oversized += 1
+        return TriggerOutcome { generated: true, deduplicated: false, dropped: 1 }
+    }
+    let outcome = enqueue_alert(mut a, ti, encoded, bytes)
+    match outcome {
+        .Accepted => TriggerOutcome { generated: true, deduplicated: false, dropped: 0 },
+        _ => TriggerOutcome { generated: true, deduplicated: false, dropped: 1 }
+    }
+}
+
+pub fn Alerts.new(config: Config) -> Option<Alerts> {
+    if !config_valid(config) { return .None }
+    .Some(Alerts {
+        config: config.clone(),
+        entries: [],
+        tenants: [],
+        total_bytes: 0,
+        events_disabled: 0,
+        events_seen: 0,
+        events_valid: 0,
+        events_invalid: 0,
+        events_oversized: 0,
+        events_dropped_overflow: 0,
+        rule_triggers: 0,
+        alerts_generated: 0,
+        alerts_accepted: 0,
+        alerts_deduplicated: 0,
+        alerts_dropped_quota: 0,
+        alerts_dropped_overflow: 0,
+        alerts_dropped_oversized: 0,
+        alerts_evicted: 0,
+        delivered: 0,
+        delivery_failures: 0,
+        dropped_delivery: 0,
+        adapter_attempts: 0,
+        adapter_successes: 0,
+        consecutive_failures: 0,
+        retry_after_ns: 0
+    })
+}
+
+// Evaluate one host-validated operational event against deterministic bounded
+// rules. Disabled mode does no validation or state work. Invalid, oversized,
+// marker-bearing or overflowed events never affect rules, groups or queues.
+pub fn Alerts.evaluate(mut a: Alerts, encoded: str) -> EvalResult {
+    if !a.config.enabled {
+        a.events_disabled += 1
+        return EvalResult {
+            status: .Disabled, triggers: 0, generated: 0, deduplicated: 0, dropped: 0
+        }
+    }
+    a.events_seen += 1
+    let bytes = encoded.len()
+    if bytes > a.config.max_event_bytes {
+        a.events_oversized += 1
+        return EvalResult {
+            status: .Oversized, triggers: 0, generated: 0, deduplicated: 0, dropped: 0
+        }
+    }
+    if !kernel.validate(encoded) {
+        a.events_invalid += 1
+        return EvalResult {
+            status: .Invalid, triggers: 0, generated: 0, deduplicated: 0, dropped: 0
+        }
+    }
+    let decoded = try std.json.decode<kernel.Event>(encoded)
+    let .Ok(event) = decoded else {
+        a.events_invalid += 1
+        return EvalResult {
+            status: .Invalid, triggers: 0, generated: 0, deduplicated: 0, dropped: 0
+        }
+    }
+    let observed_value = try std.time.parse_rfc3339(event.observed_at)
+    let .Ok(observed) = observed_value else {
+        a.events_invalid += 1
+        return EvalResult {
+            status: .Invalid, triggers: 0, generated: 0, deduplicated: 0, dropped: 0
+        }
+    }
+    let ti = match tenant_index(a, event.tenant_ref) {
+        .Some(index) => index,
+        .None => {
+            if a.tenants.len() >= a.config.max_tenants {
+                a.events_dropped_overflow += 1
+                return EvalResult {
+                    status: .DroppedOverflow, triggers: 0, generated: 0,
+                    deduplicated: 0, dropped: 0
+                }
+            }
+            a.tenants.push(new_tenant(event.tenant_ref))
+            a.tenants.len() - 1
+        }
+    }
+    a.events_valid += 1
+    a.tenants[ti].events_seen += 1
+
+    let triggers: u64 = 0
+    let generated: u64 = 0
+    let deduplicated: u64 = 0
+    let dropped: u64 = 0
+    let window = a.config.rule_window_ns.to_i64()
+    let bucket = observed.ns / window
+
+    let denied_hit = event.code == "denied" || event.code == "stale_session"
+    if denied_hit {
+        if !a.tenants[ti].denied_has_bucket || a.tenants[ti].denied_bucket != bucket {
+            a.tenants[ti].denied_has_bucket = true
+            a.tenants[ti].denied_bucket = bucket
+            a.tenants[ti].denied_count = 0
+        }
+        a.tenants[ti].denied_count += 1
+        if a.tenants[ti].denied_count == a.config.denied_threshold {
+            let r = trigger(
+                mut a, ti, code_denied_burst(), observed,
+                event.observed_at.clone(), event.traceparent.clone()
+            )
+            triggers += 1
+            if r.generated { generated += 1 }
+            if r.deduplicated { deduplicated += 1 }
+            dropped += r.dropped
+        }
+    }
+
+    let failure_hit = event.code == "unavailable" || event.code == "dependency_disabled"
+    if failure_hit {
+        if !a.tenants[ti].failure_has_bucket || a.tenants[ti].failure_bucket != bucket {
+            a.tenants[ti].failure_has_bucket = true
+            a.tenants[ti].failure_bucket = bucket
+            a.tenants[ti].failure_count = 0
+        }
+        a.tenants[ti].failure_count += 1
+        if a.tenants[ti].failure_count == a.config.failure_threshold {
+            let r = trigger(
+                mut a, ti, code_failure_burst(), observed,
+                event.observed_at.clone(), event.traceparent.clone()
+            )
+            triggers += 1
+            if r.generated { generated += 1 }
+            if r.deduplicated { deduplicated += 1 }
+            dropped += r.dropped
+        }
+    }
+
+    if event.duration_ns >= a.config.slow_threshold_ns {
+        let r = trigger(
+            mut a, ti, code_slow_lookup(), observed,
+            event.observed_at.clone(), event.traceparent.clone()
+        )
+        triggers += 1
+        if r.generated { generated += 1 }
+        if r.deduplicated { deduplicated += 1 }
+        dropped += r.dropped
+    }
+
+    EvalResult {
+        status: .Evaluated, triggers, generated, deduplicated, dropped
+    }
+}
+
+pub fn Alerts.flush(mut a: Alerts, adapter: Adapter, auth: ExportAuthorization, now_ns: u64) -> FlushResult {
+    if !a.config.enabled {
+        return FlushResult { status: .Disabled, delivered: 0, dropped: 0, remaining: a.entries.len() }
+    }
+    if !authorized(auth, adapter) {
+        return FlushResult { status: .Unauthorized, delivered: 0, dropped: 0, remaining: a.entries.len() }
+    }
+    let .Some(ti) = tenant_index(a, auth.tenant_ref) else {
+        return FlushResult { status: .Idle, delivered: 0, dropped: 0, remaining: a.entries.len() }
+    }
+    if a.tenants[ti].retry_after_ns > now_ns {
+        return FlushResult { status: .Backoff, delivered: 0, dropped: 0, remaining: a.entries.len() }
+    }
+    let max_batch = a.config.max_batch
+    let limit = if a.tenants[ti].retry_remaining > 0 {
+        if a.tenants[ti].retry_remaining < max_batch { a.tenants[ti].retry_remaining } else { max_batch }
+    } else {
+        max_batch
+    }
+    let batch: Vec<str> = []
+    for entry in a.entries {
+        if entry.tenant_ref == auth.tenant_ref && batch.len() < limit {
+            batch.push(entry.encoded.clone())
+        }
+    }
+    if batch.is_empty() {
+        reset_retry(mut a, ti)
+        return FlushResult { status: .Idle, delivered: 0, dropped: 0, remaining: a.entries.len() }
+    }
+    let count = batch.len()
+    let attempt = a.tenants[ti].attempts + 1
+    let deliver = adapter.deliver
+    let outcome = deliver(batch, attempt)
+    a.adapter_attempts += 1
+    match outcome {
+        .Delivered => {
+            let removed = remove_oldest_for_tenant(mut a, auth.tenant_ref, count)
+            a.delivered += removed
+            a.tenants[ti].delivered += removed
+            a.adapter_successes += 1
+            a.consecutive_failures = 0
+            a.retry_after_ns = 0
+            reset_retry(mut a, ti)
+            FlushResult { status: .Delivered, delivered: removed, dropped: 0, remaining: a.entries.len() }
+        }
+        .Partial { accepted } => {
+            let take = if accepted < count { accepted } else { count }
+            let delivered = if take > 0 {
+                remove_oldest_for_tenant(mut a, auth.tenant_ref, take)
+            } else { 0 }
+            a.delivered += delivered
+            a.tenants[ti].delivered += delivered
+            let remaining_batch = count - delivered
+            if remaining_batch == 0 {
+                a.adapter_successes += 1
+                a.consecutive_failures = 0
+                a.retry_after_ns = 0
+                reset_retry(mut a, ti)
+                return FlushResult { status: .Delivered, delivered, dropped: 0, remaining: a.entries.len() }
+            }
+            a.delivery_failures += 1
+            a.tenants[ti].delivery_failures += 1
+            a.consecutive_failures += 1
+            a.tenants[ti].attempts = attempt
+            a.tenants[ti].retry_remaining = remaining_batch
+            if attempt >= a.config.max_attempts {
+                let dropped = remove_oldest_for_tenant(mut a, auth.tenant_ref, remaining_batch)
+                a.dropped_delivery += dropped
+                a.tenants[ti].dropped_delivery += dropped
+                a.retry_after_ns = 0
+                reset_retry(mut a, ti)
+                FlushResult { status: .DroppedDelivery, delivered, dropped, remaining: a.entries.len() }
+            } else {
+                let after = saturating_add(now_ns, backoff_for(a.config, attempt))
+                a.tenants[ti].retry_after_ns = after
+                a.retry_after_ns = after
+                FlushResult { status: .Partial, delivered, dropped: 0, remaining: a.entries.len() }
+            }
+        }
+        .Disconnected => {
+            a.delivery_failures += 1
+            a.tenants[ti].delivery_failures += 1
+            a.consecutive_failures += 1
+            a.tenants[ti].attempts = attempt
+            a.tenants[ti].retry_remaining = count
+            if attempt >= a.config.max_attempts {
+                let dropped = remove_oldest_for_tenant(mut a, auth.tenant_ref, count)
+                a.dropped_delivery += dropped
+                a.tenants[ti].dropped_delivery += dropped
+                a.retry_after_ns = 0
+                reset_retry(mut a, ti)
+                FlushResult { status: .DroppedDelivery, delivered: 0, dropped, remaining: a.entries.len() }
+            } else {
+                let after = saturating_add(now_ns, backoff_for(a.config, attempt))
+                a.tenants[ti].retry_after_ns = after
+                a.retry_after_ns = after
+                FlushResult { status: .Disconnected, delivered: 0, dropped: 0, remaining: a.entries.len() }
+            }
+        }
+    }
+}
+
+// Bounded graceful shutdown: drains in bounded batches until empty, adapter
+// failure/backoff, revocation or the smaller caller/configured deadline.
+pub fn Alerts.shutdown(mut a: Alerts, adapter: Adapter, auth: ExportAuthorization, now_ns: u64, deadline_ns: u64) -> ShutdownResult {
+    if !a.config.enabled {
+        return ShutdownResult {
+            status: "disabled", delivered: 0, dropped: 0,
+            remaining_alerts: a.entries.len(), remaining_bytes: a.total_bytes,
+            deadline_exceeded: false
+        }
+    }
+    let configured_deadline = saturating_add(now_ns, a.config.flush_deadline_ns)
+    let effective_deadline = if deadline_ns < configured_deadline { deadline_ns } else { configured_deadline }
+    let delivered: u64 = 0
+    let dropped: u64 = 0
+    let deadline_exceeded = false
+    loop {
+        if a.entries.is_empty() { break }
+        if now_ns >= effective_deadline { deadline_exceeded = true; break }
+        let result = a.flush(adapter, auth, now_ns)
+        delivered += result.delivered
+        dropped += result.dropped
+        match result.status {
+            .Delivered => { continue }
+            .Partial => { continue }
+            .DroppedDelivery => { continue }
+            _ => { break }
+        }
+    }
+    let status = if a.entries.is_empty() { "flushed" }
+        else if deadline_exceeded { "deadline_exceeded" }
+        else { "incomplete" }
+    ShutdownResult {
+        status, delivered, dropped,
+        remaining_alerts: a.entries.len(), remaining_bytes: a.total_bytes,
+        deadline_exceeded
+    }
+}
+
+pub fn Alerts.stats(a: Alerts) -> Stats {
+    Stats {
+        enabled: a.config.enabled,
+        events_seen: a.events_seen,
+        events_valid: a.events_valid,
+        events_invalid: a.events_invalid,
+        events_oversized: a.events_oversized,
+        events_disabled: a.events_disabled,
+        events_dropped_overflow: a.events_dropped_overflow,
+        rule_triggers: a.rule_triggers,
+        alerts_generated: a.alerts_generated,
+        alerts_accepted: a.alerts_accepted,
+        alerts_deduplicated: a.alerts_deduplicated,
+        alerts_dropped_quota: a.alerts_dropped_quota,
+        alerts_dropped_overflow: a.alerts_dropped_overflow,
+        alerts_dropped_oversized: a.alerts_dropped_oversized,
+        alerts_evicted: a.alerts_evicted,
+        queued_alerts: a.entries.len(),
+        queued_bytes: a.total_bytes,
+        delivered: a.delivered,
+        delivery_failures: a.delivery_failures,
+        dropped_delivery: a.dropped_delivery,
+        groups: group_count(a),
+        tenants: a.tenants.len()
+    }
+}
+
+pub fn Alerts.tenant_stats(a: Alerts, tenant_ref: u64) -> Option<TenantStats> {
+    let .Some(ti) = tenant_index(a, tenant_ref) else { return .None }
+    let t = a.tenants[ti]
+    .Some(TenantStats {
+        tenant_ref: t.tenant_ref,
+        events_seen: t.events_seen,
+        rule_triggers: t.rule_triggers,
+        alerts_generated: t.alerts_generated,
+        alerts_accepted: t.alerts_accepted,
+        alerts_deduplicated: t.alerts_deduplicated,
+        alerts_dropped_quota: t.alerts_dropped_quota,
+        alerts_dropped_overflow: t.alerts_dropped_overflow,
+        alerts_dropped_oversized: t.alerts_dropped_oversized,
+        alerts_evicted: t.alerts_evicted,
+        queued_alerts: t.queued_alerts,
+        queued_bytes: t.queued_bytes,
+        delivered: t.delivered,
+        delivery_failures: t.delivery_failures,
+        dropped_delivery: t.dropped_delivery,
+        groups: t.groups.len()
+    })
+}
+
+pub fn Alerts.adapter_health(a: Alerts, now_ns: u64) -> AdapterHealth {
+    let status = if a.adapter_attempts == 0 {
+        "unknown"
+    } else if a.consecutive_failures == 0 {
+        "healthy"
+    } else if a.retry_after_ns > now_ns {
+        "disconnected"
+    } else {
+        "degraded"
+    }
+    AdapterHealth {
+        status,
+        attempts: a.adapter_attempts,
+        successes: a.adapter_successes,
+        consecutive_failures: a.consecutive_failures,
+        retry_pending: a.retry_after_ns > now_ns,
+        dropped_delivery: a.dropped_delivery
+    }
+}
+
+// Remediation is proposal-only. Every proposal explicitly requires approval
+// and this slice exposes no execution path or write callback at all.
+@derive(Eq, std.Json)
+pub struct RemediationProposal {
+    pub schema_version: u64
+    pub alert_id: str
+    pub tenant_ref: u64
+    pub alert_code: str
+    pub action_code: str
+    pub resource_ref: str
+    pub requires_explicit_approval: bool
+}
+
+@derive(Eq, std.Json)
+pub struct RemediationApproval {
+    pub schema_version: u64
+    pub alert_id: str
+    pub tenant_ref: u64
+    pub alert_code: str
+    pub action_code: str
+    pub resource_ref: str
+    pub actor_ref: u64
+    pub approved: bool
+    pub expires_at: str
+}
+
+@derive(Copy, Eq)
+pub enum RemediationDecision { ApprovalRequired, RequiresManualExecution }
+
+pub fn remediation_proposal_valid(proposal: RemediationProposal) -> bool {
+    if proposal.schema_version != 1 || proposal.tenant_ref == 0 { return false }
+    if !proposal.requires_explicit_approval { return false }
+    if !valid_alert_code(proposal.alert_code) { return false }
+    if proposal.alert_id != alert_id(proposal.tenant_ref, proposal.alert_code) { return false }
+    sdk.stable_code_valid(proposal.action_code) &&
+        sdk.stable_code_valid(proposal.resource_ref)
+}
+
+pub fn remediation_approval_valid(proposal: RemediationProposal, approval: RemediationApproval) -> bool {
+    if !remediation_proposal_valid(proposal) { return false }
+    if approval.schema_version != 1 || !approval.approved || approval.actor_ref == 0 {
+        return false
+    }
+    if approval.alert_id != proposal.alert_id ||
+        approval.tenant_ref != proposal.tenant_ref ||
+        approval.alert_code != proposal.alert_code ||
+        approval.action_code != proposal.action_code ||
+        approval.resource_ref != proposal.resource_ref { return false }
+    valid_observed_at(approval.expires_at)
+}
+
+// Always true for remediation; there is no automatic write path in this slice.
+pub fn remediation_requires_explicit_approval() -> bool { true }
+
+// This slice never executes remediation writes; approved proposals still stop
+// at a manual operator step.
+pub fn remediation_automatic_execution_available() -> bool { false }
+
+pub fn remediation_decision(
+    proposal: RemediationProposal,
+    approval: Option<RemediationApproval>,
+    now: std.time.Timestamp
+) -> RemediationDecision {
+    if !remediation_proposal_valid(proposal) { return .ApprovalRequired }
+    let .Some(approved) = approval else { return .ApprovalRequired }
+    if !remediation_approval_valid(proposal, approved) { return .ApprovalRequired }
+    let expiry_value = try std.time.parse_rfc3339(approved.expires_at)
+    let .Ok(expiry) = expiry_value else { return .ApprovalRequired }
+    if now.ns >= expiry.ns { return .ApprovalRequired }
+    .RequiresManualExecution
+}

@@ -104,6 +104,28 @@ priv struct DiagnosticsDemoResult {
     no_payload_fields: bool
 }
 
+@derive(std.Json)
+priv struct AlertsDemoResult {
+    schema_version: u64
+    default_enabled: bool
+    config_enabled: bool
+    events_evaluated: u64
+    alerts_generated: u64
+    alerts_accepted: u64
+    alerts_deduplicated: u64
+    alerts_delivered: u64
+    alerts_dropped_delivery: u64
+    alerts_queued_after_disconnect: u64
+    tenant_one_queued_after_disconnect: u64
+    tenant_two_queued_after_disconnect: u64
+    tenant_one_groups: u64
+    tenant_two_groups: u64
+    ordinary_read_ok: bool
+    remediation_approval_required: bool
+    remediation_manual_only: bool
+    remediation_execution_available: bool
+}
+
 // The composition root is the only package that knows concrete implementations.
 priv fn install(binding: sdk.Binding, path: str) -> kernel.Installation needs { std.sys.Fs } {
     let source = std.sys.Fs.read_text(path) ?? ""
@@ -888,6 +910,142 @@ priv fn diagnostics_demo(dir: str) -> DiagnosticsDemoResult needs { std.sys.Fs }
     }
 }
 
+priv fn alert_event(at: str, tenant: u64, duration: u64, outcome: kernel.Outcome, parent: Option<std.log.SpanContext>) -> str {
+    let observed = std.time.parse_rfc3339(at) ?? std.time.Timestamp { ns: 0 }
+    std.json.encode(kernel.event(parent, observed, duration, tenant, 1, outcome))
+}
+
+priv fn alerts_demo_empty() -> AlertsDemoResult {
+    AlertsDemoResult {
+        schema_version: 1, default_enabled: false, config_enabled: false,
+        events_evaluated: 0, alerts_generated: 0, alerts_accepted: 0,
+        alerts_deduplicated: 0, alerts_delivered: 0, alerts_dropped_delivery: 0,
+        alerts_queued_after_disconnect: 0,
+        tenant_one_queued_after_disconnect: 0,
+        tenant_two_queued_after_disconnect: 0,
+        tenant_one_groups: 0, tenant_two_groups: 0, ordinary_read_ok: false,
+        remediation_approval_required: true, remediation_manual_only: false,
+        remediation_execution_available: false
+    }
+}
+
+// Deterministic synthetic alerting demo. Uses only synthetic adapters and
+// shows disabled-by-default, grouping/dedup, tenant isolation, disconnected
+// adapter retry bounds, ordinary reads unaffected and proposal-only remediation.
+priv fn alerts_demo() -> AlertsDemoResult needs { std.sys.Fs } {
+    let cfg = alerts.Config {
+        enabled: true,
+        denied_threshold: 2,
+        failure_threshold: 2,
+        slow_threshold_ns: 500000000,
+        rule_window_ns: 60000000000,
+        dedup_cooldown_ns: 120000000000,
+        max_event_bytes: 2048,
+        max_alert_bytes: 1024,
+        max_alerts: 8,
+        max_alerts_per_tenant: 4,
+        max_tenants: 4,
+        retention: .DropNewest,
+        max_batch: 4,
+        max_attempts: 2,
+        backoff_ns: 100,
+        max_backoff_ns: 400,
+        flush_deadline_ns: 10000
+    }
+    let .Some(a) = alerts.Alerts.new(cfg) else { return alerts_demo_empty() }
+    let parent = sdk.parse_traceparent("00-0123456789abcdef0123456789abcdef-1111111111111111-01")
+
+    let _ = a.evaluate(alert_event("2026-12-25T00:00:00Z", 1, 1, .Denied, .None))
+    let _ = a.evaluate(alert_event("2026-12-25T00:00:01Z", 1, 1, .Denied, parent))
+    let _ = a.evaluate(alert_event("2026-12-25T00:00:02Z", 1, 1, .Denied, .None))
+    let _ = a.evaluate(alert_event("2026-12-25T00:01:00Z", 1, 1, .Denied, .None))
+    let _ = a.evaluate(alert_event("2026-12-25T00:01:01Z", 1, 1, .Denied, .None))
+    let _ = a.evaluate(alert_event("2026-12-25T00:02:00Z", 1, 1, .Denied, .None))
+    let _ = a.evaluate(alert_event("2026-12-25T00:02:01Z", 1, 1, .Denied, .None))
+    let _ = a.evaluate(alert_event("2026-12-25T00:02:05Z", 1, 700000000, .Found, .None))
+    let _ = a.evaluate(alert_event("2026-12-25T00:02:06Z", 1, 600000000, .Found, .None))
+    let _ = a.evaluate(alert_event("2026-12-25T00:00:01Z", 2, 1, .Denied, .None))
+    let _ = a.evaluate(alert_event("2026-12-25T00:00:02Z", 2, 1, .Denied, .None))
+
+    let before = kernel.invoke(demo(), policy("north"), fixture("north"), "sip_assets_get", "A1")
+    let siem = alerts.synthetic_adapter(.Disconnected, .Siem, "synthetic-siem")
+    let siem_auth = alerts.ExportAuthorization {
+        destination: "synthetic-siem", tenant_ref: 1, kind: .Siem, granted: true
+    }
+    let failed = a.flush(siem, siem_auth, 0)
+    let _ = failed
+    let after_disconnect = a.stats()
+    let t1_after = a.tenant_stats(1)
+    let t2_after = a.tenant_stats(2)
+    let t1_queued = match t1_after {
+        .Some(t) => t.queued_alerts,
+        .None => 0
+    }
+    let t2_queued = match t2_after {
+        .Some(t) => t.queued_alerts,
+        .None => 0
+    }
+    let _ = a.evaluate(alert_event("2026-12-25T00:02:07Z", 1, 10, .Found, .None))
+    let after = kernel.invoke(demo(), policy("north"), fixture("north"), "sip_assets_get", "A1")
+    let ordinary_read_ok = before.outcome == .Found && after.outcome == .Found &&
+        (before.data ?? "") == (after.data ?? "") && !(before.data ?? "").is_empty()
+    let _ = a.flush(siem, siem_auth, 100)
+    let notify = alerts.synthetic_adapter(.Connected, .Notification, "synthetic-notify")
+    let notify_auth = alerts.ExportAuthorization {
+        destination: "synthetic-notify", tenant_ref: 2, kind: .Notification, granted: true
+    }
+    let delivered = a.flush(notify, notify_auth, 100)
+    let _ = delivered
+    let stats = a.stats()
+    let t1 = a.tenant_stats(1)
+    let t2 = a.tenant_stats(2)
+    let t1_groups = match t1 {
+        .Some(t) => t.groups,
+        .None => 0
+    }
+    let t2_groups = match t2 {
+        .Some(t) => t.groups,
+        .None => 0
+    }
+
+    let proposal = alerts.RemediationProposal {
+        schema_version: 1, alert_id: alerts.alert_id(1, alerts.code_denied_burst()),
+        tenant_ref: 1, alert_code: alerts.code_denied_burst(),
+        action_code: "work_order.hold", resource_ref: "work_order_1",
+        requires_explicit_approval: true
+    }
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z") ?? std.time.Timestamp { ns: 0 }
+    let unapproved = alerts.remediation_decision(proposal, .None, now)
+    let approval = alerts.RemediationApproval {
+        schema_version: 1, alert_id: alerts.alert_id(1, alerts.code_denied_burst()),
+        tenant_ref: 1, alert_code: alerts.code_denied_burst(),
+        action_code: "work_order.hold", resource_ref: "work_order_1",
+        actor_ref: 1, approved: true, expires_at: "2026-12-25T01:00:00Z"
+    }
+    let approved = alerts.remediation_decision(proposal, .Some(approval), now)
+
+    AlertsDemoResult {
+        schema_version: 1,
+        default_enabled: alerts.default_config().enabled,
+        config_enabled: cfg.enabled,
+        events_evaluated: stats.events_seen,
+        alerts_generated: stats.alerts_generated,
+        alerts_accepted: stats.alerts_accepted,
+        alerts_deduplicated: stats.alerts_deduplicated,
+        alerts_delivered: stats.delivered,
+        alerts_dropped_delivery: stats.dropped_delivery,
+        alerts_queued_after_disconnect: after_disconnect.queued_alerts,
+        tenant_one_queued_after_disconnect: t1_queued,
+        tenant_two_queued_after_disconnect: t2_queued,
+        tenant_one_groups: t1_groups,
+        tenant_two_groups: t2_groups,
+        ordinary_read_ok,
+        remediation_approval_required: unapproved == .ApprovalRequired,
+        remediation_manual_only: approved == .RequiresManualExecution,
+        remediation_execution_available: alerts.remediation_automatic_execution_available()
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 2 && args[0] == "inspect" {
@@ -940,6 +1098,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(std.json.encode(assistant_demo()))?
         return 0
     }
+    if args.len() == 1 && args[0] == "alerts-demo" {
+        print_line(std.json.encode(alerts_demo()))?
+        return 0
+    }
     if args.len() == 1 && args[0] == "conform" {
         let assets_result = conform_result(assets.binding())
         let locations_result = conform_result(locations.binding())
@@ -974,6 +1136,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(data)?
         return 0
     }
-    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | audit-demo DIR | bundle-demo DIR | diagnostics-demo DIR | assistant-demo | list north|south | get north|south CAPABILITY KEY")
+    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | alerts-demo | audit-demo DIR | bundle-demo DIR | diagnostics-demo DIR | assistant-demo | list north|south | get north|south CAPABILITY KEY")
     2
 }

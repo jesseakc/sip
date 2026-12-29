@@ -1066,6 +1066,62 @@ test "audit commit gate fails closed and never runs mutation without durable app
     assert failed == .MutationFailed
 }
 
+test "alerts stay optional and adapter disconnect never blocks host reads or remediation" {
+    let defaults = alerts.default_config()
+    assert !defaults.enabled
+    let disabled = alerts.Alerts.new(alerts.default_config()) ?? return
+    let observed = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    let ev = std.json.encode(kernel.event(.None, observed, 900000000, 1, 1, .Found))
+    assert disabled.evaluate(ev).status == .Disabled
+
+    let cfg = alerts.default_config()
+    cfg.enabled = true
+    cfg.slow_threshold_ns = 500000000
+    cfg.dedup_cooldown_ns = 1
+    cfg.max_batch = 1
+    let c = alerts.Alerts.new(cfg) ?? return
+    assert c.evaluate(ev).generated == 1
+    let before = kernel.invoke(both(), policy("north"), fixture("north"), "sip_assets_get", "A1")
+    assert before.outcome == .Found
+    let adapter = alerts.synthetic_adapter(.Disconnected, .Siem, "siem")
+    let auth = alerts.ExportAuthorization {
+        destination: "siem", tenant_ref: 1, kind: .Siem, granted: true
+    }
+    let failed = c.flush(adapter, auth, 0)
+    assert failed.status == .Disconnected
+    assert c.stats().queued_alerts == 1
+    let after = kernel.invoke(both(), policy("north"), fixture("north"), "sip_assets_get", "A1")
+    assert after.outcome == .Found
+    assert (before.data ?? "") == (after.data ?? "")
+    assert !(before.data ?? "").is_empty()
+    for i in 1..5 {
+        let observed_i = std.time.parse_rfc3339("2026-12-25T00:00:0${i}Z")?
+        let ev_i = std.json.encode(kernel.event(.None, observed_i, 900000000, 1, 1, .Found))
+        let _ = c.evaluate(ev_i)
+    }
+    let bounded = c.stats()
+    assert bounded.queued_alerts <= cfg.max_alerts
+    assert bounded.events_seen == 5
+
+    assert alerts.remediation_requires_explicit_approval()
+    assert !alerts.remediation_automatic_execution_available()
+    let proposal = alerts.RemediationProposal {
+        schema_version: 1, alert_id: alerts.alert_id(1, alerts.code_slow_lookup()),
+        tenant_ref: 1, alert_code: alerts.code_slow_lookup(),
+        action_code: "work_order.hold", resource_ref: "work_order_1",
+        requires_explicit_approval: true
+    }
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    assert alerts.remediation_decision(proposal, .None, now) == .ApprovalRequired
+    let approval = alerts.RemediationApproval {
+        schema_version: 1, alert_id: alerts.alert_id(1, alerts.code_slow_lookup()),
+        tenant_ref: 1, alert_code: alerts.code_slow_lookup(),
+        action_code: "work_order.hold", resource_ref: "work_order_1",
+        actor_ref: 1, approved: true, expires_at: "2026-12-25T01:00:00Z"
+    }
+    assert alerts.remediation_decision(proposal, .Some(approval), now) == .RequiresManualExecution
+}
+
 test "handler output and request markers stay out of encoded events" {
     let b = assets.binding()
     b.expected.id = "marker-module"
