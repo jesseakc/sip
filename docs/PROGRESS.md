@@ -11,12 +11,14 @@ As of 25 December 2026, the [first public build](https://github.com/jesseakc/sip
 | Host and SDK | Static read handlers, dependency checks, permission checks at discovery and invocation | Durable enablement, explicit startup and shutdown, compatibility negotiation and independent providers |
 | Assets and work orders | Two organizations, ten status encodings and all 100 transition pairs compared with the Rust source | Database-backed reads, full API responses and authorized writes |
 | Plugin compatibility | Eight fields read from three existing manifests | UI hosting, routing, jobs and third-party execution boundaries |
-| Observability | Strictly validated allowlisted lookup event, indistinguishable public refusals, host-owned detailed diagnostic API, W3C parent/child trace propagation with future-version normalization, synthetic clock-offset report, runtime telemetry readiness enforcement, trap-verified zero handler execution, plugin conformance harness, bounded tenant-aware collector with consent/retention/retry controls, and separate fail-closed hash-chained durable audit with tenant-scoped access/export | Later OBS support bundles, diagnostics API/assistant, alerting and offline viewer |
-| Verification | 53 native tests and 19 independent checks on Linux | Automated Blood checks on a fresh CI runner |
+| Observability | Strictly validated allowlisted lookup event, indistinguishable public refusals, host-owned detailed diagnostic API, W3C parent/child trace propagation with future-version normalization, synthetic clock-offset report, runtime telemetry readiness enforcement, trap-verified zero handler execution, plugin conformance harness, bounded tenant-aware collector with consent/retention/retry controls, separate fail-closed hash-chained durable audit with tenant-scoped access/export, and optional offline diagnostics viewer with SHA-256 manifest verification, expiry/tenant/section access, markup escaping and bounds | Later OBS support bundles, diagnostics API/assistant and alerting |
+| Verification | 59 native tests and 20 independent checks on Linux | Automated Blood checks on a fresh CI runner |
 
-The P0 OBS-001 through OBS-005 sequence is implemented. Later OBS work remains
-tracked in [#82](https://github.com/jesseakc/sip/issues/82); no work beyond
-OBS-005 is claimed here.
+The P0 OBS-001 through OBS-005 sequence and the optional OBS-010 offline
+diagnostics viewer are implemented over synthetic artifacts. Later OBS work
+(support bundles, scoped diagnostics, assistant and alerts) remains tracked in
+[#82](https://github.com/jesseakc/sip/issues/82); no other work beyond OBS-010
+is claimed here.
 
 [Run the CLI](../blood/README.md) · [Read the development log](../blood/DEVLOG.md) · [Review the rollout sequence](../blood/ROADMAP.md)
 

@@ -32,6 +32,28 @@ priv struct AuditDemoResult {
 }
 
 @derive(std.Json)
+priv struct ViewerCheck {
+    name: str
+    ok: bool
+    rejected: bool
+    code: str
+    sections_rendered: u64
+    sections_forbidden: u64
+    output_bytes: u64
+    output_truncated: bool
+}
+
+@derive(std.Json)
+priv struct ViewerDemoResult {
+    schema_version: u64
+    checks: Vec<ViewerCheck>
+    html_written: bool
+    html_bytes: u64
+    html_self_contained: bool
+    ok: bool
+}
+
+@derive(std.Json)
 priv struct CollectorStressResult {
     schema_version: u64
     volume: u64
@@ -216,6 +238,202 @@ priv fn audit_demo(dir: str) -> AuditDemoResult needs { std.sys.Clock, std.sys.F
     }
 }
 
+priv fn viewer_ts(text: str) -> Option<std.time.Timestamp> {
+    let parsed = try std.time.parse_rfc3339(text)
+    let .Ok(value) = parsed else { return .None }
+    .Some(value)
+}
+
+priv fn viewer_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read_regular_bounded(path, viewer.MAX_BUNDLE_BYTES + 1)
+    let .Ok(bytes) = read else { return .None }
+    let converted = try bytes.to_str()
+    let .Ok(text) = converted else { return .None }
+    .Some(text)
+}
+
+priv fn viewer_ok_check(name: str, result: Result<viewer.View, viewer.RejectReason>, assertion: bool) -> ViewerCheck {
+    match result {
+        .Ok(value) => ViewerCheck {
+            name: name.clone(), ok: assertion, rejected: false, code: "ok",
+            sections_rendered: value.report.sections_rendered,
+            sections_forbidden: value.report.sections_forbidden,
+            output_bytes: value.report.output_bytes,
+            output_truncated: value.report.output_truncated
+        },
+        .Err(reason) => ViewerCheck {
+            name: name.clone(), ok: false, rejected: true,
+            code: viewer.reason_code(reason), sections_rendered: 0,
+            sections_forbidden: 0, output_bytes: 0, output_truncated: false
+        }
+    }
+}
+
+priv fn viewer_reject_check(name: str, result: Result<viewer.View, viewer.RejectReason>, expected: str) -> ViewerCheck {
+    match result {
+        .Ok(value) => ViewerCheck {
+            name: name.clone(), ok: false, rejected: false, code: "ok",
+            sections_rendered: value.report.sections_rendered,
+            sections_forbidden: value.report.sections_forbidden,
+            output_bytes: value.report.output_bytes,
+            output_truncated: value.report.output_truncated
+        },
+        .Err(reason) => {
+            let code = viewer.reason_code(reason)
+            ViewerCheck {
+                name: name.clone(), ok: code == expected, rejected: true, code,
+                sections_rendered: 0, sections_forbidden: 0,
+                output_bytes: 0, output_truncated: false
+            }
+        }
+    }
+}
+
+// OBS-010 offline viewer demo over synthetic support-bundle fixtures. It
+// verifies valid/expired/tampered/cross-tenant/forbidden/escaping/bounds cases
+// and writes a self-contained HTML artifact when an output path is writable.
+// No network, hosted account or model is used.
+priv fn viewer_demo(fixture_dir: str, out_html: str) -> ViewerDemoResult needs { std.sys.Fs } {
+    let limits = viewer.default_limits()
+    let now = viewer_ts("2026-12-26T12:00:00Z") ?? std.time.Timestamp { ns: 0 }
+    let after_expiry = viewer_ts("2026-12-28T00:00:00Z") ?? std.time.Timestamp { ns: 0 }
+    let checks: Vec<ViewerCheck> = []
+    let all_sections: Vec<str> = ["summary", "logs", "clock"]
+    let access_all = viewer.Access { tenant_ref: 1, allowed_sections: all_sections }
+    let access_summary = viewer.Access { tenant_ref: 1, allowed_sections: ["summary"] }
+
+    let valid_text = viewer_read("${fixture_dir}/valid.json") ?? ""
+    let valid_result = viewer.view(valid_text, access_all, now, .Text, limits)
+    let valid_ok = match valid_result {
+        .Ok(value) => value.output.contains("North pump healthy") &&
+            value.output.contains("request completed") &&
+            value.report.sections_rendered == 3,
+        .Err(_) => false
+    }
+    checks.push(viewer_ok_check("valid", viewer.view(valid_text, access_all, now, .Text, limits), valid_ok))
+
+    let html_result = viewer.view(valid_text, access_all, now, .Html, limits)
+    let html_ok = match html_result {
+        .Ok(value) => value.output.starts_with("<!DOCTYPE html>") &&
+            value.output.contains("default-src 'none'") &&
+            value.output.contains("North pump healthy") &&
+            !value.output.contains("<script"),
+        .Err(_) => false
+    }
+    let html_written = false
+    let html_bytes: u64 = 0
+    match viewer.view(valid_text, access_all, now, .Html, limits) {
+        .Ok(value) => {
+            let written = try std.sys.Fs.write(out_html, std.bytes.of_str(value.output))
+            match written {
+                .Ok(()) => {
+                    html_written = true
+                    html_bytes = value.output.len()
+                }
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    checks.push(viewer_ok_check("valid_html", viewer.view(valid_text, access_all, now, .Html, limits), html_ok))
+
+    let expired_text = viewer_read("${fixture_dir}/expired.json") ?? ""
+    checks.push(viewer_reject_check(
+        "expired",
+        viewer.view(expired_text, access_all, after_expiry, .Text, limits),
+        "expired"
+    ))
+
+    let tampered_text = viewer_read("${fixture_dir}/tampered.json") ?? ""
+    checks.push(viewer_reject_check(
+        "tampered",
+        viewer.view(tampered_text, access_all, now, .Html, limits),
+        "tampered"
+    ))
+
+    let cross_bundle_text = viewer_read("${fixture_dir}/cross_tenant_bundle.json") ?? ""
+    checks.push(viewer_reject_check(
+        "cross_tenant_bundle",
+        viewer.view(cross_bundle_text, access_all, now, .Text, limits),
+        "denied_tenant"
+    ))
+
+    let cross_section_text = viewer_read("${fixture_dir}/cross_tenant_section.json") ?? ""
+    checks.push(viewer_reject_check(
+        "cross_tenant_section",
+        viewer.view(cross_section_text, access_all, now, .Html, limits),
+        "cross_tenant_section"
+    ))
+
+    let forbidden_ok = match viewer.view(valid_text, access_summary, now, .Html, limits) {
+        .Ok(value) => value.report.sections_rendered == 1 &&
+            value.report.sections_forbidden == 2 &&
+            value.output.contains("North pump healthy") &&
+            !value.output.contains("request completed") &&
+            !value.output.contains("data-section=\"logs\""),
+        .Err(_) => false
+    }
+    checks.push(viewer_ok_check(
+        "forbidden_section",
+        viewer.view(valid_text, access_summary, now, .Text, limits),
+        forbidden_ok
+    ))
+
+    let markup_text = viewer_read("${fixture_dir}/markup.json") ?? ""
+    let escaping_ok = match viewer.view(markup_text, access_all, now, .Html, limits) {
+        .Ok(value) => !value.output.contains("<script>") &&
+            !value.output.contains("<img") &&
+            value.output.contains("&lt;script&gt;") &&
+            value.output.contains("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;") &&
+            !value.output.contains("\u{1b}"),
+        .Err(_) => false
+    }
+    let escaping_text_ok = match viewer.view(markup_text, access_all, now, .Text, limits) {
+        .Ok(value) => value.output.contains("?[31m red") && !value.output.contains("\u{1b}"),
+        .Err(_) => false
+    }
+    checks.push(viewer_ok_check(
+        "escaping",
+        viewer.view(markup_text, access_all, now, .Html, limits),
+        escaping_ok && escaping_text_ok
+    ))
+
+    let oversized_text = viewer_read("${fixture_dir}/oversized.json") ?? ""
+    checks.push(viewer_reject_check(
+        "bounds_oversized",
+        viewer.view(oversized_text, access_all, now, .Text, limits),
+        "section_too_large"
+    ))
+
+    let capped_limits = viewer.Limits {
+        max_bundle_bytes: viewer.MAX_BUNDLE_BYTES,
+        max_sections: viewer.MAX_SECTIONS,
+        max_section_bytes: viewer.MAX_SECTION_BYTES,
+        max_output_bytes: viewer.MIN_OUTPUT_BYTES
+    }
+    let bounded_ok = match viewer.view(markup_text, access_all, now, .Html, capped_limits) {
+        .Ok(value) => value.output.len() <= viewer.MIN_OUTPUT_BYTES &&
+            value.report.output_bytes == value.output.len() &&
+            value.report.output_truncated,
+        .Err(_) => false
+    }
+    checks.push(viewer_ok_check(
+        "bounds_output",
+        viewer.view(markup_text, access_all, now, .Html, capped_limits),
+        bounded_ok
+    ))
+
+    let all_ok = true
+    for i in 0..checks.len() {
+        if !checks[i].ok { all_ok = false }
+    }
+    let html_self_contained = html_ok && html_written && html_bytes > 0
+    ViewerDemoResult {
+        schema_version: 1, checks, html_written, html_bytes,
+        html_self_contained, ok: all_ok && html_self_contained
+    }
+}
+
 // Deterministic synthetic stress for OBS-004 buffer bounds and occupancy.
 // Uses a local synthetic connected exporter only; no external transmission.
 priv fn collector_stress() -> Vec<CollectorStressResult> needs { std.sys.Clock } {
@@ -311,6 +529,62 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(std.json.encode(audit_demo(args[1])))?
         return 0
     }
+    if args.len() >= 1 && args.len() <= 3 && args[0] == "viewer-demo" {
+        let fixture_dir = if args.len() >= 2 { args[1] } else { "tests/fixtures/obs-010" }
+        let out_html = if args.len() == 3 { args[2] } else { "out/viewer-demo.html" }
+        let report = viewer_demo(fixture_dir, out_html)
+        print_line(std.json.encode(report))?
+        if report.ok { return 0 }
+        return 1
+    }
+    if args.len() >= 6 && args.len() <= 7 && args[0] == "viewer-render" {
+        let tenant_ref = std.num.parse_u64(args[2]) ?? 0
+        if tenant_ref == 0 {
+            std.sys.Stdio.eprintln("invalid viewer argument")
+            return 2
+        }
+        let .Some(now) = viewer_ts(args[4]) else {
+            std.sys.Stdio.eprintln("invalid viewer argument")
+            return 2
+        }
+        let format = match args[5] {
+            "text" => viewer.Format.Text,
+            "html" => viewer.Format.Html,
+            _ => {
+                std.sys.Stdio.eprintln("invalid viewer argument")
+                return 2
+            }
+        }
+        let names: Vec<str> = []
+        for raw in args[3].split(",") {
+            let name = raw.trim()
+            if !name.is_empty() { names.push(name.clone()) }
+        }
+        let access = viewer.Access { tenant_ref, allowed_sections: names }
+        let .Some(artifact) = viewer_read(args[1]) else {
+            std.sys.Stdio.eprintln("bundle rejected: unreadable_or_too_large")
+            return 1
+        }
+        match viewer.view(artifact, access, now, format, viewer.default_limits()) {
+            .Ok(value) => {
+                if args.len() == 7 {
+                    let written = try std.sys.Fs.write(args[6], std.bytes.of_str(value.output))
+                    let .Ok(()) = written else {
+                        std.sys.Stdio.eprintln("viewer output write failed")
+                        return 1
+                    }
+                    print_line(std.json.encode(value.report))?
+                } else {
+                    std.sys.Stdio.write_out(std.bytes.of_str(value.output))?
+                }
+                return 0
+            }
+            .Err(reason) => {
+                std.sys.Stdio.eprintln("bundle rejected: ${viewer.reason_code(reason)}")
+                return 1
+            }
+        }
+    }
     if args.len() == 1 && args[0] == "conform" {
         let results: Vec<ConformanceResult> = []
         let assets_binding = assets.binding()
@@ -353,6 +627,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         print_line(data)?
         return 0
     }
-    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | audit-demo DIR | list north|south | get north|south CAPABILITY KEY")
+    std.sys.Stdio.eprintln("SIP synthetic demo: inspect PATH | transitions | clock | conform | collector-stress | audit-demo DIR | viewer-demo [FIXTURE_DIR] [OUT_HTML] | viewer-render BUNDLE TENANT SECTIONS NOW FORMAT [OUT] | list north|south | get north|south CAPABILITY KEY")
     2
 }

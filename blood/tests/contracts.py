@@ -524,6 +524,142 @@ class Contracts(unittest.TestCase):
             self.assertFalse(failed["committed"])
             self.assertFalse(failed["mutated"])
 
+    def test_offline_viewer_demo_and_cli_boundaries(self):
+        fixtures = ROOT / "tests/fixtures/obs-010"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_html = Path(tmp) / "viewer.html"
+            demo = json.loads(run("viewer-demo", str(fixtures), str(out_html)).stdout)
+            self.assertTrue(demo["ok"], demo)
+            self.assertTrue(demo["html_written"])
+            self.assertTrue(demo["html_self_contained"])
+            checks = {c["name"]: c for c in demo["checks"]}
+            self.assertEqual(set(checks), {
+                "valid", "valid_html", "expired", "tampered",
+                "cross_tenant_bundle", "cross_tenant_section",
+                "forbidden_section", "escaping", "bounds_oversized",
+                "bounds_output",
+            })
+            for check in checks.values():
+                self.assertTrue(check["ok"], check)
+            self.assertEqual(checks["expired"]["code"], "expired")
+            self.assertEqual(checks["tampered"]["code"], "tampered")
+            self.assertEqual(checks["cross_tenant_bundle"]["code"], "denied_tenant")
+            self.assertEqual(checks["cross_tenant_section"]["code"],
+                             "cross_tenant_section")
+            self.assertEqual(checks["bounds_oversized"]["code"],
+                             "section_too_large")
+            self.assertTrue(checks["bounds_output"]["output_truncated"])
+            self.assertEqual(checks["forbidden_section"]["sections_rendered"], 1)
+            self.assertEqual(checks["forbidden_section"]["sections_forbidden"], 2)
+            artifact = out_html.read_text()
+            self.assertTrue(artifact.startswith("<!DOCTYPE html>"))
+            self.assertEqual(len(artifact), demo["html_bytes"])
+            self.assertNotIn("<script", artifact)
+            self.assertNotIn("http://", artifact)
+            self.assertNotIn("https://", artifact)
+            self.assertIn("default-src 'none'", artifact)
+
+            valid = str(fixtures / "valid.json")
+            allowed = run("viewer-render", valid, "1", "summary,logs",
+                          "2026-12-26T12:00:00Z", "text")
+            self.assertIn("North pump healthy", allowed.stdout)
+            self.assertIn("request completed", allowed.stdout)
+            self.assertNotIn("clock status healthy", allowed.stdout)
+            self.assertEqual(allowed.stderr, "")
+
+            restricted = run("viewer-render", valid, "1", "summary",
+                             "2026-12-26T12:00:00Z", "text")
+            self.assertIn("North pump healthy", restricted.stdout)
+            self.assertNotIn("request completed", restricted.stdout)
+            self.assertNotIn("clock status healthy", restricted.stdout)
+            self.assertNotIn("--- section: logs", restricted.stdout)
+
+            html = run("viewer-render", valid, "1", "summary,logs,clock",
+                       "2026-12-26T12:00:00Z", "html")
+            self.assertTrue(html.stdout.startswith("<!DOCTYPE html>"))
+            self.assertIn("default-src 'none'", html.stdout)
+            self.assertNotIn("<script", html.stdout)
+            self.assertNotIn("http://", html.stdout)
+            self.assertNotIn("https://", html.stdout)
+
+            markup = str(fixtures / "markup.json")
+            markup_html = run("viewer-render", markup, "1", "logs",
+                              "2026-12-26T12:00:00Z", "html")
+            self.assertNotIn("<script>", markup_html.stdout)
+            self.assertNotIn("<img", markup_html.stdout)
+            self.assertIn("&lt;script&gt;", markup_html.stdout)
+            self.assertIn("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;",
+                          markup_html.stdout)
+            self.assertNotIn("\x1b", markup_html.stdout)
+            markup_text = run("viewer-render", markup, "1", "logs",
+                              "2026-12-26T12:00:00Z", "text")
+            self.assertIn("?[31m red", markup_text.stdout)
+            self.assertNotIn("\x1b", markup_text.stdout)
+
+            rejection_cases = [
+                ("expired.json", "2026-12-28T00:00:00Z", "1",
+                 "summary,logs,clock", "expired",
+                 "Expired bundle content must not render."),
+                ("tampered.json", "2026-12-26T12:00:00Z", "1",
+                 "summary,logs,clock", "tampered",
+                 "North pump tampered content"),
+                ("cross_tenant_bundle.json", "2026-12-26T12:00:00Z", "1",
+                 "summary", "denied_tenant", "south-tenant-secret-marker"),
+                ("cross_tenant_section.json", "2026-12-26T12:00:00Z", "1",
+                 "summary,logs", "cross_tenant_section",
+                 "south-tenant-section-marker"),
+                ("oversized.json", "2026-12-26T12:00:00Z", "1",
+                 "logs", "section_too_large", "aaaaa"),
+            ]
+            for name, now, tenant, sections, code, marker in rejection_cases:
+                with self.subTest(case=name):
+                    p = run("viewer-render", str(fixtures / name), tenant,
+                            sections, now, "text", rc=1)
+                    self.assertEqual(p.stdout, "")
+                    self.assertEqual(p.stderr.strip(),
+                                     f"bundle rejected: {code}")
+                    self.assertNotIn(marker, p.stderr)
+
+            bounded_out = Path(tmp) / "bounded.html"
+            p = run("viewer-render", str(fixtures / "bounded.json"), "1",
+                    "summary,logs,clock", "2026-12-26T12:00:00Z", "html",
+                    str(bounded_out))
+            report = json.loads(p.stdout)
+            self.assertTrue(report["output_truncated"])
+            self.assertLessEqual(report["output_bytes"], 32768)
+            self.assertEqual(bounded_out.stat().st_size,
+                             report["output_bytes"])
+            self.assertTrue(bounded_out.read_text().endswith(
+                "</body></html>\n"))
+
+            for args in [
+                ("viewer-render", valid, "0", "summary",
+                 "2026-12-26T12:00:00Z", "text"),
+                ("viewer-render", valid, "1", "summary", "not-a-time",
+                 "text"),
+                ("viewer-render", valid, "1", "summary",
+                 "2026-12-26T12:00:00Z", "bogus"),
+            ]:
+                with self.subTest(args=args):
+                    bad = run(*args, rc=2)
+                    self.assertEqual(bad.stdout, "")
+                    self.assertNotIn("North pump", bad.stderr)
+
+            missing = run("viewer-render", str(Path(tmp) / "missing.json"),
+                          "1", "summary", "2026-12-26T12:00:00Z", "text",
+                          rc=1)
+            self.assertEqual(missing.stdout, "")
+            self.assertEqual(missing.stderr.strip(),
+                             "bundle rejected: unreadable_or_too_large")
+
+            huge_path = Path(tmp) / "huge.json"
+            huge_path.write_text("x" * (262144 + 2))
+            huge = run("viewer-render", str(huge_path), "1", "summary",
+                       "2026-12-26T12:00:00Z", "text", rc=1)
+            self.assertEqual(huge.stdout, "")
+            self.assertEqual(huge.stderr.strip(),
+                             "bundle rejected: unreadable_or_too_large")
+
     def test_plugin_packages_depend_only_on_sdk(self):
         for folder in [ROOT / "kernel", *sorted((ROOT / "plugins").glob("*"))]:
             if not folder.is_dir():
@@ -544,6 +680,9 @@ class Contracts(unittest.TestCase):
             re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', audit_package),
             ["sdk", "kernel"])
         self.assertRegex(audit_package, r'caps:\s*\[\.Fs\]')
+        viewer_package = (ROOT / "viewer/package.blood").read_text()
+        self.assertEqual(re.findall(r'Dep\s*\{', viewer_package), [])
+        self.assertRegex(viewer_package, r'caps:\s*\[\s*\]')
 
 
 if __name__ == "__main__":

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "bundle_id": "bundle-south-1",
+  "tenant_ref": 2,
+  "created_at": "2026-12-26T00:00:00Z",
+  "expires_at": "2026-12-27T00:00:00Z",
+  "sections": [
+    {
+      "name": "summary",
+      "kind": "summary",
+      "tenant_ref": 2,
+      "content": "south-tenant-secret-marker"
+    }
+  ],
+  "manifest": {
+    "algorithm": "sha256",
+    "hash": "d03c5a78de4f817013d37f1ef773d1cb72b278f60c63ea8268481e3f1af8e605"
+  }
+}
