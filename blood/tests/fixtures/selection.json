@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "enabled_plugins": [
+    "sip-assets",
+    "sip-work-orders"
+  ],
+  "tenants": {
+    "north": {
+      "capabilities": [
+        "sip_assets_get",
+        "sip_work_orders_get"
+      ],
+      "asset": {
+        "id": "A1",
+        "name": "North pump"
+      },
+      "order": {
+        "id": "W1",
+        "asset_id": "A1",
+        "status": "IN_PROGRESS"
+      }
+    },
+    "south": {
+      "capabilities": [
+        "sip_assets_get",
+        "sip_work_orders_get"
+      ],
+      "asset": {
+        "id": "A1",
+        "name": "South fan"
+      },
+      "order": {
+        "id": "W1",
+        "asset_id": "A1",
+        "status": "ON_HOLD"
+      }
+    }
+  },
+  "sessions": {
+    "denied": [],
+    "partial": [
+      "sip_assets_get"
+    ],
+    "stale": [],
+    "inactive": [],
+    "foreign": [],
+    "unknown": []
+  }
+}

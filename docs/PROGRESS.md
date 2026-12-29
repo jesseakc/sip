@@ -12,7 +12,7 @@ As of 25 December 2026, the [first public build](https://github.com/jesseakc/sip
 | Assets and work orders | Two organizations, ten status encodings and all 100 transition pairs compared with the Rust source | Database-backed reads, full API responses and authorized writes |
 | Plugin compatibility | Eight fields read from three existing manifests | UI hosting, routing, jobs and third-party execution boundaries |
 | Observability | Strictly validated allowlisted lookup event, indistinguishable public refusals, host-owned detailed diagnostic API, W3C parent/child trace propagation with future-version normalization, synthetic clock-offset report, runtime telemetry readiness enforcement, trap-verified zero handler execution, plugin conformance harness, bounded tenant-aware collector with consent/retention/retry controls, and separate fail-closed hash-chained durable audit with tenant-scoped access/export | Later OBS support bundles, diagnostics API/assistant, alerting and offline viewer |
-| Verification | 53 native tests and 19 independent checks on Linux | Automated Blood checks on a fresh CI runner |
+| Verification | 53 native tests, 19 contract checks, manifest/permission negative gates, reproducible build identity and local-state backup/restore rehearsal on Linux | Broader deployment profiles, durable selections and database-backed state |
 
 The P0 OBS-001 through OBS-005 sequence is implemented. Later OBS work remains
 tracked in [#82](https://github.com/jesseakc/sip/issues/82); no work beyond

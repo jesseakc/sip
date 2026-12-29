@@ -141,7 +141,7 @@ feature does not complete an unfinished implementation.
 
 ## Checks
 
-Use `./blood/verify.sh` for the Blood workspace. The [migration workflow](../.github/workflows/migration-integrity.yml) runs the SQL migration tests separately.
+Use `./blood/verify.sh` for the Blood workspace. The [Blood verification workflow](../.github/workflows/blood-verify.yml) runs it on a clean Linux runner with a pinned SHA-256-verified Blood release and no service credentials; [build verification](../blood/VERIFICATION.md) records the lockfile, negative gates, build identity and local-state recovery rehearsal. The [migration workflow](../.github/workflows/migration-integrity.yml) runs the SQL migration tests separately.
 
 For Rust, run these commands from the repository root.
 
