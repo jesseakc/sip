@@ -1,0 +1,681 @@
+namespace field_service
+
+// Recurring preventive-maintenance model: recurrence kinds, checklist snapshots,
+// disposables with last-replaced/next-due tracking, due-soon look-ahead and
+// opportunistic "while we are there" visit additions with approval, parts
+// readiness and an explainable reason.
+
+@derive(Copy, Eq)
+pub enum RecurrenceKind { Annual, Biannual, Quarterly, Monthly, Weekly, Biweekly, Custom }
+
+pub fn recurrence_kind_name(kind: RecurrenceKind) -> str {
+    match kind {
+        .Annual => "annual",
+        .Biannual => "biannual",
+        .Quarterly => "quarterly",
+        .Monthly => "monthly",
+        .Weekly => "weekly",
+        .Biweekly => "biweekly",
+        .Custom => "custom"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Recurrence {
+    pub kind: RecurrenceKind
+    pub custom_days: u64
+}
+
+pub fn recurrence_valid(recurrence: Recurrence) -> bool {
+    if recurrence.kind == .Custom {
+        return recurrence.custom_days >= 1 && recurrence.custom_days <= 366
+    }
+    recurrence.custom_days == 0
+}
+
+pub fn parse_recurrence(text: str) -> Option<Recurrence> {
+    match text {
+        "annual" => .Some(Recurrence { kind: .Annual, custom_days: 0 }),
+        "biannual" => .Some(Recurrence { kind: .Biannual, custom_days: 0 }),
+        "quarterly" => .Some(Recurrence { kind: .Quarterly, custom_days: 0 }),
+        "monthly" => .Some(Recurrence { kind: .Monthly, custom_days: 0 }),
+        "weekly" => .Some(Recurrence { kind: .Weekly, custom_days: 0 }),
+        "biweekly" => .Some(Recurrence { kind: .Biweekly, custom_days: 0 }),
+        _ => {
+            if !text.starts_with("custom:") || !text.ends_with("d") || text.len() < 9 {
+                return .None
+            }
+            let digits = text[7..text.len() - 1]
+            if digits.is_empty() || digits.len() > 3 { return .None }
+            if digits.len() > 1 && digits.byte(0) == 48 { return .None }
+            for i in 0..digits.len() {
+                let b = digits.byte(i)
+                if b < 48 || b > 57 { return .None }
+            }
+            let parsed: Option<u64> = try std.num.parse_u64(digits)
+            let .Some(days) = parsed else { return .None }
+            if days < 1 || days > 366 { return .None }
+            .Some(Recurrence { kind: .Custom, custom_days: days })
+        }
+    }
+}
+
+pub fn recurrence_label(recurrence: Recurrence) -> str {
+    if recurrence.kind == .Custom {
+        return "custom:${recurrence.custom_days}d"
+    }
+    recurrence_kind_name(recurrence.kind)
+}
+
+pub fn next_due_on(recurrence: Recurrence, from_date: str) -> Option<str> {
+    if !recurrence_valid(recurrence) { return .None }
+    match recurrence.kind {
+        .Annual => add_months_date(from_date, 12),
+        .Biannual => add_months_date(from_date, 6),
+        .Quarterly => add_months_date(from_date, 3),
+        .Monthly => add_months_date(from_date, 1),
+        .Weekly => add_days_date(from_date, 7),
+        .Biweekly => add_days_date(from_date, 14),
+        .Custom => add_days_date(from_date, recurrence.custom_days.to_i64())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checklist snapshot
+// ---------------------------------------------------------------------------
+
+pub struct ChecklistItemSnapshot {
+    pub id: str
+    pub key: str
+    pub kind: str
+    pub prompt: str
+    pub required: bool
+}
+
+pub struct ChecklistSnapshot {
+    pub template_id: str
+    pub template_version: u64
+    pub captured_at: str
+    pub items: Vec<ChecklistItemSnapshot>
+}
+
+priv fn checklist_kind_valid(kind: str) -> bool {
+    match kind {
+        "PASS_FAIL" => true,
+        "NUMERIC" => true,
+        "TEXT" => true,
+        "PHOTO" => true,
+        _ => false
+    }
+}
+
+pub fn validate_checklist_snapshot(snapshot: ChecklistSnapshot) -> Result<(), FieldError> {
+    if !identifier_valid(snapshot.template_id) { return .Err(.InvalidIdentifier) }
+    if snapshot.template_version == 0 || snapshot.template_version > 1000000 {
+        return .Err(.InvalidVersion)
+    }
+    if !timestamp_valid(snapshot.captured_at) { return .Err(.InvalidTimestamp) }
+    if snapshot.items.is_empty() || snapshot.items.len() > MAX_ITEMS {
+        return .Err(.InvalidChecklist)
+    }
+    let ids: Vec<str> = []
+    let keys: Vec<str> = []
+    for item in snapshot.items {
+        if !identifier_valid(item.id) || !identifier_valid(item.key) {
+            return .Err(.InvalidIdentifier)
+        }
+        if ids.contains(item.id.clone()) { return .Err(.DuplicateChecklistItem) }
+        if keys.contains(item.key.clone()) { return .Err(.DuplicateChecklistItem) }
+        ids.push(item.id.clone())
+        keys.push(item.key.clone())
+        if !checklist_kind_valid(item.kind) { return .Err(.InvalidChecklist) }
+        if !safe_text(item.prompt, MAX_TEXT_LEN, false) { return .Err(.InvalidText) }
+    }
+    .Ok(())
+}
+
+pub fn checklist_snapshot_digest(snapshot: ChecklistSnapshot) -> str {
+    let raw = "checklist:${snapshot.template_id}:${snapshot.template_version}:${snapshot.captured_at}"
+    for item in snapshot.items {
+        raw.push("|${item.id}:${item.key}:${item.kind}:${item.required}")
+    }
+    sha256_hex(raw)
+}
+
+pub fn snapshot_checklist(
+    template_id: str,
+    template_version: u64,
+    captured_at: str,
+    items: Vec<ChecklistItemSnapshot>
+) -> Result<ChecklistSnapshot, FieldError> {
+    let snapshot = ChecklistSnapshot {
+        template_id: template_id.clone(),
+        template_version,
+        captured_at: captured_at.clone(),
+        items: items.clone()
+    }
+    match validate_checklist_snapshot(snapshot) {
+        .Ok(_) => .Ok(snapshot),
+        .Err(error) => .Err(error)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Disposables and preventive-maintenance plans
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum DisposableKind { Filter, Belt, Seal, Kit, Consumable }
+
+pub fn disposable_kind_name(kind: DisposableKind) -> str {
+    match kind {
+        .Filter => "filter",
+        .Belt => "belt",
+        .Seal => "seal",
+        .Kit => "kit",
+        .Consumable => "consumable"
+    }
+}
+
+pub fn parse_disposable_kind(text: str) -> Option<DisposableKind> {
+    match text {
+        "filter" => .Some(.Filter),
+        "belt" => .Some(.Belt),
+        "seal" => .Some(.Seal),
+        "kit" => .Some(.Kit),
+        "consumable" => .Some(.Consumable),
+        _ => .None
+    }
+}
+
+pub struct Disposable {
+    pub id: str
+    pub tenant: str
+    pub asset_id: str
+    pub name: str
+    pub part_number: str
+    pub kind: DisposableKind
+    pub recurrence: Recurrence
+    pub quantity: u64
+    pub last_replaced_on: Option<str>
+    pub next_due_on: str
+    pub approval_required: bool
+    pub active: bool
+}
+
+pub fn validate_disposable(disposable: Disposable) -> Result<(), FieldError> {
+    if !identifier_valid(disposable.id) || !identifier_valid(disposable.asset_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !tenant_valid(disposable.tenant) { return .Err(.InvalidTenant) }
+    if !text_valid(disposable.name, MAX_NAME_LEN) { return .Err(.InvalidName) }
+    if !token_valid(disposable.part_number) { return .Err(.InvalidIdentifier) }
+    if !recurrence_valid(disposable.recurrence) { return .Err(.InvalidRecurrence) }
+    if disposable.quantity == 0 || disposable.quantity > 1000 {
+        return .Err(.InvalidDisposable)
+    }
+    if !date_valid(disposable.next_due_on) { return .Err(.InvalidDate) }
+    match disposable.last_replaced_on {
+        .Some(replaced) => {
+            if !date_valid(replaced) { return .Err(.InvalidDate) }
+            if replaced >= disposable.next_due_on { return .Err(.InvalidDate) }
+        },
+        .None => {}
+    }
+    .Ok(())
+}
+
+pub fn replace_disposable(
+    disposable: Disposable,
+    replaced_on: str
+) -> Result<Disposable, FieldError> {
+    match validate_disposable(disposable) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !date_valid(replaced_on) { return .Err(.InvalidDate) }
+    match disposable.last_replaced_on {
+        .Some(previous) => {
+            if replaced_on < previous { return .Err(.InvalidDate) }
+        },
+        .None => {}
+    }
+    let .Some(next_due) = next_due_on(disposable.recurrence, replaced_on) else {
+        return .Err(.InvalidRecurrence)
+    }
+    let updated = Disposable {
+        id: disposable.id.clone(), tenant: disposable.tenant.clone(),
+        asset_id: disposable.asset_id.clone(), name: disposable.name.clone(),
+        part_number: disposable.part_number.clone(), kind: disposable.kind,
+        recurrence: disposable.recurrence, quantity: disposable.quantity,
+        last_replaced_on: .Some(replaced_on.clone()), next_due_on: next_due,
+        approval_required: disposable.approval_required, active: disposable.active
+    }
+    match validate_disposable(updated) {
+        .Ok(_) => .Ok(updated),
+        .Err(error) => .Err(error)
+    }
+}
+
+pub struct PmPlan {
+    pub id: str
+    pub tenant: str
+    pub asset_id: str
+    pub name: str
+    pub recurrence: Recurrence
+    pub timezone: str
+    pub checklist: ChecklistSnapshot
+    pub disposables: Vec<Disposable>
+    pub last_completed_on: Option<str>
+    pub next_due_on: str
+    pub active: bool
+    pub version: u64
+}
+
+pub fn validate_pm_plan(plan: PmPlan) -> Result<(), FieldError> {
+    if !identifier_valid(plan.id) || !identifier_valid(plan.asset_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !tenant_valid(plan.tenant) { return .Err(.InvalidTenant) }
+    if !text_valid(plan.name, MAX_NAME_LEN) { return .Err(.InvalidName) }
+    if !recurrence_valid(plan.recurrence) { return .Err(.InvalidRecurrence) }
+    if !timezone_valid(plan.timezone) { return .Err(.InvalidTimezone) }
+    match validate_checklist_snapshot(plan.checklist) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if plan.version == 0 || plan.version > 1000000 { return .Err(.InvalidVersion) }
+    if !date_valid(plan.next_due_on) { return .Err(.InvalidDate) }
+    if plan.disposables.len() > 32 { return .Err(.TooManyItems) }
+    let ids: Vec<str> = []
+    for disposable in plan.disposables.clone() {
+        if disposable.tenant != plan.tenant || disposable.asset_id != plan.asset_id {
+            return .Err(.InvalidPlan)
+        }
+        if ids.contains(disposable.id.clone()) { return .Err(.InvalidPlan) }
+        ids.push(disposable.id.clone())
+        match validate_disposable(disposable) {
+            .Ok(_) => {},
+            .Err(error) => { return .Err(error) }
+        }
+    }
+    match plan.last_completed_on {
+        .Some(completed) => {
+            if !date_valid(completed) || completed >= plan.next_due_on {
+                return .Err(.InvalidDate)
+            }
+        },
+        .None => {}
+    }
+    .Ok(())
+}
+
+pub fn complete_pm_plan(plan: PmPlan, completed_on: str) -> Result<PmPlan, FieldError> {
+    match validate_pm_plan(plan) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !date_valid(completed_on) { return .Err(.InvalidDate) }
+    match plan.last_completed_on {
+        .Some(previous) => {
+            if completed_on < previous { return .Err(.InvalidDate) }
+        },
+        .None => {}
+    }
+    let .Some(next_due) = next_due_on(plan.recurrence, completed_on) else {
+        return .Err(.InvalidRecurrence)
+    }
+    let updated = PmPlan {
+        id: plan.id.clone(), tenant: plan.tenant.clone(), asset_id: plan.asset_id.clone(),
+        name: plan.name.clone(), recurrence: plan.recurrence, timezone: plan.timezone.clone(),
+        checklist: plan.checklist.clone(), disposables: plan.disposables.clone(),
+        last_completed_on: .Some(completed_on.clone()), next_due_on: next_due,
+        active: plan.active, version: plan.version + 1
+    }
+    match validate_pm_plan(updated) {
+        .Ok(_) => .Ok(updated),
+        .Err(error) => .Err(error)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Due-soon look-ahead
+// ---------------------------------------------------------------------------
+
+pub struct DueSoonItem {
+    pub plan_id: str
+    pub asset_id: str
+    pub kind: str
+    pub item_id: str
+    pub name: str
+    pub due_on: str
+    pub days_until_due: i64
+    pub overdue: bool
+    pub approval_required: bool
+    pub part_number: str
+}
+
+priv fn compare_text(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_due_items(a: DueSoonItem, b: DueSoonItem) -> Ordering {
+    let due = compare_text(a.due_on, b.due_on)
+    if due != .Equal { return due }
+    let asset = compare_text(a.asset_id, b.asset_id)
+    if asset != .Equal { return asset }
+    let kind = compare_text(a.kind, b.kind)
+    if kind != .Equal { return kind }
+    compare_text(a.item_id, b.item_id)
+}
+
+pub fn due_soon(
+    plans: Vec<PmPlan>,
+    now_date: str,
+    lookahead_days: u64
+) -> Result<Vec<DueSoonItem>, FieldError> {
+    if !date_valid(now_date) { return .Err(.InvalidDate) }
+    if lookahead_days > 1830 { return .Err(.InvalidRule) }
+    if plans.len() > 256 { return .Err(.TooManyItems) }
+    let .Some(horizon) = add_days_date(now_date, lookahead_days.to_i64()) else {
+        return .Err(.InvalidDate)
+    }
+    let items: Vec<DueSoonItem> = []
+    for plan in plans {
+        match validate_pm_plan(plan) {
+            .Ok(_) => {},
+            .Err(error) => { return .Err(error) }
+        }
+        if !plan.active { continue }
+        if plan.next_due_on <= horizon {
+            let .Some(days) = days_between_dates(now_date, plan.next_due_on) else {
+                return .Err(.InvalidDate)
+            }
+            items.push(DueSoonItem {
+                plan_id: plan.id.clone(), asset_id: plan.asset_id.clone(),
+                kind: "plan", item_id: plan.id.clone(), name: plan.name.clone(),
+                due_on: plan.next_due_on.clone(), days_until_due: days,
+                overdue: days < 0, approval_required: false, part_number: ""
+            })
+        }
+        for disposable in plan.disposables.clone() {
+            if !disposable.active || disposable.next_due_on > horizon { continue }
+            let .Some(days) = days_between_dates(now_date, disposable.next_due_on) else {
+                return .Err(.InvalidDate)
+            }
+            items.push(DueSoonItem {
+                plan_id: plan.id.clone(), asset_id: plan.asset_id.clone(),
+                kind: "disposable", item_id: disposable.id.clone(),
+                name: disposable.name.clone(), due_on: disposable.next_due_on.clone(),
+                days_until_due: days, overdue: days < 0,
+                approval_required: disposable.approval_required,
+                part_number: disposable.part_number.clone()
+            })
+        }
+    }
+    items.sort_by { a, b => compare_due_items(a, b) }
+    .Ok(items)
+}
+
+// ---------------------------------------------------------------------------
+// Opportunistic visit additions
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ApprovalState { NotRequired, Pending, Approved, Rejected }
+
+pub fn approval_state_name(state: ApprovalState) -> str {
+    match state {
+        .NotRequired => "not_required",
+        .Pending => "pending",
+        .Approved => "approved",
+        .Rejected => "rejected"
+    }
+}
+
+pub struct PartStock {
+    pub part_number: str
+    pub quantity_on_hand: u64
+}
+
+pub struct Opportunity {
+    pub visit_id: str
+    pub tenant: str
+    pub plan_id: str
+    pub asset_id: str
+    pub item_ids: Vec<str>
+    pub due_on: str
+    pub days_until_due: i64
+    pub requires_approval: bool
+    pub parts_ready: bool
+    pub missing_parts: Vec<str>
+    pub approval: ApprovalState
+    pub eligible: bool
+    pub reason: str
+}
+
+priv fn opportunity_reason(
+    plan_id: str,
+    due_on: str,
+    days_until_due: i64,
+    item_ids: Vec<str>,
+    requires_approval: bool,
+    parts_ready: bool,
+    missing_parts: Vec<str>,
+    approval: ApprovalState,
+    eligible: bool
+) -> str {
+    let items_text = ""
+    let first: bool = true
+    for item in item_ids {
+        if first {
+            items_text = item.clone()
+            first = false
+        } else {
+            items_text.push(",${item}")
+        }
+    }
+    let approval_text = if requires_approval {
+        approval_state_name(approval)
+    } else {
+        "not_required"
+    }
+    let parts_text = if parts_ready {
+        "ready"
+    } else {
+        let missing = ""
+        let first_missing: bool = true
+        for part in missing_parts {
+            if first_missing {
+                missing = part.clone()
+                first_missing = false
+            } else {
+                missing.push(",${part}")
+            }
+        }
+        "missing:${missing}"
+    }
+    let due_text = if days_until_due < 0 {
+        "overdue by ${0 - days_until_due} day(s)"
+    } else {
+        "due in ${days_until_due} day(s)"
+    }
+    let outcome = if eligible { "eligible" } else { "not_eligible" }
+    "PM plan ${plan_id}: ${due_text} on ${due_on}; due items: ${items_text}; approval: ${approval_text}; parts: ${parts_text}; ${outcome}"
+}
+
+pub fn evaluate_opportunity(
+    visit: ServiceCall,
+    plan: PmPlan,
+    now_date: str,
+    lookahead_days: u64,
+    parts: Vec<PartStock>,
+    approval: ApprovalState
+) -> Result<Option<Opportunity>, FieldError> {
+    match validate_call(visit) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    match validate_pm_plan(plan) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !date_valid(now_date) { return .Err(.InvalidDate) }
+    if lookahead_days > 1830 { return .Err(.InvalidRule) }
+    if visit.tenant != plan.tenant || visit.asset_id != plan.asset_id {
+        return .Ok(.None)
+    }
+    if !plan.active || is_terminal_visit(visit.status) {
+        return .Ok(.None)
+    }
+    let .Some(horizon) = add_days_date(now_date, lookahead_days.to_i64()) else {
+        return .Err(.InvalidDate)
+    }
+    let plan_due = plan.next_due_on <= horizon
+    let due_disposables: Vec<Disposable> = []
+    for disposable in plan.disposables.clone() {
+        if !disposable.active { continue }
+        if disposable.next_due_on <= horizon {
+            due_disposables.push(disposable.clone())
+        }
+    }
+    if !plan_due && due_disposables.is_empty() {
+        return .Ok(.None)
+    }
+    let item_ids: Vec<str> = []
+    let missing_parts: Vec<str> = []
+    let requires_approval: bool = false
+    let earliest_due_value = if plan_due {
+        plan.next_due_on.clone()
+    } else {
+        due_disposables[0].next_due_on.clone()
+    }
+    let .Some(earliest_days_value) = days_between_dates(now_date, earliest_due_value) else {
+        return .Err(.InvalidDate)
+    }
+    for disposable in due_disposables.clone() {
+        item_ids.push(disposable.id.clone())
+        if disposable.approval_required { requires_approval = true }
+        let .Some(days) = days_between_dates(now_date, disposable.next_due_on) else {
+            return .Err(.InvalidDate)
+        }
+        if disposable.next_due_on < earliest_due_value {
+            earliest_due_value = disposable.next_due_on.clone()
+            earliest_days_value = days
+        }
+        let available: u64 = 0
+        let found: bool = false
+        let stock_count = parts.len()
+        for pi in 0..stock_count {
+            if parts[pi].part_number == disposable.part_number {
+                available = parts[pi].quantity_on_hand
+                found = true
+            }
+        }
+        if !found || available < disposable.quantity {
+            if !missing_parts.contains(disposable.part_number.clone()) {
+                missing_parts.push(disposable.part_number.clone())
+            }
+        }
+    }
+    let parts_ready = missing_parts.is_empty()
+    let required_approval: ApprovalState = if requires_approval {
+        approval
+    } else {
+        .NotRequired
+    }
+    let approval_ok = !requires_approval || required_approval == .Approved
+    let eligible = parts_ready && approval_ok
+    let reason = opportunity_reason(
+        plan.id, earliest_due_value, earliest_days_value,
+        item_ids, requires_approval, parts_ready, missing_parts,
+        required_approval, eligible
+    )
+    .Ok(.Some(Opportunity {
+        visit_id: visit.id.clone(), tenant: visit.tenant.clone(),
+        plan_id: plan.id.clone(), asset_id: plan.asset_id.clone(), item_ids,
+        due_on: earliest_due_value, days_until_due: earliest_days_value,
+        requires_approval, parts_ready, missing_parts, approval: required_approval,
+        eligible, reason
+    }))
+}
+
+pub fn decide_opportunity(
+    opportunity: Opportunity,
+    approval: ApprovalState
+) -> Result<Opportunity, FieldError> {
+    if opportunity.requires_approval {
+        if approval == .NotRequired { return .Err(.InvalidApproval) }
+    } else if approval != .NotRequired {
+        return .Err(.InvalidApproval)
+    }
+    let approval_ok = !opportunity.requires_approval || approval == .Approved
+    let eligible = opportunity.parts_ready && approval_ok
+    let reason = opportunity_reason(
+        opportunity.plan_id, opportunity.due_on,
+        opportunity.days_until_due, opportunity.item_ids,
+        opportunity.requires_approval, opportunity.parts_ready,
+        opportunity.missing_parts, approval, eligible
+    )
+    .Ok(Opportunity {
+        visit_id: opportunity.visit_id.clone(), tenant: opportunity.tenant.clone(),
+        plan_id: opportunity.plan_id.clone(), asset_id: opportunity.asset_id.clone(),
+        item_ids: opportunity.item_ids.clone(), due_on: opportunity.due_on.clone(),
+        days_until_due: opportunity.days_until_due,
+        requires_approval: opportunity.requires_approval,
+        parts_ready: opportunity.parts_ready,
+        missing_parts: opportunity.missing_parts.clone(),
+        approval, eligible, reason
+    })
+}
+
+pub fn opportunity_key(opportunity: Opportunity) -> str {
+    "${opportunity.tenant}|${opportunity.visit_id}|${opportunity.plan_id}|${opportunity.due_on}"
+}
+
+// Attach an eligible opportunity to an existing visit as an optimistic-versioned
+// addition. The visit keeps its original window and service type.
+pub fn attach_opportunity(
+    visit: ServiceCall,
+    opportunity: Opportunity,
+    expected_version: u64,
+    now_utc: str
+) -> Result<ServiceCall, FieldError> {
+    match validate_call(visit) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    if expected_version != visit.version { return .Err(.VersionConflict) }
+    if opportunity.visit_id != visit.id || opportunity.tenant != visit.tenant ||
+        opportunity.asset_id != visit.asset_id {
+        return .Err(.NotEligible)
+    }
+    if !opportunity.eligible { return .Err(.NotEligible) }
+    if !opportunity.parts_ready { return .Err(.PartsNotReady) }
+    if opportunity.requires_approval && opportunity.approval != .Approved {
+        return .Err(.ApprovalRequired)
+    }
+    if is_terminal_visit(visit.status) { return .Err(.InvalidTransition) }
+    let .Some(updated_epoch) = parse_epoch(now_utc) else { return .Err(.InvalidTimestamp) }
+    let .Some(current_updated) = parse_epoch(visit.updated_at) else { return .Err(.InvalidTimestamp) }
+    if updated_epoch < current_updated { return .Err(.InvalidTimestamp) }
+    let updated = ServiceCall {
+        id: visit.id.clone(), tenant: visit.tenant.clone(),
+        customer_id: visit.customer_id.clone(), address_id: visit.address_id.clone(),
+        equipment_id: visit.equipment_id.clone(), asset_id: visit.asset_id.clone(),
+        technician_id: visit.technician_id.clone(), crew_id: visit.crew_id.clone(),
+        service_type: visit.service_type, status: visit.status,
+        window: visit.window.clone(), checklist_id: visit.checklist_id.clone(),
+        priority: visit.priority, version: visit.version + 1,
+        reschedule_count: visit.reschedule_count,
+        created_at: visit.created_at.clone(), updated_at: now_utc.clone(),
+        cancel_reason: .None,
+        add_on_plan_id: .Some(opportunity.plan_id.clone()),
+        add_on_item_ids: opportunity.item_ids.clone()
+    }
+    match validate_call(updated) {
+        .Ok(_) => .Ok(updated),
+        .Err(error) => .Err(error)
+    }
+}

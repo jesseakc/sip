@@ -1,0 +1,1852 @@
+namespace field_service
+
+// Synthetic native tests for the field-service plugin: service calls and
+// idempotent visit commands, recurring PM plans and opportunities, technician
+// briefings, customer coordination and deterministic messaging, and the
+// network-free calendar provider contract.
+
+priv fn t_window(starts_at: str, ends_at: str) -> TimeWindow {
+    TimeWindow {
+        starts_at: starts_at.clone(), ends_at: ends_at.clone(),
+        timezone: "UTC", local_start: "08:00", local_end: "12:00"
+    }
+}
+
+priv fn t_default_call() -> ServiceCall {
+    ServiceCall {
+        id: "V1", tenant: "north", customer_id: "C1", address_id: "AD1",
+        equipment_id: "EQ1", asset_id: "A1", technician_id: .Some("T1"),
+        crew_id: .Some("crew-north"), service_type: .PreventiveMaintenance,
+        status: .Scheduled, window: t_window("2026-02-01T16:00:00Z", "2026-02-01T20:00:00Z"),
+        checklist_id: .Some("T1"), priority: 2, version: 1, reschedule_count: 0,
+        created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+        cancel_reason: .None, add_on_plan_id: .None, add_on_item_ids: []
+    }
+}
+
+priv fn t_call(
+    id: str,
+    technician_id: Option<str>,
+    crew_id: Option<str>,
+    asset_id: str,
+    address_id: str,
+    status: VisitStatus,
+    window: TimeWindow
+) -> ServiceCall {
+    let base = t_default_call()
+    ServiceCall {
+        id: id.clone(), tenant: base.tenant.clone(), customer_id: base.customer_id.clone(),
+        address_id: address_id.clone(), equipment_id: base.equipment_id.clone(),
+        asset_id: asset_id.clone(), technician_id: technician_id.clone(), crew_id: crew_id.clone(),
+        service_type: base.service_type, status, window: window.clone(),
+        checklist_id: base.checklist_id.clone(), priority: base.priority,
+        version: base.version, reschedule_count: base.reschedule_count,
+        created_at: base.created_at.clone(), updated_at: base.updated_at.clone(),
+        cancel_reason: .None, add_on_plan_id: .None, add_on_item_ids: []
+    }
+}
+
+priv fn t_north_call() -> ServiceCall {
+    match fixture_call("north") {
+        .Some(call) => call,
+        .None => t_default_call()
+    }
+}
+
+priv fn t_create_request() -> CreateCallRequest {
+    CreateCallRequest {
+        id: "V2", customer_id: "C1", address_id: "AD1", equipment_id: "EQ1",
+        asset_id: "A1", technician_id: .Some("T1"), crew_id: .Some("crew-north"),
+        service_type: .Repair, window: t_window("2026-02-01T16:00:00Z", "2026-02-01T20:00:00Z"),
+        checklist_id: .Some("T1"), priority: 2
+    }
+}
+
+priv fn t_book_err(result: Result<VisitBook, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_unit_err(result: Result<(), FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_call_err(result: Result<ServiceCall, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_plan_err(result: Result<PmPlan, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_disposable_err(result: Result<Disposable, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_due_err(result: Result<Vec<DueSoonItem>, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_opportunity_err(result: Result<Option<Opportunity>, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_token_err(result: Result<ActionToken, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_verify_err(result: Result<VerifiedAction, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_coord_err(result: Result<CoordinationOutcome, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_messenger_err(result: Result<Messenger, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_sync_err(result: Result<ProviderSyncState, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_sync_plan_err(result: Result<Vec<SyncAction>, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_render_err(result: Result<RenderedMessage, FieldError>, expected: FieldError) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(error) => error == expected
+    }
+}
+
+priv fn t_secret() -> str { "synthetic-field-service-token-key-v1" }
+
+priv fn t_token_input(
+    token_id: str,
+    action: CoordinationAction,
+    nonce: str,
+    customer_id: str,
+    issued_at: str,
+    expires_at: str
+) -> ActionTokenInput {
+    ActionTokenInput {
+        token_id: token_id.clone(), tenant: "north", visit_id: "V1", action,
+        customer_id: customer_id.clone(), issued_at: issued_at.clone(),
+        expires_at: expires_at.clone(), nonce: nonce.clone()
+    }
+}
+
+priv fn t_north_preference() -> ContactPreference {
+    match fixture_contact_preference("north") {
+        .Some(value) => value,
+        .None => ContactPreference {
+            customer_id: "C1", tenant: "north", email: "dana@north.example",
+            phone: "+1-503-555-0101", preferred: .Email, email_consent: true,
+            sms_consent: false, timezone: "America/Los_Angeles", locale: "en-US"
+        }
+    }
+}
+
+priv fn t_south_preference() -> ContactPreference {
+    match fixture_contact_preference("south") {
+        .Some(value) => value,
+        .None => ContactPreference {
+            customer_id: "C1", tenant: "south", email: "mia@south.example",
+            phone: "+61-2-5550-0102", preferred: .Sms, email_consent: true,
+            sms_consent: true, timezone: "Australia/Sydney", locale: "en-AU"
+        }
+    }
+}
+
+priv fn t_vars() -> TemplateVars {
+    TemplateVars {
+        customer_name: "Dana North", visit_id: "V1",
+        window: "08:00-12:00 America/Los_Angeles",
+        address: "14 Harbor Way, Portland, OR", technician_name: "Nora Fields",
+        reason: "Customer requested cancellation", action_url: "https://sip.example/a/n1"
+    }
+}
+
+priv fn t_message_request(kind: MessageKind, version: u64) -> MessageRequest {
+    MessageRequest {
+        visit_id: "V1", customer_id: "C1", kind, template_version: version,
+        requested_channel: .None, customer_name: "Dana North",
+        address: "14 Harbor Way, Portland, OR",
+        window_text: "08:00-12:00 America/Los_Angeles",
+        technician_name: "Nora Fields", reason: "Customer requested cancellation",
+        action_url: "https://sip.example/a/n1", dedup_tag: ""
+    }
+}
+
+priv fn t_book_with_fixture() -> VisitBook {
+    let visits: Vec<ServiceCall> = [t_north_call()]
+    let records: Vec<IdempotencyRecord> = []
+    VisitBook { tenant: "north", visits, records }
+}
+
+priv fn t_customer() -> Customer {
+    match fixture_customer("north") {
+        .Some(value) => value,
+        .None => Customer {
+            id: "C1", tenant: "north", name: "North Cold Storage",
+            contact_name: "Dana North", email: "dana@north.example",
+            phone: "+1-503-555-0101"
+        }
+    }
+}
+
+priv fn t_address() -> ServiceAddress {
+    match fixture_address("north") {
+        .Some(value) => value,
+        .None => ServiceAddress {
+            id: "AD1", tenant: "north", line1: "14 Harbor Way",
+            city: "Portland", region_code: "OR", postal_code: "97209", country: "US",
+            access_notes: "Check in at loading dock; escort required", gate_code: "4821"
+        }
+    }
+}
+
+priv fn t_equipment() -> Equipment {
+    match fixture_equipment("north") {
+        .Some(value) => value,
+        .None => Equipment {
+            id: "EQ1", tenant: "north", asset_id: "A1", name: "North pump",
+            model: "NP-200", serial: "NP-0001", location_note: "Mechanical room B"
+        }
+    }
+}
+
+priv fn t_technician() -> Technician {
+    match fixture_technician("north") {
+        .Some(value) => value,
+        .None => Technician {
+            id: "T1", tenant: "north", name: "Nora Fields", crew_id: "crew-north",
+            role: .CrewLead, skills: ["pump", "electrical"], active: true
+        }
+    }
+}
+
+priv fn t_briefing_input() -> BriefingInput {
+    let visit = t_north_call()
+    let customer = t_customer()
+    let address = t_address()
+    let equipment = t_equipment()
+    let technician = t_technician()
+    let plan = match fixture_plan("north") {
+        .Some(value) => value,
+        .None => return BriefingInput {
+            visit: t_default_call(), customer: t_customer(), address: t_address(),
+            equipment: t_equipment(), technician: t_technician(), plan: .None,
+            parts: [], safety_docs: [], history: [], internal_notes: ""
+        }
+    }
+    let parts = match fixture_parts("north") {
+        .Some(value) => value,
+        .None => []
+    }
+    let docs = match fixture_safety_docs("north") {
+        .Some(value) => value,
+        .None => []
+    }
+    let history = match fixture_history("north") {
+        .Some(value) => value,
+        .None => []
+    }
+    BriefingInput {
+        visit, customer, address, equipment, technician, plan: .Some(plan),
+        parts, safety_docs: docs, history,
+        internal_notes: "Billing code NB-77; call ahead before arrival"
+    }
+}
+
+priv fn t_calendar_event() -> CalendarEvent {
+    match fixture_calendar_event("north") {
+        .Some(value) => value,
+        .None => CalendarEvent {
+            id: "EV1", tenant: "north", visit_id: "V1", technician_id: .Some("T1"),
+            customer_id: "C1", starts_at: "2026-01-12T16:00:00Z",
+            ends_at: "2026-01-12T20:00:00Z", timezone: "America/Los_Angeles",
+            summary: "North pump PM", location: "14 Harbor Way, Portland, OR",
+            details: "Annual preventive maintenance visit",
+            access_notes: "Check in at loading dock; escort required",
+            internal_notes: "Billing code NB-77; confirm parts kit before departure",
+            status: "confirmed", version: 3, audience: .Internal
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binding, fixture and error vocabulary
+// ---------------------------------------------------------------------------
+
+test "binding matches manifest and SDK telemetry conformance passes" {
+    let binding = binding()
+    let descriptor = binding.expected
+    assert descriptor.id == "sip-field-service"
+    assert descriptor.version == "0.1.0"
+    assert descriptor.sip_version == "0.1.0"
+    assert descriptor.plugin_type == "functional"
+    assert !descriptor.enabled_by_default
+    assert descriptor.permissions == ["field_service:read"]
+    assert descriptor.capabilities == ["sip_field_service_get"]
+    assert descriptor.dependencies.is_empty()
+    assert sdk.plugin_descriptor_valid(descriptor)
+    let report = sdk.check_conformance(binding)
+    assert report.failed.is_empty()
+    assert report.passed.len() == 12
+}
+
+test "synthetic north and south fixtures are isolated and expose brief data" {
+    let lookup = binding().lookup
+    let .Some(north_raw) = lookup("north", "V1") else { assert false; return }
+    assert north_raw.starts_with("{\"data\":{")
+    assert north_raw.contains("\"visit_id\":\"V1\"")
+    assert north_raw.contains("\"name\":\"North Cold Storage\"")
+    assert north_raw.contains("\"line1\":\"14 Harbor Way\"")
+    assert north_raw.contains("\"name\":\"North pump\"")
+    assert north_raw.contains("\"name\":\"Nora Fields\"")
+    assert north_raw.contains("\"service_type\":\"PM\"")
+    assert north_raw.contains("\"status\":\"SCHEDULED\"")
+    assert north_raw.contains("\"timezone\":\"America/Los_Angeles\"")
+    assert north_raw.contains("\"template_id\":\"T1\"")
+    assert north_raw.contains("\"part_number\":\"NP-FLT\"")
+    assert north_raw.contains("\"title\":\"Lockout tagout procedure\"")
+    assert north_raw.contains("\"kind\":\"annual\"")
+    assert !north_raw.contains("South Market")
+
+    let .Some(south_raw) = lookup("south", "V1") else { assert false; return }
+    assert south_raw.contains("\"name\":\"South Market\"")
+    assert south_raw.contains("\"line1\":\"9 Quay Street\"")
+    assert south_raw.contains("\"name\":\"South fan\"")
+    assert south_raw.contains("\"name\":\"Sam Rivera\"")
+    assert south_raw.contains("\"service_type\":\"REPAIR\"")
+    assert south_raw.contains("\"status\":\"CONFIRMED\"")
+    assert south_raw.contains("\"timezone\":\"Australia/Sydney\"")
+    assert south_raw.contains("\"kind\":\"quarterly\"")
+    assert !south_raw.contains("North Cold Storage")
+
+    assert lookup("north", "V9").is_none()
+    assert lookup("east", "V1").is_none()
+    assert lookup("north", "bad key").is_none()
+    assert validate_call(t_north_call()).is_ok()
+    assert validate_customer(t_customer()).is_ok()
+    assert error_code(.VersionConflict) == "version_conflict"
+    assert error_code(.IdempotencyConflict) == "idempotency_conflict"
+    assert error_code(.TokenExpired) == "token_expired"
+    assert error_code(.MissingConsent) == "missing_consent"
+    assert error_code(.ProviderRevoked) == "provider_revoked"
+    assert error_code(.ExternalIdConflict) == "external_id_conflict"
+    assert error_code(.InvalidRule) == "invalid_rule"
+    assert token_valid("north_1") && !token_valid("north 1") && !token_valid("")
+    assert timezone_valid("UTC") && timezone_valid("America/Los_Angeles")
+    assert !timezone_valid("America//Los_Angeles") && !timezone_valid("/UTC")
+    assert timestamp_valid("2026-01-12T16:00:00Z")
+    assert !timestamp_valid("2026-01-12T16:00:00+00:00")
+    assert parse_epoch("2026-01-12T16:00:00Z").is_some()
+    assert seconds_between("2026-01-12T16:00:00Z", "2026-01-12T18:00:00Z") == .Some(7200)
+    assert add_epoch_seconds("2026-01-12T23:00:00Z", 7200) ==
+        .Some("2026-01-13T01:00:00Z")
+}
+
+// ---------------------------------------------------------------------------
+// Service call / visit model
+// ---------------------------------------------------------------------------
+
+test "service calls validate time windows, status transitions and optimistic versions" {
+    assert validate_call(t_north_call()).is_ok()
+    let bad_id = t_default_call()
+    bad_id.id = "bad id"
+    assert t_unit_err(validate_call(bad_id), .InvalidIdentifier)
+    let bad_priority = t_default_call()
+    bad_priority.priority = 0
+    assert t_unit_err(validate_call(bad_priority), .InvalidText)
+    let bad_version = t_default_call()
+    bad_version.version = 0
+    assert t_unit_err(validate_call(bad_version), .InvalidVersion)
+    let bad_cancel = t_default_call()
+    bad_cancel.status = .Cancelled
+    assert t_unit_err(validate_call(bad_cancel), .ReasonRequired)
+    let weird_reason = t_default_call()
+    weird_reason.status = .Cancelled
+    weird_reason.cancel_reason = .Some("ok")
+    assert validate_call(weird_reason).is_ok()
+
+    let bad_window = t_window("2026-02-01T20:00:00Z", "2026-02-01T16:00:00Z")
+    assert t_unit_err(validate_window(bad_window), .InvalidTimeWindow)
+    let long_window = t_window("2026-02-01T00:00:00Z", "2026-02-10T00:00:00Z")
+    assert t_unit_err(validate_window(long_window), .InvalidTimeWindow)
+    let valid_tz = t_window("2026-02-01T16:00:00Z", "2026-02-01T20:00:00Z")
+    valid_tz.timezone = "Mars/Olympus"
+    assert validate_window(valid_tz).is_ok()
+    let invalid_tz = t_window("2026-02-01T16:00:00Z", "2026-02-01T20:00:00Z")
+    invalid_tz.timezone = "not a zone"
+    assert t_unit_err(validate_window(invalid_tz), .InvalidTimezone)
+    let bad_local = t_window("2026-02-01T16:00:00Z", "2026-02-01T20:00:00Z")
+    bad_local.local_start = "12:00"
+    bad_local.local_end = "08:00"
+    assert t_unit_err(validate_window(bad_local), .InvalidTimeWindow)
+    assert parse_service_type("PM") == .Some(.PreventiveMaintenance)
+    assert parse_service_type("REPAIR") == .Some(.Repair)
+    assert parse_service_type("OTHER").is_none()
+    assert service_type_name(.PreventiveMaintenance) == "PM"
+    assert visit_status_name(.InProgress) == "IN_PROGRESS"
+    assert parse_visit_status("CONFIRMED") == .Some(.Confirmed)
+    assert parse_visit_status("UNKNOWN").is_none()
+    assert parse_technician_role("crew_lead") == .Some(.CrewLead)
+
+    assert can_transition_visit(.Draft, .Scheduled)
+    assert !can_transition_visit(.Draft, .Confirmed)
+    assert can_transition_visit(.Scheduled, .Confirmed)
+    assert can_transition_visit(.Scheduled, .EnRoute)
+    assert can_transition_visit(.Scheduled, .InProgress)
+    assert can_transition_visit(.Scheduled, .Cancelled)
+    assert !can_transition_visit(.Confirmed, .Confirmed)
+    assert can_transition_visit(.InProgress, .Completed)
+    assert !can_transition_visit(.Completed, .Cancelled)
+    assert !can_transition_visit(.Cancelled, .Scheduled)
+    assert is_terminal_visit(.Completed) && is_terminal_visit(.Cancelled)
+    assert is_active_visit(.EnRoute) && !is_active_visit(.Draft)
+
+    let call = t_north_call()
+    let confirmed = match advance_status(call, .Confirmed, 3, "2026-01-06T00:00:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert confirmed.status == .Confirmed
+    assert confirmed.version == 4
+    assert confirmed.updated_at == "2026-01-06T00:00:00Z"
+    assert t_call_err(advance_status(call, .Confirmed, 2, "2026-01-06T00:00:00Z"),
+        .VersionConflict)
+    assert t_call_err(advance_status(call, .Completed, 3, "2026-01-06T00:00:00Z"),
+        .InvalidTransition)
+    assert t_call_err(advance_status(call, .Cancelled, 3, "2026-01-06T00:00:00Z"),
+        .InvalidAction)
+    assert t_call_err(advance_status(call, .Confirmed, 3, "2026-01-01T00:00:00Z"),
+        .InvalidTimestamp)
+    assert t_call_err(advance_status(call, .Confirmed, 3, "bad"), .InvalidTimestamp)
+}
+
+test "conflict detection is half-open and scoped by tenant and active status" {
+    let existing = t_call(
+        "V1", .Some("T1"), .Some("crew-north"), "A1", "AD1", .Scheduled,
+        t_window("2026-02-01T16:00:00Z", "2026-02-01T20:00:00Z"))
+    let tech = t_call(
+        "V2", .Some("T1"), .Some("crew-other"), "A2", "AD2", .Scheduled,
+        t_window("2026-02-01T17:00:00Z", "2026-02-01T19:00:00Z"))
+    let tech_conflicts = detect_conflicts(tech, [existing.clone()])
+    assert tech_conflicts.len() == 1
+    assert tech_conflicts[0].kind == .TechnicianOverlap
+    assert tech_conflicts[0].existing_id == "V1"
+
+    let crew = t_call(
+        "V3", .Some("T9"), .Some("crew-north"), "A2", "AD2", .Scheduled,
+        t_window("2026-02-01T15:00:00Z", "2026-02-01T16:30:00Z"))
+    let crew_conflicts = detect_conflicts(crew, [existing.clone()])
+    assert crew_conflicts.len() == 1 && crew_conflicts[0].kind == .CrewOverlap
+
+    let equipment = t_call(
+        "V4", .Some("T9"), .Some("crew-other"), "A1", "AD2", .Scheduled,
+        t_window("2026-02-01T16:00:00Z", "2026-02-01T17:00:00Z"))
+    let equipment_conflicts = detect_conflicts(equipment, [existing.clone()])
+    assert equipment_conflicts.len() == 1 && equipment_conflicts[0].kind == .EquipmentOverlap
+
+    let address = t_call(
+        "V5", .Some("T9"), .Some("crew-other"), "A2", "AD1", .Scheduled,
+        t_window("2026-02-01T19:00:00Z", "2026-02-01T21:00:00Z"))
+    let address_conflicts = detect_conflicts(address, [existing.clone()])
+    assert address_conflicts.len() == 1 && address_conflicts[0].kind == .AddressOverlap
+
+    let same_all = t_call(
+        "V6", .Some("T1"), .Some("crew-north"), "A1", "AD1", .Scheduled,
+        t_window("2026-02-01T16:00:00Z", "2026-02-01T20:00:00Z"))
+    assert detect_conflicts(same_all, [existing.clone()]).len() == 4
+    assert has_conflict(same_all, [existing.clone()])
+
+    let touching = t_call(
+        "V7", .Some("T1"), .Some("crew-north"), "A1", "AD1", .Scheduled,
+        t_window("2026-02-01T20:00:00Z", "2026-02-01T22:00:00Z"))
+    assert detect_conflicts(touching, [existing.clone()]).is_empty()
+
+    let cancelled_existing = existing.clone()
+    cancelled_existing.status = .Cancelled
+    cancelled_existing.cancel_reason = .Some("Customer cancelled")
+    assert detect_conflicts(same_all, [cancelled_existing]).is_empty()
+
+    let other_tenant = existing.clone()
+    other_tenant.tenant = "south"
+    assert detect_conflicts(same_all, [other_tenant]).is_empty()
+    assert detect_conflicts(same_all, [same_all.clone()]).is_empty()
+    let cancelled_candidate = same_all.clone()
+    cancelled_candidate.status = .Cancelled
+    cancelled_candidate.cancel_reason = .Some("Customer cancelled")
+    assert detect_conflicts(cancelled_candidate, [existing]).is_empty()
+    assert conflict_kind_name(.TechnicianOverlap) == "technician_overlap"
+}
+
+test "visit book create, reschedule and cancel are optimistic and idempotent" {
+    let .Ok(empty) = new_visit_book("north") else { assert false; return }
+    let request = t_create_request()
+    let .Ok(created) = apply_create(empty, request, "create-1", "2026-01-05T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert created.visits.len() == 1
+    assert created.visits[0].id == "V2"
+    assert created.visits[0].version == 1
+    assert created.visits[0].status == .Scheduled
+    assert created.records.len() == 1
+    assert created.records[0].action == "create"
+    assert hash_hex_valid(created.records[0].digest)
+    assert validate_visit_book(created).is_ok()
+
+    let .Ok(replayed) = apply_create(created, request, "create-1", "2026-01-05T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert replayed.visits.len() == 1
+    assert replayed.records.len() == 1
+    assert replayed.visits[0].version == 1
+
+    let mut_changed = request.clone()
+    mut_changed.priority = 4
+    assert t_book_err(apply_create(created, mut_changed, "create-1", "2026-01-05T00:00:00Z"),
+        .IdempotencyConflict)
+    assert t_book_err(apply_create(created, request, "create-2", "2026-01-05T00:00:00Z"),
+        .DuplicateVisit)
+    assert t_book_err(apply_create(empty, t_create_request(), "bad key", "2026-01-05T00:00:00Z"),
+        .InvalidIdempotencyKey)
+
+    let conflict_request = t_create_request()
+    conflict_request.id = "V3"
+    conflict_request.asset_id = "A2"
+    assert t_book_err(apply_create(created, conflict_request, "create-3", "2026-01-05T00:00:00Z"),
+        .VisitConflict)
+
+    let reschedule = RescheduleRequest {
+        call_id: "V2", expected_version: 1,
+        window: t_window("2026-02-03T16:00:00Z", "2026-02-03T20:00:00Z")
+    }
+    let .Ok(rescheduled) = apply_reschedule(created, reschedule, "resched-1", "2026-01-06T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert rescheduled.visits[0].version == 2
+    assert rescheduled.visits[0].reschedule_count == 1
+    assert rescheduled.visits[0].window.starts_at == "2026-02-03T16:00:00Z"
+    assert rescheduled.visits[0].updated_at == "2026-01-06T00:00:00Z"
+    let .Ok(replay_resched) = apply_reschedule(rescheduled, reschedule, "resched-1", "2026-01-06T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert replay_resched.visits[0].version == 2
+    let reschedule_changed = RescheduleRequest {
+        call_id: "V2", expected_version: 1,
+        window: t_window("2026-02-04T16:00:00Z", "2026-02-04T20:00:00Z")
+    }
+    assert t_book_err(apply_reschedule(rescheduled, reschedule_changed, "resched-1", "2026-01-06T00:00:00Z"),
+        .IdempotencyConflict)
+    assert t_book_err(apply_reschedule(rescheduled, reschedule_changed, "resched-2", "2026-01-06T00:00:00Z"),
+        .VersionConflict)
+    let stale = RescheduleRequest {
+        call_id: "V2", expected_version: 1,
+        window: t_window("2026-02-05T16:00:00Z", "2026-02-05T20:00:00Z")
+    }
+    assert t_book_err(apply_reschedule(rescheduled, stale, "resched-3", "2026-01-07T00:00:00Z"),
+        .VersionConflict)
+    let missing = RescheduleRequest {
+        call_id: "V9", expected_version: 1,
+        window: t_window("2026-02-05T16:00:00Z", "2026-02-05T20:00:00Z")
+    }
+    assert t_book_err(apply_reschedule(rescheduled, missing, "resched-4", "2026-01-07T00:00:00Z"),
+        .VisitNotFound)
+
+    let cancel = CancelRequest { call_id: "V2", expected_version: 2, reason: "Customer requested cancellation" }
+    let .Ok(cancelled) = apply_cancel(rescheduled, cancel, "cancel-1", "2026-01-07T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert cancelled.visits[0].status == .Cancelled
+    assert cancelled.visits[0].version == 3
+    assert cancelled.visits[0].cancel_reason == .Some("Customer requested cancellation")
+    let .Ok(replay_cancel) = apply_cancel(rescheduled, cancel, "cancel-1", "2026-01-07T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert replay_cancel.visits[0].version == 3
+    let second_cancel = CancelRequest { call_id: "V2", expected_version: 3, reason: "Duplicate attempt" }
+    assert t_book_err(apply_cancel(cancelled, second_cancel, "cancel-2", "2026-01-08T00:00:00Z"),
+        .InvalidTransition)
+    let no_reason = CancelRequest { call_id: "V2", expected_version: 2, reason: "" }
+    assert t_book_err(apply_cancel(rescheduled, no_reason, "cancel-3", "2026-01-07T00:00:00Z"),
+        .ReasonRequired)
+    let cancel_after = CancelRequest { call_id: "V2", expected_version: 3, reason: "Too late" }
+    assert t_book_err(apply_cancel(cancelled, cancel_after, "cancel-4", "2026-01-08T00:00:00Z"),
+        .InvalidTransition)
+    let reschedule_cancelled = RescheduleRequest {
+        call_id: "V2", expected_version: 3,
+        window: t_window("2026-02-06T16:00:00Z", "2026-02-06T20:00:00Z")
+    }
+    assert t_book_err(apply_reschedule(cancelled, reschedule_cancelled, "resched-5", "2026-01-08T00:00:00Z"),
+        .InvalidTransition)
+    assert validate_visit_book(cancelled).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Recurring PM plans, disposables and opportunistic additions
+// ---------------------------------------------------------------------------
+
+test "recurrence covers annual through custom with month-end clamping" {
+    let annual = parse_recurrence("annual") ?? assert false
+    let biannual = parse_recurrence("biannual") ?? assert false
+    let quarterly = parse_recurrence("quarterly") ?? assert false
+    let monthly = parse_recurrence("monthly") ?? assert false
+    let weekly = parse_recurrence("weekly") ?? assert false
+    let biweekly = parse_recurrence("biweekly") ?? assert false
+    let custom = parse_recurrence("custom:10d") ?? assert false
+    assert annual.kind == .Annual && annual.custom_days == 0
+    assert biannual.kind == .Biannual
+    assert quarterly.kind == .Quarterly
+    assert monthly.kind == .Monthly
+    assert weekly.kind == .Weekly
+    assert biweekly.kind == .Biweekly
+    assert custom.kind == .Custom && custom.custom_days == 10
+    assert recurrence_valid(annual) && recurrence_valid(custom)
+    assert !recurrence_valid(Recurrence { kind: .Custom, custom_days: 0 })
+    assert !recurrence_valid(Recurrence { kind: .Annual, custom_days: 2 })
+    assert parse_recurrence("custom:0d").is_none()
+    assert parse_recurrence("custom:367d").is_none()
+    assert parse_recurrence("custom:014d").is_none()
+    assert parse_recurrence("hourly").is_none()
+    assert recurrence_label(custom) == "custom:10d"
+    assert recurrence_kind_name(.Biannual) == "biannual"
+
+    assert next_due_on(annual, "2025-02-28") == .Some("2026-02-28")
+    assert next_due_on(annual, "2024-02-29") == .Some("2025-02-28")
+    assert next_due_on(biannual, "2025-08-31") == .Some("2026-02-28")
+    assert next_due_on(quarterly, "2025-11-30") == .Some("2026-02-28")
+    assert next_due_on(monthly, "2026-01-31") == .Some("2026-02-28")
+    assert next_due_on(monthly, "2025-12-15") == .Some("2026-01-15")
+    assert next_due_on(weekly, "2026-01-01") == .Some("2026-01-08")
+    assert next_due_on(biweekly, "2026-01-01") == .Some("2026-01-15")
+    assert next_due_on(custom, "2026-01-01") == .Some("2026-01-11")
+    assert next_due_on(annual, "bad").is_none()
+    assert add_months_date("2025-12-15", 1) == .Some("2026-01-15")
+    assert add_days_date("2025-12-31", 1) == .Some("2026-01-01")
+    assert days_between_dates("2026-01-05", "2026-01-12") == .Some(7)
+    assert date_valid("2024-02-29") && !date_valid("2025-02-29")
+    assert !date_valid("2026-13-01") && !date_valid("2026-1-01")
+}
+
+test "checklist snapshots, disposables, plans and due-soon look-ahead are deterministic" {
+    let .Some(checklist) = fixture_checklist("north") else { assert false; return }
+    assert validate_checklist_snapshot(checklist).is_ok()
+    let digest = checklist_snapshot_digest(checklist)
+    assert hash_hex_valid(digest)
+    assert checklist_snapshot_digest(checklist) == digest
+    let duplicate = ChecklistSnapshot {
+        template_id: "T1", template_version: 1, captured_at: "2026-01-01T00:00:00Z",
+        items: [
+            ChecklistItemSnapshot { id: "I1", key: "k1", kind: "PASS_FAIL", prompt: "Check one", required: true },
+            ChecklistItemSnapshot { id: "I1", key: "k2", kind: "TEXT", prompt: "Check two", required: false }
+        ]
+    }
+    assert t_unit_err(validate_checklist_snapshot(duplicate), .DuplicateChecklistItem)
+    let bad_kind = ChecklistSnapshot {
+        template_id: "T1", template_version: 1, captured_at: "2026-01-01T00:00:00Z",
+        items: [
+            ChecklistItemSnapshot { id: "I1", key: "k1", kind: "BOGUS", prompt: "Check one", required: true }
+        ]
+    }
+    assert t_unit_err(validate_checklist_snapshot(bad_kind), .InvalidChecklist)
+    let empty = ChecklistSnapshot {
+        template_id: "T1", template_version: 1, captured_at: "2026-01-01T00:00:00Z",
+        items: []
+    }
+    assert t_unit_err(validate_checklist_snapshot(empty), .InvalidChecklist)
+    let snapshot = snapshot_checklist(
+        "T1", 2, "2026-01-01T00:00:00Z",
+        [ChecklistItemSnapshot { id: "I1", key: "k1", kind: "PHOTO", prompt: "Attach photo", required: false }])
+    assert snapshot.is_ok()
+
+    let .Some(plan) = fixture_plan("north") else { assert false; return }
+    assert validate_pm_plan(plan).is_ok()
+    let disposable = plan.disposables[0].clone()
+    assert disposable.part_number == "NP-FLT"
+    let replaced = match replace_disposable(disposable, "2026-01-12") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert replaced.last_replaced_on == .Some("2026-01-12")
+    assert replaced.next_due_on == "2027-01-12"
+    assert t_disposable_err(replace_disposable(disposable, "2025-01-01"), .InvalidDate)
+    assert t_disposable_err(replace_disposable(disposable, "bad"), .InvalidDate)
+
+    let completed = match complete_pm_plan(plan, "2026-01-12") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert completed.last_completed_on == .Some("2026-01-12")
+    assert completed.next_due_on == "2027-01-12"
+    assert completed.version == plan.version + 1
+    assert t_plan_err(complete_pm_plan(plan, "2025-01-01"), .InvalidDate)
+    let bad_plan = plan.clone()
+    bad_plan.timezone = "invalid zone"
+    assert t_unit_err(validate_pm_plan(bad_plan), .InvalidTimezone)
+
+    let items = match due_soon([plan.clone()], "2026-01-05", 30) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert items.len() == 3
+    assert items[0].kind == "disposable" && items[0].item_id == "D1"
+    assert items[1].kind == "disposable" && items[1].item_id == "D2"
+    assert items[1].approval_required
+    assert items[2].kind == "plan" && items[2].item_id == "PM1"
+    assert items[2].days_until_due == 7 && !items[2].overdue
+    assert items[2].asset_id == "A1"
+
+    let empty_window = match due_soon([plan.clone()], "2026-01-05", 3) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert empty_window.is_empty()
+    let overdue = match due_soon([plan.clone()], "2026-01-13", 0) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert overdue.len() == 3
+    assert overdue[0].overdue && overdue[0].days_until_due == -1
+    let inactive = plan.clone()
+    inactive.active = false
+    let skipped = match due_soon([inactive], "2026-01-05", 30) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert skipped.is_empty()
+    assert t_due_err(due_soon([plan.clone()], "bad", 30), .InvalidDate)
+    assert t_due_err(due_soon([plan], "2026-01-05", 2000), .InvalidRule)
+}
+
+test "opportunistic visit additions require approval, parts readiness and explainable reasons" {
+    let visit = t_north_call()
+    let .Some(plan) = fixture_plan("north") else { assert false; return }
+    let short_parts: Vec<PartStock> = [
+        PartStock { part_number: "NP-FLT", quantity_on_hand: 2 },
+        PartStock { part_number: "NP-BLT", quantity_on_hand: 0 }
+    ]
+    let first = match evaluate_opportunity(visit, plan, "2026-01-05", 10, short_parts, .Pending) {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => { assert false; return }
+        .Err(_) => { assert false; return }
+    }
+    assert first.plan_id == "PM1" && first.asset_id == "A1"
+    assert first.item_ids == ["D1", "D2"]
+    assert first.due_on == "2026-01-12"
+    assert first.days_until_due == 7
+    assert first.requires_approval
+    assert !first.parts_ready
+    assert first.missing_parts == ["NP-BLT"]
+    assert !first.eligible
+    assert first.reason.contains("PM plan PM1")
+    assert first.reason.contains("due in 7 day(s)")
+    assert first.reason.contains("approval: pending")
+    assert first.reason.contains("parts: missing:NP-BLT")
+    assert first.reason.contains("not_eligible")
+    assert opportunity_key(first) == "north|V1|PM1|2026-01-12"
+
+    let ready_parts: Vec<PartStock> = [
+        PartStock { part_number: "NP-FLT", quantity_on_hand: 2 },
+        PartStock { part_number: "NP-BLT", quantity_on_hand: 1 }
+    ]
+    let pending = match evaluate_opportunity(visit, plan, "2026-01-05", 10, ready_parts, .Pending) {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => { assert false; return }
+        .Err(_) => { assert false; return }
+    }
+    assert pending.requires_approval && pending.parts_ready && !pending.eligible
+    assert pending.reason.contains("approval: pending")
+    assert pending.reason.contains("parts: ready")
+    let approved = match decide_opportunity(pending, .Approved) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert approved.eligible && approved.approval == .Approved
+    assert approved.reason.contains("approval: approved") && approved.reason.contains("eligible")
+    let rejected = match decide_opportunity(pending, .Rejected) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert !rejected.eligible && rejected.reason.contains("approval: rejected")
+    let bad_decision = decide_opportunity(pending, .NotRequired)
+    assert match bad_decision { .Err(error) => error == .InvalidApproval, .Ok(_) => false }
+
+    let attached = match attach_opportunity(visit, approved, visit.version, "2026-01-06T00:00:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert attached.version == visit.version + 1
+    assert attached.add_on_plan_id == .Some("PM1")
+    assert attached.add_on_item_ids == ["D1", "D2"]
+    assert validate_call(attached).is_ok()
+    assert t_call_err(attach_opportunity(visit, first, visit.version, "2026-01-06T00:00:00Z"),
+        .NotEligible)
+    let not_ready = attach_opportunity(visit, pending, visit.version, "2026-01-06T00:00:00Z")
+    assert t_call_err(not_ready, .NotEligible)
+    let stale_attach = attach_opportunity(visit, approved, 2, "2026-01-06T00:00:00Z")
+    assert t_call_err(stale_attach, .VersionConflict)
+
+    let too_far = evaluate_opportunity(visit, plan, "2026-01-05", 3, ready_parts, .Pending)
+    assert match too_far { .Ok(.None) => true, _ => false }
+    let other_asset = visit.clone()
+    other_asset.asset_id = "A9"
+    let no_match = evaluate_opportunity(other_asset, plan, "2026-01-05", 30, ready_parts, .Pending)
+    assert match no_match { .Ok(.None) => true, _ => false }
+
+    let south_plan = match fixture_plan("south") {
+        .Some(value) => value,
+        .None => { assert false; return }
+    }
+    let .Some(south_visit) = fixture_call("south") else { assert false; return }
+    let south_parts: Vec<PartStock> = [PartStock { part_number: "SF-BLT", quantity_on_hand: 1 }]
+    let south_opp = match evaluate_opportunity(south_visit, south_plan, "2026-01-05", 10, south_parts, .NotRequired) {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => { assert false; return }
+        .Err(_) => { assert false; return }
+    }
+    assert !south_opp.requires_approval && south_opp.parts_ready && south_opp.eligible
+    assert south_opp.reason.contains("approval: not_required")
+    assert south_opp.item_ids == ["D1"]
+
+    let bad_now = evaluate_opportunity(t_north_call(), plan, "bad", 10, south_parts, .NotRequired)
+    assert t_opportunity_err(bad_now, .InvalidDate)
+}
+
+// ---------------------------------------------------------------------------
+// Technician briefing
+// ---------------------------------------------------------------------------
+
+priv fn t_briefing_text(briefing: TechnicianBriefing) -> str {
+    let out = ""
+    for section in briefing.sections.clone() {
+        out.push("${section.key}|")
+        for field in section.fields {
+            out.push("${field.name}=${field.value}|")
+        }
+    }
+    out
+}
+
+priv fn t_section_present(briefing: TechnicianBriefing, key: str) -> bool {
+    for section in briefing.sections {
+        if section.key == key { return true }
+    }
+    false
+}
+
+test "technician briefing filters fields and sections by role" {
+    let input = t_briefing_input()
+    let tech = match build_briefing(input, .Technician, "2026-01-06T08:00:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert tech.visit_id == "V1" && tech.role == .Technician
+    assert t_section_present(tech, "customer")
+    assert t_section_present(tech, "site")
+    assert t_section_present(tech, "equipment")
+    assert t_section_present(tech, "checklist")
+    assert t_section_present(tech, "parts")
+    assert t_section_present(tech, "safety")
+    assert t_section_present(tech, "history")
+    assert tech.denied_sections.is_empty()
+    let tech_text = t_briefing_text(tech)
+    assert tech_text.contains("North Cold Storage")
+    assert tech_text.contains("14 Harbor Way")
+    assert tech_text.contains("Check in at loading dock")
+    assert tech_text.contains("4821")
+    assert tech_text.contains("North pump")
+    assert tech_text.contains("template T1 v2")
+    assert tech_text.contains("Any visible fluid leak?")
+    assert tech_text.contains("NP-FLT Pump filter qty=1 ready approval=none")
+    assert tech_text.contains("Lockout tagout procedure")
+    assert tech_text.contains("Annual PM completed")
+    assert !tech_text.contains("NB-77")
+    assert !tech_text.contains("Internal billing")
+    assert tech.redacted_fields.contains("internal_notes")
+    assert tech.redacted_fields.contains("history")
+
+    let lead = match build_briefing(input, .CrewLead, "2026-01-06T08:00:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    let lead_text = t_briefing_text(lead)
+    assert lead_text.contains("Billing code NB-77")
+    assert lead_text.contains("Internal billing code NB-77")
+    assert lead_text.contains("4821")
+    assert lead_text.contains("Lockout tagout procedure")
+    assert lead.denied_sections.is_empty()
+    assert lead.redacted_fields.is_empty()
+
+    let dispatcher = match build_briefing(input, .Dispatcher, "2026-01-06T08:00:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    let dispatch_text = t_briefing_text(dispatcher)
+    assert dispatch_text.contains("North Cold Storage")
+    assert dispatch_text.contains("Dana North")
+    assert dispatch_text.contains("14 Harbor Way")
+    assert dispatch_text.contains("North pump")
+    assert dispatch_text.contains("Any visible fluid leak?")
+    assert dispatch_text.contains("NP-FLT Pump filter")
+    assert !dispatch_text.contains("4821")
+    assert !dispatch_text.contains("Check in at loading dock")
+    assert !dispatch_text.contains("Lockout tagout")
+    assert !dispatch_text.contains("Billing code NB-77")
+    assert !dispatch_text.contains("Annual PM completed")
+    assert dispatcher.denied_sections.contains("safety")
+    assert dispatcher.denied_sections.contains("history")
+    assert dispatcher.redacted_fields.contains("access_notes")
+    assert dispatcher.redacted_fields.contains("gate_code")
+    assert dispatcher.redacted_fields.contains("internal_notes")
+    assert dispatcher.redacted_fields.contains("safety_docs")
+    assert dispatcher.redacted_fields.contains("history")
+    assert !t_section_present(dispatcher, "safety")
+    assert !t_section_present(dispatcher, "history")
+
+    assert briefing_field_visible(.CrewLead, "internal_notes")
+    assert !briefing_field_visible(.Technician, "internal_notes")
+    assert briefing_field_visible(.Technician, "gate_code")
+    assert !briefing_field_visible(.Dispatcher, "gate_code")
+    assert briefing_field_visible(.Dispatcher, "parts")
+    assert briefing_role_name(.Dispatcher) == "dispatcher"
+    assert parse_briefing_role("crew_lead") == .Some(.CrewLead)
+    assert parse_briefing_role("owner").is_none()
+
+    let mismatch_input = t_briefing_input()
+    mismatch_input.customer.id = "C9"
+    let mismatch = build_briefing(mismatch_input, .Technician, "2026-01-06T08:00:00Z")
+    assert match mismatch { .Err(error) => error == .BriefingMismatch, .Ok(_) => false }
+    let bad_time = build_briefing(input, .Technician, "bad")
+    assert match bad_time { .Err(error) => error == .InvalidTimestamp, .Ok(_) => false }
+
+    let no_plan_input = t_briefing_input()
+    no_plan_input.plan = .None
+    let no_plan = match build_briefing(no_plan_input, .Technician, "2026-01-06T08:00:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert t_briefing_text(no_plan).contains("template T1 (no snapshot available)")
+}
+
+// ---------------------------------------------------------------------------
+// Customer coordination, action tokens and deterministic messaging
+// ---------------------------------------------------------------------------
+
+test "contact preferences honor consent and preferred channel fallback" {
+    let north = t_north_preference()
+    let south = t_south_preference()
+    assert validate_contact_preference(north).is_ok()
+    assert validate_contact_preference(south).is_ok()
+    assert allowed_channels(north) == [.Email]
+    assert allowed_channels(south) == [.Email, .Sms]
+    assert choose_channel(north) == .Some(.Email)
+    assert choose_channel(south) == .Some(.Sms)
+    let fallback = north.clone()
+    fallback.preferred = .Sms
+    assert choose_channel(fallback) == .Some(.Email)
+    let none = north.clone()
+    none.email_consent = false
+    none.sms_consent = false
+    assert allowed_channels(none).is_empty()
+    assert choose_channel(none).is_none()
+    let phone_pref = south.clone()
+    phone_pref.preferred = .Phone
+    assert choose_channel(phone_pref) == .Some(.Email)
+    let bad_email = north.clone()
+    bad_email.email = "not-an-email"
+    assert t_unit_err(validate_contact_preference(bad_email), .InvalidContactPreference)
+    let bad_phone = north.clone()
+    bad_phone.phone = "abc"
+    assert t_unit_err(validate_contact_preference(bad_phone), .InvalidContactPreference)
+    let bad_tz = north.clone()
+    bad_tz.timezone = "bad zone"
+    assert t_unit_err(validate_contact_preference(bad_tz), .InvalidTimezone)
+    assert parse_contact_channel("sms") == .Some(.Sms)
+    assert contact_channel_name(.Phone) == "phone"
+    assert channel_consented(south, .Sms)
+    assert !channel_consented(north, .Sms)
+}
+
+test "action tokens are deterministic, expiring, tamper-evident and single-use" {
+    let secret = t_secret()
+    let .Ok(token) = sign_action_token(t_token_input(
+        "tok-1", .Confirm, "nonce-1", "C1",
+        "2026-01-10T00:00:00Z", "2026-01-12T00:00:00Z"), secret) else {
+        assert false
+        return
+    }
+    assert hash_hex_valid(token.signature)
+    let .Ok(token_again) = sign_action_token(t_token_input(
+        "tok-1", .Confirm, "nonce-1", "C1",
+        "2026-01-10T00:00:00Z", "2026-01-12T00:00:00Z"), secret) else {
+        assert false
+        return
+    }
+    assert token_again.signature == token.signature
+    assert action_token_payload(token).contains("confirm")
+    let .Ok(other_secret_token) = sign_action_token(t_token_input(
+        "tok-1", .Confirm, "nonce-1", "C1",
+        "2026-01-10T00:00:00Z", "2026-01-12T00:00:00Z"), "other-secret") else {
+        assert false
+        return
+    }
+    assert other_secret_token.signature != token.signature
+
+    let verified = match verify_action_token(token, secret, "2026-01-11T00:00:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert verified.token_id == "tok-1" && verified.action == .Confirm
+    assert verified.visit_id == "V1" && verified.customer_id == "C1"
+
+    let tampered = token.clone()
+    tampered.visit_id = "V9"
+    assert t_verify_err(verify_action_token(tampered, secret, "2026-01-11T00:00:00Z"), .TokenMismatch)
+    let bad_signature = token.clone()
+    bad_signature.signature = "abc"
+    assert t_verify_err(verify_action_token(bad_signature, secret, "2026-01-11T00:00:00Z"), .TokenMismatch)
+    assert t_verify_err(verify_action_token(token, "other-secret", "2026-01-11T00:00:00Z"), .TokenMismatch)
+    assert t_verify_err(verify_action_token(token, secret, "2026-01-12T00:00:00Z"), .TokenExpired)
+    assert t_verify_err(verify_action_token(token, secret, "2026-01-09T23:59:59Z"), .TokenNotYetValid)
+    let used: Vec<str> = ["nonce-1"]
+    assert t_verify_err(verify_and_consume_token(token, secret, "2026-01-11T00:00:00Z", used), .TokenUsed)
+    let fresh: Vec<str> = []
+    assert verify_and_consume_token(token, secret, "2026-01-11T00:00:00Z", fresh).is_ok()
+    assert t_token_err(sign_action_token(t_token_input(
+        "tok-2", .Confirm, "n2", "C1",
+        "2026-01-12T00:00:00Z", "2026-01-12T00:00:00Z"), secret), .InvalidToken)
+    assert t_token_err(sign_action_token(t_token_input(
+        "tok-2", .Confirm, "n2", "C1",
+        "2026-01-10T00:00:00Z", "2026-01-12T00:00:00Z"), ""), .InvalidToken)
+    assert parse_coordination_action("reschedule") == .Some(.Reschedule)
+    assert coordination_action_name(.Cancel) == "cancel"
+}
+
+test "customer token actions confirm, reschedule and cancel idempotently" {
+    let secret = t_secret()
+    let book = t_book_with_fixture()
+    assert validate_visit_book(book).is_ok()
+    let .Ok(confirm_token) = sign_action_token(t_token_input(
+        "tok-confirm", .Confirm, "nonce-1", "C1",
+        "2026-01-10T00:00:00Z", "2026-01-12T00:00:00Z"), secret) else {
+        assert false
+        return
+    }
+    let confirm_request = CustomerActionRequest {
+        new_window: .None, reason: "", idempotency_key: "cust-confirm-1"
+    }
+    let fresh: Vec<str> = []
+    let confirmed = match coordinate_customer_token(
+        book, confirm_token, confirm_request,
+        secret, "2026-01-10T12:00:00Z", fresh) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert confirmed.status == .Confirmed
+    assert confirmed.version == 4
+    assert confirmed.action == .Confirm
+    assert confirmed.used_nonces == ["nonce-1"]
+    assert confirmed.book.visits[0].status == .Confirmed
+    assert confirmed.book.visits[0].version == 4
+    assert confirmed.book.records.len() == 1
+
+    let replay = match coordinate_customer_token(
+        confirmed.book, confirm_token, confirm_request,
+        secret, "2026-01-10T12:00:00Z", confirmed.used_nonces) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert replay.status == .Confirmed && replay.version == 4
+    assert replay.used_nonces.len() == 1
+    let changed_request = CustomerActionRequest {
+        new_window: .None, reason: "different", idempotency_key: "cust-confirm-1"
+    }
+    assert t_coord_err(coordinate_customer_token(
+        confirmed.book, confirm_token, changed_request,
+        secret, "2026-01-10T12:00:00Z", confirmed.used_nonces), .IdempotencyConflict)
+    let reuse_nonce = CustomerActionRequest {
+        new_window: .None, reason: "", idempotency_key: "cust-confirm-2"
+    }
+    assert t_coord_err(coordinate_customer_token(
+        confirmed.book, confirm_token, reuse_nonce,
+        secret, "2026-01-10T12:00:00Z", confirmed.used_nonces), .TokenUsed)
+
+    let .Ok(resched_token) = sign_action_token(t_token_input(
+        "tok-resched", .Reschedule, "nonce-2", "C1",
+        "2026-01-10T00:00:00Z", "2026-01-13T00:00:00Z"), secret) else {
+        assert false
+        return
+    }
+    let new_window = t_window("2026-01-14T16:00:00Z", "2026-01-14T20:00:00Z")
+    let resched_request = CustomerActionRequest {
+        new_window: .Some(new_window.clone()), reason: "", idempotency_key: "cust-resched-1"
+    }
+    let rescheduled = match coordinate_customer_token(
+        confirmed.book, resched_token, resched_request,
+        secret, "2026-01-11T00:00:00Z", confirmed.used_nonces) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert rescheduled.status == .Confirmed
+    assert rescheduled.version == 5
+    assert rescheduled.book.visits[0].window.starts_at == "2026-01-14T16:00:00Z"
+    assert rescheduled.book.visits[0].reschedule_count == 2
+    assert rescheduled.used_nonces.len() == 2
+    let resched_replay = match coordinate_customer_token(
+        rescheduled.book, resched_token, resched_request,
+        secret, "2026-01-11T00:01:00Z", rescheduled.used_nonces) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert resched_replay.version == 5 && resched_replay.used_nonces.len() == 2
+    let .Ok(resched_token_2) = sign_action_token(t_token_input(
+        "tok-resched-2", .Reschedule, "nonce-2b", "C1",
+        "2026-01-10T00:00:00Z", "2026-01-13T00:00:00Z"), secret) else {
+        assert false
+        return
+    }
+    let resched_no_window = CustomerActionRequest {
+        new_window: .None, reason: "", idempotency_key: "cust-resched-2"
+    }
+    assert t_coord_err(coordinate_customer_token(
+        rescheduled.book, resched_token_2, resched_no_window,
+        secret, "2026-01-11T00:02:00Z", rescheduled.used_nonces), .InvalidTimeWindow)
+
+    let .Ok(cancel_token) = sign_action_token(t_token_input(
+        "tok-cancel", .Cancel, "nonce-3", "C1",
+        "2026-01-10T00:00:00Z", "2026-01-13T00:00:00Z"), secret) else {
+        assert false
+        return
+    }
+    let cancel_request = CustomerActionRequest {
+        new_window: .None, reason: "Customer requested cancellation", idempotency_key: "cust-cancel-1"
+    }
+    let cancelled = match coordinate_customer_token(
+        rescheduled.book, cancel_token, cancel_request,
+        secret, "2026-01-11T01:00:00Z", rescheduled.used_nonces) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert cancelled.status == .Cancelled
+    assert cancelled.version == 6
+    assert cancelled.book.visits[0].cancel_reason == .Some("Customer requested cancellation")
+    assert cancelled.used_nonces.len() == 3
+
+    let .Ok(no_reason_token) = sign_action_token(t_token_input(
+        "tok-cancel-2", .Cancel, "nonce-4", "C1",
+        "2026-01-10T00:00:00Z", "2026-01-13T00:00:00Z"), secret) else {
+        assert false
+        return
+    }
+    let no_reason = CustomerActionRequest {
+        new_window: .None, reason: "", idempotency_key: "cust-cancel-2"
+    }
+    assert t_coord_err(coordinate_customer_token(
+        rescheduled.book, no_reason_token, no_reason,
+        secret, "2026-01-11T01:00:00Z", rescheduled.used_nonces), .ReasonRequired)
+
+    let .Ok(other_customer_token) = sign_action_token(t_token_input(
+        "tok-other", .Confirm, "nonce-5", "C2",
+        "2026-01-10T00:00:00Z", "2026-01-13T00:00:00Z"), secret) else {
+        assert false
+        return
+    }
+    let other_request = CustomerActionRequest {
+        new_window: .None, reason: "", idempotency_key: "cust-other-1"
+    }
+    assert t_coord_err(coordinate_customer_token(
+        book, other_customer_token, other_request,
+        secret, "2026-01-11T01:00:00Z", []), .TenantMismatch)
+    let expired_token = match sign_action_token(t_token_input(
+        "tok-exp", .Confirm, "nonce-6", "C1",
+        "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"), secret) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    let expired_request = CustomerActionRequest {
+        new_window: .None, reason: "", idempotency_key: "cust-exp-1"
+    }
+    assert t_coord_err(coordinate_customer_token(
+        book, expired_token, expired_request,
+        secret, "2026-01-11T01:00:00Z", []), .TokenExpired)
+    let bad_key = CustomerActionRequest {
+        new_window: .None, reason: "", idempotency_key: "bad key"
+    }
+    assert t_coord_err(coordinate_customer_token(
+        book, cancel_token_new(secret), bad_key,
+        secret, "2026-01-11T01:00:00Z", []), .InvalidIdempotencyKey)
+}
+
+priv fn cancel_token_new(secret: str) -> ActionToken {
+    match sign_action_token(t_token_input(
+        "tok-any", .Cancel, "nonce-any", "C1",
+        "2026-01-10T00:00:00Z", "2026-01-13T00:00:00Z"), secret) {
+        .Ok(value) => value,
+        .Err(_) => ActionToken {
+            token_id: "tok-any", tenant: "north", visit_id: "V1", action: .Cancel,
+            customer_id: "C1", issued_at: "2026-01-10T00:00:00Z",
+            expires_at: "2026-01-13T00:00:00Z", nonce: "nonce-any",
+            signature: "bad"
+        }
+    }
+}
+
+test "versioned templates are deterministic with AI disabled and render strictly" {
+    assert !ai_templates_enabled()
+    let email_v1 = resolve_template(.ConfirmationRequest, .Email, 1) ?? assert false
+    let email_v2 = resolve_template(.ConfirmationRequest, .Email, 2) ?? assert false
+    let sms_v1 = resolve_template(.ConfirmationRequest, .Sms, 1) ?? assert false
+    assert template_valid(email_v1) && template_valid(email_v2) && template_valid(sms_v1)
+    assert !email_v1.ai_enabled && !sms_v1.ai_enabled
+    assert email_v1.id == "confirmation_request.email.v1"
+    assert email_v1.subject.is_some() && sms_v1.subject.is_none()
+    assert email_v1.body != email_v2.body
+    assert email_v2.body.contains("fixed template")
+    assert resolve_template(.ConfirmationRequest, .Email, 3).is_none()
+    assert resolve_template(.Reminder, .Sms, 1).is_some()
+    assert resolve_template(.Cancelled, .Email, 2).is_some()
+    assert parse_message_kind("reminder") == .Some(.Reminder)
+    assert message_kind_name(.ConfirmationRequest) == "confirmation_request"
+    assert template_channel_name(.Sms) == "sms"
+
+    let vars = t_vars()
+    let rendered = match render_template(email_v1, vars) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert !rendered.ai_generated
+    assert rendered.template_id == "confirmation_request.email.v1"
+    assert rendered.subject == .Some("Confirm service visit V1")
+    assert rendered.body.contains("Dana North")
+    assert rendered.body.contains("14 Harbor Way, Portland, OR")
+    assert rendered.body.contains("https://sip.example/a/n1")
+    assert !rendered.body.contains("{")
+    let rendered_again = match render_template(email_v1, vars) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert rendered_again.body == rendered.body
+    let sms = match render_template(sms_v1, vars) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert sms.subject.is_none() && sms.body == rendered.body
+    let v2 = match render_template(email_v2, vars) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert v2.body.contains("fixed template") && v2.subject == .Some("Action needed: confirm visit V1")
+
+    let cancelled = resolve_template(.Cancelled, .Email, 1) ?? assert false
+    let missing_reason = t_vars()
+    missing_reason.reason = ""
+    assert t_render_err(render_template(cancelled, missing_reason), .InvalidTemplateVars)
+    let injected = t_vars()
+    injected.customer_name = "Dana {oops}"
+    assert t_render_err(render_template(cancelled, injected), .InvalidTemplateVars)
+    let invalid_template = email_v1.clone()
+    invalid_template.ai_enabled = true
+    assert t_render_err(render_template(invalid_template, vars), .InvalidTemplate)
+}
+
+test "messages honor consent deduplicate reminders and retry with bounded backoff" {
+    let .Ok(empty) = new_messenger("north") else { assert false; return }
+    let pref = t_north_preference()
+    let request = t_message_request(.ConfirmationRequest, 1)
+    let .Ok(first) = enqueue_message(empty, request, pref, "msg-1", "2026-01-06T10:00:00Z") else {
+        assert false
+        return
+    }
+    assert first.messages.len() == 1
+    let message = first.messages[0].clone()
+    assert message.id == "msg:north:1:confirmation_request"
+    assert message.channel == .Email
+    assert message.to == "dana@north.example"
+    assert message.status == .Queued && message.attempts == 0 && message.max_attempts == 3
+    assert message.subject == .Some("Confirm service visit V1")
+    assert message.body.contains("Dana North")
+    assert message.idempotency_key == "msg-1"
+    assert first.records.len() == 1
+    assert validate_messenger(first).is_ok()
+
+    let .Ok(replay) = enqueue_message(first, request, pref, "msg-1", "2026-01-06T10:00:00Z") else {
+        assert false
+        return
+    }
+    assert replay.messages.len() == 1 && replay.records.len() == 1
+    assert t_messenger_err(enqueue_message(
+        first, t_message_request(.ConfirmationRequest, 2), pref,
+        "msg-1", "2026-01-06T10:00:00Z"), .IdempotencyConflict)
+    let .Ok(dedup) = enqueue_message(first, request, pref, "msg-2", "2026-01-06T10:01:00Z") else {
+        assert false
+        return
+    }
+    assert dedup.messages.len() == 1 && dedup.records.len() == 2
+    let mut_sms = t_message_request(.ConfirmationRequest, 1)
+    mut_sms.requested_channel = .Some(.Sms)
+    assert t_messenger_err(enqueue_message(empty, mut_sms, pref, "msg-sms", "2026-01-06T10:00:00Z"),
+        .MissingConsent)
+    let no_consent = pref.clone()
+    no_consent.email_consent = false
+    assert t_messenger_err(enqueue_message(empty, t_message_request(.Confirmed, 1), no_consent, "msg-none", "2026-01-06T10:00:00Z"),
+        .MissingConsent)
+    let .Ok(south_empty) = new_messenger("south") else { assert false; return }
+    let south_pref = t_south_preference()
+    let south_request = MessageRequest {
+        visit_id: "V1", customer_id: "C1", kind: .Confirmed, template_version: 1,
+        requested_channel: .None, customer_name: "Mia South",
+        address: "9 Quay Street, Sydney, NSW", window_text: "13:00-17:00 Australia/Sydney",
+        technician_name: "Sam Rivera", reason: "", action_url: "", dedup_tag: ""
+    }
+    let .Ok(south_msg) = enqueue_message(south_empty, south_request, south_pref, "south-msg-1", "2026-01-06T10:00:00Z") else {
+        assert false
+        return
+    }
+    assert south_msg.messages[0].channel == .Sms
+    assert south_msg.messages[0].to == "+61-2-5550-0102"
+    assert south_msg.messages[0].subject.is_none()
+
+    // Reminder dedup per visit window.
+    let visit = t_north_call()
+    let .Ok(with_reminder) = enqueue_reminder(first, visit, pref, 1, "rem-1", "2026-01-11T16:00:00Z") else {
+        assert false
+        return
+    }
+    assert with_reminder.messages.len() == 2
+    let reminder = with_reminder.messages[1].clone()
+    assert reminder.kind == .Reminder
+    assert reminder.dedup_key == "north|V1|C1|reminder|1|email|2026-01-12T16:00:00Z"
+    let .Ok(reminder_replay) = enqueue_reminder(with_reminder, visit, pref, 1, "rem-2", "2026-01-11T17:00:00Z") else {
+        assert false
+        return
+    }
+    assert reminder_replay.messages.len() == 2
+    let late_visit = visit.clone()
+    late_visit.window.starts_at = "2026-01-10T00:00:00Z"
+    late_visit.window.ends_at = "2026-01-10T04:00:00Z"
+    assert t_messenger_err(enqueue_reminder(with_reminder, late_visit, pref, 1, "rem-3", "2026-01-11T16:00:00Z"),
+        .NotEligible)
+    let next_window = visit.clone()
+    next_window.window = t_window("2026-01-20T16:00:00Z", "2026-01-20T20:00:00Z")
+    let .Ok(reminder_moved) = enqueue_reminder(with_reminder, next_window, pref, 1, "rem-4", "2026-01-11T17:00:00Z") else {
+        assert false
+        return
+    }
+    assert reminder_moved.messages.len() == 3
+
+    // Retry/backoff/dead-letter.
+    let retryable = DeliveryOutcome { kind: .Retryable, error_code: "smtp_451" }
+    let .Ok(try1) = deliver_message(first, message.id, retryable, "2026-01-06T10:00:00Z") else {
+        assert false
+        return
+    }
+    let m1 = try1.messages[0].clone()
+    assert m1.attempts == 1 && m1.status == .RetryScheduled
+    assert m1.next_attempt_at == .Some("2026-01-06T10:05:00Z")
+    assert m1.last_error == .Some("smtp_451")
+    let .Ok(due_early) = due_messages(try1, "2026-01-06T10:04:59Z") else {
+        assert false
+        return
+    }
+    assert due_early.is_empty()
+    assert t_messenger_err(deliver_message(try1, message.id, retryable, "2026-01-06T10:04:00Z"),
+        .DeliveryNotDue)
+    let .Ok(due_now) = due_messages(try1, "2026-01-06T10:05:00Z") else {
+        assert false
+        return
+    }
+    assert due_now.len() == 1
+    let .Ok(try2) = deliver_message(try1, message.id, retryable, "2026-01-06T10:05:00Z") else {
+        assert false
+        return
+    }
+    let m2 = try2.messages[0].clone()
+    assert m2.attempts == 2 && m2.status == .RetryScheduled
+    assert m2.next_attempt_at == .Some("2026-01-06T10:15:00Z")
+    let .Ok(try3) = deliver_message(try2, message.id, retryable, "2026-01-06T10:15:00Z") else {
+        assert false
+        return
+    }
+    let m3 = try3.messages[0].clone()
+    assert m3.attempts == 3 && m3.status == .DeadLetter && m3.next_attempt_at.is_none()
+    assert t_messenger_err(deliver_message(try3, message.id, DeliveryOutcome { kind: .Delivered, error_code: "" }, "2026-01-06T10:20:00Z"),
+        .InvalidDelivery)
+    let .Ok(permanent) = deliver_message(with_reminder, reminder.id, DeliveryOutcome { kind: .Permanent, error_code: "invalid_address" }, "2026-01-11T17:00:00Z") else {
+        assert false
+        return
+    }
+    assert permanent.messages[1].status == .DeadLetter && permanent.messages[1].attempts == 1
+    let .Ok(delivered) = deliver_message(reminder_moved, reminder_moved.messages[1].id.clone(), DeliveryOutcome { kind: .Delivered, error_code: "" }, "2026-01-11T18:00:00Z") else {
+        assert false
+        return
+    }
+    assert delivered.messages[1].status == .Sent && delivered.messages[1].last_error.is_none()
+    assert t_messenger_err(deliver_message(delivered, "msg:missing", DeliveryOutcome { kind: .Delivered, error_code: "" }, "2026-01-11T18:00:00Z"),
+        .MessageNotFound)
+    assert validate_messenger(delivered).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Calendar provider contract
+// ---------------------------------------------------------------------------
+
+test "calendar adapters map events deterministically for all providers" {
+    let event = t_calendar_event()
+    assert validate_calendar_event(event).is_ok()
+    let providers: Vec<ProviderKind> = [.Internal, .Outlook, .Google, .CalDav, .Ics]
+    for provider in providers {
+        let mapped = match map_event(provider, event, .Internal) {
+            .Ok(value) => value,
+            .Err(_) => { assert false; return }
+        }
+        assert mapped.provider == provider
+        assert mapped.audience == .Internal
+        assert mapped.external_id == external_id_for(provider, "north", "EV1")
+        assert mapped.etag.starts_with("etag:${provider_name(provider)}:3:")
+        assert mapped.payload.contains("North pump PM")
+        assert mapped.payload.contains("4821")
+        assert mapped.payload.contains("NB-77")
+        assert mapped.redacted_fields.is_empty()
+        let again = match map_event(provider, event, .Internal) {
+            .Ok(value) => value,
+            .Err(_) => { assert false; return }
+        }
+        assert again.payload == mapped.payload && again.etag == mapped.etag
+        let adapter = adapter_descriptor(provider)
+        assert adapter.kind == provider && !adapter.network_required
+        assert adapter_supports(provider, "events")
+        assert adapter_supports(provider, "free_busy")
+        assert adapter_supports(provider, "revocation")
+        if provider == .Ics {
+            assert !adapter.two_way
+            assert !adapter_supports(provider, "two_way")
+            assert adapter_supports(provider, "ics_export")
+            assert mapped.payload.contains("X-SIP-PROVIDER:ics")
+        } else {
+            assert adapter.two_way
+            assert adapter_supports(provider, "two_way")
+        }
+        match provider {
+            .Outlook => {
+                assert mapped.payload.contains("\"subject\"")
+                assert mapped.payload.contains("\"iCalUId\"")
+                assert mapped.payload.contains("\"showAs\":\"busy\"")
+            },
+            .Google => {
+                assert mapped.payload.contains("\"iCalUID\"")
+                assert mapped.payload.contains("\"description\"")
+            },
+            .CalDav => {
+                assert mapped.payload.contains("BEGIN:VCALENDAR")
+                assert mapped.payload.contains("BEGIN:VEVENT")
+                assert mapped.payload.contains("UID:caldav:north:EV1")
+            },
+            .Internal => {
+                assert mapped.payload.contains("\"provider\":\"internal\"")
+            },
+            .Ics => {
+                assert mapped.payload.contains("BEGIN:VEVENT")
+                assert mapped.payload.contains("UID:ics:north:EV1")
+            }
+        }
+    }
+    let bumped = event.clone()
+    bumped.version = 4
+    let mapped_v4 = match map_event(.Outlook, bumped, .Internal) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    let mapped_v3 = match map_event(.Outlook, event, .Internal) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert mapped_v4.etag != mapped_v3.etag
+    let cancelled = event.clone()
+    cancelled.status = "cancelled"
+    let mapped_cancel = match map_event(.Outlook, cancelled, .Internal) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert mapped_cancel.payload.contains("\"showAs\":\"free\"")
+    let bad_status = event.clone()
+    bad_status.status = "unknown"
+    let invalid = map_event(.Internal, bad_status, .Internal)
+    assert match invalid { .Err(error) => error == .InvalidStatus, .Ok(_) => false }
+    let bad_window = event.clone()
+    bad_window.ends_at = bad_window.starts_at.clone()
+    let invalid_window = map_event(.Internal, bad_window, .Internal)
+    assert match invalid_window { .Err(error) => error == .InvalidCalendarWindow, .Ok(_) => false }
+    assert parse_provider("outlook") == .Some(.Outlook)
+    assert parse_provider("apple").is_none()
+    assert provider_name(.CalDav) == "caldav"
+    assert parse_audience("customer") == .Some(.Customer)
+    assert audience_name(.Internal) == "internal"
+}
+
+test "per-audience redaction and free/busy hide private details" {
+    let event = t_calendar_event()
+    let internal = match redact_event(event, .Internal) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert internal.redacted_fields.is_empty()
+    assert internal.details.contains("4821")
+    assert internal.details.contains("NB-77")
+    let technician = match redact_event(event, .Technician) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert technician.redacted_fields == ["internal_notes"]
+    assert technician.details.contains("4821")
+    assert !technician.details.contains("NB-77")
+    let dispatcher = match redact_event(event, .Dispatcher) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert dispatcher.redacted_fields == ["access_notes", "internal_notes"]
+    assert !dispatcher.details.contains("4821")
+    assert !dispatcher.details.contains("NB-77")
+    let customer = match redact_event(event, .Customer) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert customer.redacted_fields == ["access_notes", "internal_notes"]
+    assert !customer.details.contains("4821")
+    assert !customer.details.contains("NB-77")
+    let all_providers: Vec<ProviderKind> = [.Internal, .Outlook, .Google, .CalDav, .Ics]
+    for provider in all_providers {
+        let customer_mapped = match map_event(provider, event, .Customer) {
+            .Ok(value) => value,
+            .Err(_) => { assert false; return }
+        }
+        assert !customer_mapped.payload.contains("4821")
+        assert !customer_mapped.payload.contains("NB-77")
+        assert customer_mapped.payload.contains("North pump PM")
+        assert customer_mapped.redacted_fields == ["access_notes", "internal_notes"]
+        let tech_mapped = match map_event(provider, event, .Technician) {
+            .Ok(value) => value,
+            .Err(_) => { assert false; return }
+        }
+        assert tech_mapped.payload.contains("4821")
+        assert !tech_mapped.payload.contains("NB-77")
+        assert tech_mapped.redacted_fields == ["internal_notes"]
+    }
+
+    let tentative = event.clone()
+    tentative.id = "EV2"
+    tentative.status = "tentative"
+    tentative.starts_at = "2026-01-12T17:30:00Z"
+    tentative.ends_at = "2026-01-12T18:30:00Z"
+    let cancelled = event.clone()
+    cancelled.id = "EV3"
+    cancelled.status = "cancelled"
+    let outside = event.clone()
+    outside.id = "EV4"
+    outside.starts_at = "2026-01-13T00:00:00Z"
+    outside.ends_at = "2026-01-13T04:00:00Z"
+    let window = t_window("2026-01-12T16:30:00Z", "2026-01-12T17:30:00Z")
+    let slots = match free_busy(.Outlook, [event.clone(), tentative.clone(), cancelled, outside], .Dispatcher, window) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert slots.len() == 1
+    assert slots[0].status == "busy"
+    assert slots[0].label == .Some("North pump PM")
+    assert slots[0].external_id == .Some("outlook:north:EV1")
+    assert slots[0].provider == .Outlook
+
+    let wide = t_window("2026-01-12T16:00:00Z", "2026-01-12T19:00:00Z")
+    let customer_slots = match free_busy(.Google, [event.clone(), tentative.clone()], .Customer, wide) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert customer_slots.len() == 2
+    assert customer_slots[0].status == "busy" && customer_slots[1].status == "tentative"
+    assert customer_slots[0].label.is_none() && customer_slots[1].label.is_none()
+    assert customer_slots[0].external_id.is_none()
+    let internal_slots = match free_busy(.Internal, [tentative], .Internal, wide) {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert internal_slots.len() == 1 && internal_slots[0].label.is_some()
+    let bad_window = free_busy(.Internal, [event], .Internal, t_window("2026-01-12T19:00:00Z", "2026-01-12T16:00:00Z"))
+    assert match bad_window { .Err(error) => error == .InvalidCalendarWindow, .Ok(_) => false }
+}
+
+test "calendar sync is idempotent, failure-isolated and revocation-aware" {
+    let .Ok(empty) = new_sync_state("north") else { assert false; return }
+    assert t_sync_plan_err(plan_sync(empty, .Internal, [t_calendar_event()], "2026-01-06T00:00:00Z"),
+        .InvalidConnection)
+    let connected = match connect_provider(empty, .Internal, "acct-internal-1") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    let state = match connect_provider(connected, .Outlook, "acct-outlook-1") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert provider_granted(state, .Internal)
+    assert provider_granted(state, .Outlook)
+    assert !provider_granted(state, .Google)
+    assert provider_connection(state, .Outlook).is_some()
+
+    let event = t_calendar_event()
+    let actions = match plan_sync(state, .Internal, [event.clone()], "2026-01-06T00:00:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert actions.len() == 1
+    assert actions[0].op == .Create
+    assert actions[0].local_event_id == "EV1"
+    assert actions[0].external_id == "internal:north:EV1"
+    assert sync_op_name(.Create) == "create"
+
+    let result1 = SyncResult {
+        local_event_id: "EV1", success: true, external_id: "internal:north:EV1",
+        etag: "etag-1", error_code: ""
+    }
+    let state = match apply_sync(state, .Internal, [event.clone()], [result1], "2026-01-06T00:00:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    let .Some(link) = find_sync_link(state, .Internal, "EV1") else {
+        assert false
+        return
+    }
+    assert link.last_synced_version == 3 && link.etag == "etag-1" && !link.deleted
+    assert link.external_id == "internal:north:EV1"
+    let noop = match plan_sync(state, .Internal, [event.clone()], "2026-01-06T00:01:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert noop.len() == 1 && noop[0].op == .Noop
+    let bumped = event.clone()
+    bumped.version = 4
+    bumped.summary = "North pump PM updated"
+    let update = match plan_sync(state, .Internal, [bumped.clone()], "2026-01-06T00:02:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert update[0].op == .Update && update[0].external_id == "internal:north:EV1"
+    let wrong_id = SyncResult {
+        local_event_id: "EV1", success: true, external_id: "internal:north:OTHER",
+        etag: "etag-x", error_code: ""
+    }
+    assert t_sync_err(apply_sync(state, .Internal, [bumped.clone()], [wrong_id], "2026-01-06T00:03:00Z"),
+        .ExternalIdConflict)
+    let update_result = SyncResult {
+        local_event_id: "EV1", success: true, external_id: "internal:north:EV1",
+        etag: "etag-2", error_code: ""
+    }
+    let state = match apply_sync(state, .Internal, [bumped.clone()], [update_result], "2026-01-06T00:03:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    let updated_link = find_sync_link(state, .Internal, "EV1") ?? assert false
+    assert updated_link.last_synced_version == 4 && updated_link.etag == "etag-2"
+
+    // Failure isolation: one event succeeds, another fails and retries later.
+    let event2 = event.clone()
+    event2.id = "EV2"
+    event2.visit_id = "V2"
+    event2.starts_at = "2026-01-13T16:00:00Z"
+    event2.ends_at = "2026-01-13T20:00:00Z"
+    let ok_result = SyncResult {
+        local_event_id: "EV1", success: true, external_id: "internal:north:EV1",
+        etag: "etag-3", error_code: ""
+    }
+    let fail_result = SyncResult {
+        local_event_id: "EV2", success: false, external_id: "internal:north:EV2",
+        etag: "", error_code: "rate_limited"
+    }
+    let partial = match apply_sync(state, .Internal, [event.clone(), event2.clone()], [ok_result, fail_result], "2026-01-06T00:04:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert find_sync_link(partial, .Internal, "EV1").is_some()
+    assert find_sync_link(partial, .Internal, "EV2").is_none()
+    let failures = failures_for(partial, .Internal)
+    assert failures.len() == 1
+    assert failures[0].local_event_id == "EV2" && failures[0].error_code == "rate_limited"
+    assert failures_for(partial, .Outlook).is_empty()
+    let retry_plan = match plan_sync(partial, .Internal, [event.clone(), event2.clone()], "2026-01-06T00:05:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert retry_plan.len() == 2
+    assert retry_plan[0].op == .Noop && retry_plan[1].op == .Create
+    // Outlook failure state is independent of Internal.
+    let outlook_fail = SyncResult {
+        local_event_id: "EV1", success: false, external_id: "outlook:north:EV1",
+        etag: "", error_code: "oauth_expired"
+    }
+    let mixed = match apply_sync(partial, .Outlook, [event.clone()], [outlook_fail], "2026-01-06T00:06:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert failures_for(mixed, .Outlook).len() == 1
+    assert failures_for(mixed, .Internal).len() == 1
+    assert find_sync_link(mixed, .Internal, "EV1").is_some()
+    assert find_sync_link(mixed, .Outlook, "EV1").is_none()
+
+    // Cancellation requests a delete using the stored external ID.
+    let cancel_event = event.clone()
+    cancel_event.status = "cancelled"
+    cancel_event.version = 5
+    let delete_plan = match plan_sync(state, .Internal, [cancel_event.clone()], "2026-01-06T00:07:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert delete_plan[0].op == .Delete && delete_plan[0].external_id == "internal:north:EV1"
+    let delete_result = SyncResult {
+        local_event_id: "EV1", success: true, external_id: "internal:north:EV1",
+        etag: "etag-delete", error_code: ""
+    }
+    let deleted_state = match apply_sync(state, .Internal, [cancel_event.clone()], [delete_result], "2026-01-06T00:08:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    let deleted_link = find_sync_link(deleted_state, .Internal, "EV1") ?? assert false
+    assert deleted_link.deleted && deleted_link.last_synced_version == 5
+    let deleted_noop = match plan_sync(deleted_state, .Internal, [cancel_event], "2026-01-06T00:09:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert deleted_noop[0].op == .Noop
+
+    // Revocation blocks this provider without affecting another.
+    let revoked = match revoke_provider(state, .Outlook, "2026-01-07T00:00:00Z") {
+        .Ok(value) => value,
+        .Err(_) => assert false
+    }
+    assert !provider_granted(revoked, .Outlook)
+    assert provider_granted(revoked, .Internal)
+    let conn = provider_connection(revoked, .Outlook) ?? assert false
+    assert conn.revoked_at == .Some("2026-01-07T00:00:00Z")
+    assert t_sync_plan_err(plan_sync(revoked, .Outlook, [event.clone()], "2026-01-07T00:01:00Z"),
+        .ProviderRevoked)
+    assert t_sync_err(apply_sync(revoked, .Outlook, [event.clone()], [], "2026-01-07T00:01:00Z"),
+        .ProviderRevoked)
+    let still_internal = plan_sync(revoked, .Internal, [event.clone()], "2026-01-07T00:01:00Z")
+    assert still_internal.is_ok()
+    assert t_sync_err(revoke_provider(revoked, .Outlook, "2026-01-07T00:02:00Z"), .ProviderRevoked)
+    assert t_sync_err(revoke_provider(revoked, .Google, "2026-01-07T00:02:00Z"), .InvalidConnection)
+}
+
+test "two-way calendar conflicts detect concurrent edits and deletes" {
+    let event = t_calendar_event()
+    let link = SyncLink {
+        provider: .Internal, tenant: "north", local_event_id: "EV1",
+        external_id: "internal:north:EV1", last_synced_version: 3,
+        etag: "etag-1", deleted: false
+    }
+    let remote_change = RemoteChange {
+        external_id: "internal:north:EV1", version: 4, etag: "etag-remote",
+        starts_at: "2026-01-12T16:00:00Z", ends_at: "2026-01-12T20:00:00Z",
+        cancelled: false
+    }
+    let local_bumped = event.clone()
+    local_bumped.version = 4
+    let conflicts = detect_two_way_conflicts([local_bumped.clone()], [link.clone()], [remote_change.clone()])
+    assert conflicts.len() == 1
+    assert conflicts[0].kind == .ConcurrentUpdate
+    assert conflicts[0].local_event_id == "EV1"
+    assert conflicts[0].local_version == 4 && conflicts[0].remote_version == 4
+    assert conflicts[0].last_synced_version == 3
+    assert conflicts[0].resolution == "manual"
+
+    let remote_delete = RemoteChange {
+        external_id: "internal:north:EV1", version: 5, etag: "etag-del",
+        starts_at: "2026-01-12T16:00:00Z", ends_at: "2026-01-12T20:00:00Z",
+        cancelled: true
+    }
+    let delete_conflicts = detect_two_way_conflicts([local_bumped.clone()], [link.clone()], [remote_delete])
+    assert delete_conflicts.len() == 1
+    assert delete_conflicts[0].kind == .ConcurrentDelete
+    assert two_way_conflict_name(.ConcurrentDelete) == "concurrent_delete"
+
+    // Only one side changed: ordinary sync, no conflict.
+    let remote_older = RemoteChange {
+        external_id: "internal:north:EV1", version: 3, etag: "etag-old",
+        starts_at: "2026-01-12T16:00:00Z", ends_at: "2026-01-12T20:00:00Z",
+        cancelled: false
+    }
+    assert detect_two_way_conflicts([local_bumped.clone()], [link.clone()], [remote_older]).is_empty()
+    assert detect_two_way_conflicts([event.clone()], [link.clone()], [remote_change.clone()]).is_empty()
+    assert detect_two_way_conflicts([local_bumped.clone()], [], [remote_change.clone()]).is_empty()
+    let unknown_ext = RemoteChange {
+        external_id: "internal:north:OTHER", version: 9, etag: "etag-other",
+        starts_at: "2026-01-12T16:00:00Z", ends_at: "2026-01-12T20:00:00Z",
+        cancelled: false
+    }
+    assert detect_two_way_conflicts([local_bumped.clone()], [link.clone()], [unknown_ext]).is_empty()
+
+    // Sorting is deterministic for multiple conflicts.
+    let event2 = event.clone()
+    event2.id = "EV0"
+    event2.version = 4
+    let link2 = SyncLink {
+        provider: .Internal, tenant: "north", local_event_id: "EV0",
+        external_id: "internal:north:EV0", last_synced_version: 3,
+        etag: "etag-a", deleted: false
+    }
+    let remote2 = RemoteChange {
+        external_id: "internal:north:EV0", version: 4, etag: "etag-b",
+        starts_at: "2026-01-12T16:00:00Z", ends_at: "2026-01-12T20:00:00Z",
+        cancelled: false
+    }
+    let many = detect_two_way_conflicts(
+        [local_bumped.clone(), event2], [link2, link], [remote_change, remote2])
+    assert many.len() == 2
+    assert many[0].local_event_id == "EV0" && many[1].local_event_id == "EV1"
+}

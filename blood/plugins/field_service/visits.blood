@@ -1,0 +1,750 @@
+namespace field_service
+
+// Service call / visit model: customer, service address, equipment/asset,
+// assigned technician or crew, PM vs repair service type, time window and time
+// zone, status transitions, optimistic version and idempotent create,
+// reschedule and cancel commands with conflict detection.
+
+@derive(Copy, Eq)
+pub enum ServiceType { PreventiveMaintenance, Repair, Inspection, Emergency }
+
+pub fn service_type_name(kind: ServiceType) -> str {
+    match kind {
+        .PreventiveMaintenance => "PM",
+        .Repair => "REPAIR",
+        .Inspection => "INSPECTION",
+        .Emergency => "EMERGENCY"
+    }
+}
+
+pub fn parse_service_type(text: str) -> Option<ServiceType> {
+    match text {
+        "PM" => .Some(.PreventiveMaintenance),
+        "REPAIR" => .Some(.Repair),
+        "INSPECTION" => .Some(.Inspection),
+        "EMERGENCY" => .Some(.Emergency),
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum VisitStatus { Draft, Scheduled, Confirmed, EnRoute, InProgress, Completed, Cancelled }
+
+pub fn visit_status_name(status: VisitStatus) -> str {
+    match status {
+        .Draft => "DRAFT",
+        .Scheduled => "SCHEDULED",
+        .Confirmed => "CONFIRMED",
+        .EnRoute => "EN_ROUTE",
+        .InProgress => "IN_PROGRESS",
+        .Completed => "COMPLETED",
+        .Cancelled => "CANCELLED"
+    }
+}
+
+pub fn parse_visit_status(text: str) -> Option<VisitStatus> {
+    match text {
+        "DRAFT" => .Some(.Draft),
+        "SCHEDULED" => .Some(.Scheduled),
+        "CONFIRMED" => .Some(.Confirmed),
+        "EN_ROUTE" => .Some(.EnRoute),
+        "IN_PROGRESS" => .Some(.InProgress),
+        "COMPLETED" => .Some(.Completed),
+        "CANCELLED" => .Some(.Cancelled),
+        _ => .None
+    }
+}
+
+pub fn can_transition_visit(current: VisitStatus, next: VisitStatus) -> bool {
+    match current {
+        .Draft => next is .Scheduled | .Cancelled,
+        .Scheduled => next is .Confirmed | .EnRoute | .InProgress | .Cancelled,
+        .Confirmed => next is .EnRoute | .InProgress | .Cancelled,
+        .EnRoute => next is .InProgress | .Cancelled,
+        .InProgress => next is .Completed | .Cancelled,
+        .Completed => false,
+        .Cancelled => false
+    }
+}
+
+pub fn is_terminal_visit(status: VisitStatus) -> bool {
+    status is .Completed | .Cancelled
+}
+
+pub fn is_active_visit(status: VisitStatus) -> bool {
+    status is .Scheduled | .Confirmed | .EnRoute | .InProgress
+}
+
+@derive(Copy, Eq)
+pub enum TechnicianRole { Technician, CrewLead, Dispatcher }
+
+pub fn technician_role_name(role: TechnicianRole) -> str {
+    match role {
+        .Technician => "technician",
+        .CrewLead => "crew_lead",
+        .Dispatcher => "dispatcher"
+    }
+}
+
+pub fn parse_technician_role(text: str) -> Option<TechnicianRole> {
+    match text {
+        "technician" => .Some(.Technician),
+        "crew_lead" => .Some(.CrewLead),
+        "dispatcher" => .Some(.Dispatcher),
+        _ => .None
+    }
+}
+
+pub fn email_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_NAME_LEN || value.contains(" ") { return false }
+    let parts = value.split("@")
+    if parts.len() != 2 { return false }
+    if parts[0].is_empty() || parts[1].is_empty() { return false }
+    if !parts[1].contains(".") || parts[1].starts_with(".") || parts[1].ends_with(".") {
+        return false
+    }
+    true
+}
+
+pub fn phone_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > 32 { return false }
+    let digits: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let digit = b >= 48 && b <= 57
+        if digit { digits += 1 }
+        let allowed = digit || b == 43 || b == 45 || b == 32 || b == 40 || b == 41
+        if !allowed { return false }
+    }
+    digits >= 7
+}
+
+pub struct Customer {
+    pub id: str
+    pub tenant: str
+    pub name: str
+    pub contact_name: str
+    pub email: str
+    pub phone: str
+}
+
+pub struct ServiceAddress {
+    pub id: str
+    pub tenant: str
+    pub line1: str
+    pub city: str
+    pub region_code: str
+    pub postal_code: str
+    pub country: str
+    pub access_notes: str
+    pub gate_code: str
+}
+
+pub struct Equipment {
+    pub id: str
+    pub tenant: str
+    pub asset_id: str
+    pub name: str
+    pub model: str
+    pub serial: str
+    pub location_note: str
+}
+
+pub struct Technician {
+    pub id: str
+    pub tenant: str
+    pub name: str
+    pub crew_id: str
+    pub role: TechnicianRole
+    pub skills: Vec<str>
+    pub active: bool
+}
+
+pub struct TimeWindow {
+    pub starts_at: str
+    pub ends_at: str
+    pub timezone: str
+    pub local_start: str
+    pub local_end: str
+}
+
+pub struct ServiceCall {
+    pub id: str
+    pub tenant: str
+    pub customer_id: str
+    pub address_id: str
+    pub equipment_id: str
+    pub asset_id: str
+    pub technician_id: Option<str>
+    pub crew_id: Option<str>
+    pub service_type: ServiceType
+    pub status: VisitStatus
+    pub window: TimeWindow
+    pub checklist_id: Option<str>
+    pub priority: u64
+    pub version: u64
+    pub reschedule_count: u64
+    pub created_at: str
+    pub updated_at: str
+    pub cancel_reason: Option<str>
+    pub add_on_plan_id: Option<str>
+    pub add_on_item_ids: Vec<str>
+}
+
+pub fn validate_customer(customer: Customer) -> Result<(), FieldError> {
+    if !identifier_valid(customer.id) { return .Err(.InvalidIdentifier) }
+    if !tenant_valid(customer.tenant) { return .Err(.InvalidTenant) }
+    if !text_valid(customer.name, MAX_NAME_LEN) { return .Err(.InvalidName) }
+    if !text_valid(customer.contact_name, MAX_NAME_LEN) { return .Err(.InvalidName) }
+    if !email_valid(customer.email) { return .Err(.InvalidContactPreference) }
+    if !phone_valid(customer.phone) { return .Err(.InvalidContactPreference) }
+    .Ok(())
+}
+
+pub fn validate_address(address: ServiceAddress) -> Result<(), FieldError> {
+    if !identifier_valid(address.id) { return .Err(.InvalidIdentifier) }
+    if !tenant_valid(address.tenant) { return .Err(.InvalidTenant) }
+    if !text_valid(address.line1, MAX_NAME_LEN) { return .Err(.InvalidText) }
+    if !text_valid(address.city, MAX_NAME_LEN) { return .Err(.InvalidText) }
+    if !text_valid(address.region_code, MAX_NAME_LEN) { return .Err(.InvalidText) }
+    if !token_valid(address.postal_code) { return .Err(.InvalidText) }
+    if !token_valid(address.country) { return .Err(.InvalidText) }
+    if !safe_text(address.access_notes, MAX_NOTES_LEN, true) { return .Err(.InvalidText) }
+    if !safe_text(address.gate_code, 16, true) { return .Err(.InvalidText) }
+    .Ok(())
+}
+
+pub fn validate_equipment(equipment: Equipment) -> Result<(), FieldError> {
+    if !identifier_valid(equipment.id) { return .Err(.InvalidIdentifier) }
+    if !tenant_valid(equipment.tenant) { return .Err(.InvalidTenant) }
+    if !identifier_valid(equipment.asset_id) { return .Err(.InvalidIdentifier) }
+    if !text_valid(equipment.name, MAX_NAME_LEN) { return .Err(.InvalidName) }
+    if !safe_text(equipment.model, MAX_NAME_LEN, false) { return .Err(.InvalidText) }
+    if !safe_text(equipment.serial, MAX_NAME_LEN, false) { return .Err(.InvalidText) }
+    if !safe_text(equipment.location_note, MAX_TEXT_LEN, true) { return .Err(.InvalidText) }
+    .Ok(())
+}
+
+pub fn validate_technician(technician: Technician) -> Result<(), FieldError> {
+    if !identifier_valid(technician.id) { return .Err(.InvalidIdentifier) }
+    if !tenant_valid(technician.tenant) { return .Err(.InvalidTenant) }
+    if !text_valid(technician.name, MAX_NAME_LEN) { return .Err(.InvalidName) }
+    if !identifier_valid(technician.crew_id) { return .Err(.InvalidIdentifier) }
+    if technician.skills.len() > 16 { return .Err(.TooManyItems) }
+    for skill in technician.skills {
+        if !token_valid(skill) { return .Err(.InvalidIdentifier) }
+    }
+    .Ok(())
+}
+
+pub fn validate_window(window: TimeWindow) -> Result<(), FieldError> {
+    let .Some(start) = parse_epoch(window.starts_at) else { return .Err(.InvalidTimestamp) }
+    let .Some(end) = parse_epoch(window.ends_at) else { return .Err(.InvalidTimestamp) }
+    if end <= start { return .Err(.InvalidTimeWindow) }
+    if end - start > MAX_WINDOW_SECONDS { return .Err(.InvalidTimeWindow) }
+    if !timezone_valid(window.timezone) { return .Err(.InvalidTimezone) }
+    if !hhmm_valid(window.local_start) || !hhmm_valid(window.local_end) {
+        return .Err(.InvalidTimeWindow)
+    }
+    if window.local_end <= window.local_start { return .Err(.InvalidTimeWindow) }
+    .Ok(())
+}
+
+pub fn validate_call(call: ServiceCall) -> Result<(), FieldError> {
+    if !identifier_valid(call.id) { return .Err(.InvalidIdentifier) }
+    if !tenant_valid(call.tenant) { return .Err(.InvalidTenant) }
+    if !identifier_valid(call.customer_id) { return .Err(.InvalidIdentifier) }
+    if !identifier_valid(call.address_id) { return .Err(.InvalidIdentifier) }
+    if !identifier_valid(call.equipment_id) { return .Err(.InvalidIdentifier) }
+    if !identifier_valid(call.asset_id) { return .Err(.InvalidIdentifier) }
+    if call.technician_id.is_some() {
+        let .Some(tech) = call.technician_id else { return .Err(.InvalidIdentifier) }
+        if !identifier_valid(tech) { return .Err(.InvalidIdentifier) }
+    }
+    if call.crew_id.is_some() {
+        let .Some(crew) = call.crew_id else { return .Err(.InvalidIdentifier) }
+        if !identifier_valid(crew) { return .Err(.InvalidIdentifier) }
+    }
+    match validate_window(call.window) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if call.checklist_id.is_some() {
+        let .Some(checklist) = call.checklist_id else { return .Err(.InvalidIdentifier) }
+        if !identifier_valid(checklist) { return .Err(.InvalidIdentifier) }
+    }
+    if call.priority < 1 || call.priority > 4 { return .Err(.InvalidText) }
+    if call.version == 0 || call.version > 1000000 { return .Err(.InvalidVersion) }
+    if call.reschedule_count > 10000 { return .Err(.InvalidVersion) }
+    let .Some(created) = parse_epoch(call.created_at) else { return .Err(.InvalidTimestamp) }
+    let .Some(updated) = parse_epoch(call.updated_at) else { return .Err(.InvalidTimestamp) }
+    if updated < created { return .Err(.InvalidTimestamp) }
+    if call.status == .Cancelled {
+        let .Some(reason) = call.cancel_reason else { return .Err(.ReasonRequired) }
+        if !safe_text(reason, MAX_TEXT_LEN, false) { return .Err(.InvalidReason) }
+    } else if call.cancel_reason.is_some() {
+        return .Err(.InvalidReason)
+    }
+    if call.add_on_item_ids.len() > 32 { return .Err(.TooManyItems) }
+    if call.add_on_plan_id.is_none() && !call.add_on_item_ids.is_empty() {
+        return .Err(.InvalidIdentifier)
+    }
+    if call.add_on_plan_id.is_some() && call.add_on_item_ids.is_empty() {
+        return .Err(.InvalidIdentifier)
+    }
+    let seen: Vec<str> = []
+    for item in call.add_on_item_ids {
+        if !identifier_valid(item) { return .Err(.InvalidIdentifier) }
+        if seen.contains(item.clone()) { return .Err(.InvalidIdentifier) }
+        seen.push(item.clone())
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Conflict detection
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ConflictKind { TechnicianOverlap, CrewOverlap, EquipmentOverlap, AddressOverlap }
+
+pub fn conflict_kind_name(kind: ConflictKind) -> str {
+    match kind {
+        .TechnicianOverlap => "technician_overlap",
+        .CrewOverlap => "crew_overlap",
+        .EquipmentOverlap => "equipment_overlap",
+        .AddressOverlap => "address_overlap"
+    }
+}
+
+@derive(Eq)
+pub struct VisitConflict {
+    pub kind: ConflictKind
+    pub existing_id: str
+    pub starts_at: str
+    pub ends_at: str
+}
+
+pub fn visits_overlap(a: ServiceCall, b: ServiceCall) -> bool {
+    let .Some(a_start) = parse_epoch(a.window.starts_at) else { return false }
+    let .Some(a_end) = parse_epoch(a.window.ends_at) else { return false }
+    let .Some(b_start) = parse_epoch(b.window.starts_at) else { return false }
+    let .Some(b_end) = parse_epoch(b.window.ends_at) else { return false }
+    a_start < b_end && b_start < a_end
+}
+
+priv fn push_conflict(
+    mut conflicts: Vec<VisitConflict>,
+    kind: ConflictKind,
+    existing: ServiceCall
+) {
+    for conflict in conflicts {
+        if conflict.kind == kind && conflict.existing_id == existing.id {
+            return
+        }
+    }
+    conflicts.push(VisitConflict {
+        kind,
+        existing_id: existing.id.clone(),
+        starts_at: existing.window.starts_at.clone(),
+        ends_at: existing.window.ends_at.clone()
+    })
+}
+
+pub fn same_option_text(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false
+        },
+        .None => false
+    }
+}
+
+// Half-open [start, end) overlap against active same-tenant visits. Cancelled,
+// completed and draft visits do not reserve resources.
+pub fn detect_conflicts(candidate: ServiceCall, existing: Vec<ServiceCall>) -> Vec<VisitConflict> {
+    let conflicts: Vec<VisitConflict> = []
+    if is_terminal_visit(candidate.status) { return conflicts }
+    for other in existing {
+        let same_tenant = other.tenant == candidate.tenant
+        let other_active = is_active_visit(other.status)
+        let distinct = other.id != candidate.id
+        if !same_tenant || !other_active || !distinct { continue }
+        if !visits_overlap(candidate, other) { continue }
+        if same_option_text(candidate.technician_id, other.technician_id) {
+            push_conflict(mut conflicts, .TechnicianOverlap, other)
+        }
+        if same_option_text(candidate.crew_id, other.crew_id) {
+            push_conflict(mut conflicts, .CrewOverlap, other)
+        }
+        if candidate.asset_id == other.asset_id {
+            push_conflict(mut conflicts, .EquipmentOverlap, other)
+        }
+        if candidate.address_id == other.address_id {
+            push_conflict(mut conflicts, .AddressOverlap, other)
+        }
+    }
+    conflicts
+}
+
+pub fn has_conflict(candidate: ServiceCall, existing: Vec<ServiceCall>) -> bool {
+    !detect_conflicts(candidate, existing).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Idempotent visit book commands and optimistic version checks
+// ---------------------------------------------------------------------------
+
+pub struct IdempotencyRecord {
+    pub key: str
+    pub action: str
+    pub digest: str
+    pub resource_id: str
+    pub version: u64
+    pub recorded_at: str
+}
+
+pub struct VisitBook {
+    pub tenant: str
+    pub visits: Vec<ServiceCall>
+    pub records: Vec<IdempotencyRecord>
+}
+
+pub struct CreateCallRequest {
+    pub id: str
+    pub customer_id: str
+    pub address_id: str
+    pub equipment_id: str
+    pub asset_id: str
+    pub technician_id: Option<str>
+    pub crew_id: Option<str>
+    pub service_type: ServiceType
+    pub window: TimeWindow
+    pub checklist_id: Option<str>
+    pub priority: u64
+}
+
+pub struct RescheduleRequest {
+    pub call_id: str
+    pub expected_version: u64
+    pub window: TimeWindow
+}
+
+pub struct CancelRequest {
+    pub call_id: str
+    pub expected_version: u64
+    pub reason: str
+}
+
+priv fn opt_text(value: Option<str>) -> str {
+    match value {
+        .Some(text) => text.clone(),
+        .None => ""
+    }
+}
+
+priv fn window_digest(window: TimeWindow) -> str {
+    "${window.starts_at}|${window.ends_at}|${window.timezone}|${window.local_start}|${window.local_end}"
+}
+
+priv fn create_digest(request: CreateCallRequest) -> str {
+    let raw = "${request.id}|${request.customer_id}|${request.address_id}|${request.equipment_id}|${request.asset_id}|${opt_text(request.technician_id)}|${opt_text(request.crew_id)}|${service_type_name(request.service_type)}|${window_digest(request.window)}|${opt_text(request.checklist_id)}|${request.priority}"
+    sha256_hex(raw)
+}
+
+priv fn reschedule_digest(request: RescheduleRequest) -> str {
+    sha256_hex("reschedule:${request.call_id}|${request.expected_version}|${window_digest(request.window)}")
+}
+
+priv fn cancel_digest(request: CancelRequest) -> str {
+    sha256_hex("cancel:${request.call_id}|${request.expected_version}|${request.reason}")
+}
+
+pub fn new_visit_book(tenant: str) -> Result<VisitBook, FieldError> {
+    if !tenant_valid(tenant) { return .Err(.InvalidTenant) }
+    let visits: Vec<ServiceCall> = []
+    let records: Vec<IdempotencyRecord> = []
+    .Ok(VisitBook { tenant: tenant.clone(), visits, records })
+}
+
+pub fn find_call(book: VisitBook, call_id: str) -> Option<ServiceCall> {
+    for call in book.visits {
+        if call.id == call_id && call.tenant == book.tenant {
+            return .Some(call.clone())
+        }
+    }
+    .None
+}
+
+priv fn record_index(book: VisitBook, key: str) -> Option<u64> {
+    for i in 0..book.records.len() {
+        if book.records[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn validate_visit_book(book: VisitBook) -> Result<(), FieldError> {
+    if !tenant_valid(book.tenant) { return .Err(.InvalidTenant) }
+    if book.visits.len() > MAX_VISITS { return .Err(.TooManyItems) }
+    if book.records.len() > MAX_RECORDS { return .Err(.TooManyItems) }
+    let seen: Vec<str> = []
+    for call in book.visits.clone() {
+        if call.tenant != book.tenant { return .Err(.TenantMismatch) }
+        if seen.contains(call.id.clone()) { return .Err(.DuplicateVisit) }
+        seen.push(call.id.clone())
+        match validate_call(call) {
+            .Ok(_) => {},
+            .Err(error) => { return .Err(error) }
+        }
+    }
+    let keys: Vec<str> = []
+    for record in book.records.clone() {
+        if !token_valid(record.key) || !hash_hex_valid(record.digest) ||
+            record.version == 0 || !timestamp_valid(record.recorded_at) {
+            return .Err(.InvalidRule)
+        }
+        if keys.contains(record.key.clone()) { return .Err(.IdempotencyConflict) }
+        keys.push(record.key.clone())
+    }
+    .Ok(())
+}
+
+pub fn apply_create(
+    book: VisitBook,
+    request: CreateCallRequest,
+    key: str,
+    now_utc: str
+) -> Result<VisitBook, FieldError> {
+    match validate_visit_book(book) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !token_valid(key) { return .Err(.InvalidIdempotencyKey) }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    let digest = create_digest(request)
+    for record in book.records.clone() {
+        if record.key == key {
+            let replay = record.action == "create" && record.digest == digest &&
+                record.resource_id == request.id
+            if replay { return .Ok(book.clone()) }
+            return .Err(.IdempotencyConflict)
+        }
+    }
+    if book.visits.len() >= MAX_VISITS || book.records.len() >= MAX_RECORDS {
+        return .Err(.TooManyItems)
+    }
+    for call in book.visits.clone() {
+        if call.id == request.id { return .Err(.DuplicateVisit) }
+    }
+    let call = ServiceCall {
+        id: request.id.clone(), tenant: book.tenant.clone(),
+        customer_id: request.customer_id.clone(), address_id: request.address_id.clone(),
+        equipment_id: request.equipment_id.clone(), asset_id: request.asset_id.clone(),
+        technician_id: request.technician_id.clone(), crew_id: request.crew_id.clone(),
+        service_type: request.service_type, status: .Scheduled,
+        window: request.window.clone(), checklist_id: request.checklist_id.clone(),
+        priority: request.priority, version: 1, reschedule_count: 0,
+        created_at: now_utc.clone(), updated_at: now_utc.clone(),
+        cancel_reason: .None, add_on_plan_id: .None, add_on_item_ids: []
+    }
+    match validate_call(call) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !detect_conflicts(call, book.visits).is_empty() {
+        return .Err(.VisitConflict)
+    }
+    let visits = book.visits.clone()
+    visits.push(call)
+    let records = book.records.clone()
+    records.push(IdempotencyRecord {
+        key: key.clone(), action: "create", digest, resource_id: request.id.clone(),
+        version: 1, recorded_at: now_utc.clone()
+    })
+    let next = VisitBook { tenant: book.tenant.clone(), visits, records }
+    .Ok(next)
+}
+
+pub fn apply_reschedule(
+    book: VisitBook,
+    request: RescheduleRequest,
+    key: str,
+    now_utc: str
+) -> Result<VisitBook, FieldError> {
+    match validate_visit_book(book) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !token_valid(key) { return .Err(.InvalidIdempotencyKey) }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    let digest = reschedule_digest(request)
+    for record in book.records.clone() {
+        if record.key == key {
+            let replay = record.action == "reschedule" && record.digest == digest &&
+                record.resource_id == request.call_id
+            if replay { return .Ok(book.clone()) }
+            return .Err(.IdempotencyConflict)
+        }
+    }
+    if book.records.len() >= MAX_RECORDS { return .Err(.TooManyItems) }
+    match validate_window(request.window) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let index: u64 = 0
+    let found: bool = false
+    for i in 0..book.visits.len() {
+        if book.visits[i].id == request.call_id && book.visits[i].tenant == book.tenant {
+            index = i
+            found = true
+        }
+    }
+    if !found { return .Err(.VisitNotFound) }
+    let current = book.visits[index].clone()
+    if current.version != request.expected_version { return .Err(.VersionConflict) }
+    let .Some(updated_epoch) = parse_epoch(now_utc) else { return .Err(.InvalidTimestamp) }
+    let .Some(current_updated) = parse_epoch(current.updated_at) else { return .Err(.InvalidTimestamp) }
+    if updated_epoch < current_updated { return .Err(.InvalidTimestamp) }
+    if is_terminal_visit(current.status) { return .Err(.InvalidTransition) }
+    let next_status: VisitStatus = if current.status == .Draft { .Scheduled } else { current.status }
+    let updated = ServiceCall {
+        id: current.id.clone(), tenant: current.tenant.clone(),
+        customer_id: current.customer_id.clone(), address_id: current.address_id.clone(),
+        equipment_id: current.equipment_id.clone(), asset_id: current.asset_id.clone(),
+        technician_id: current.technician_id.clone(), crew_id: current.crew_id.clone(),
+        service_type: current.service_type, status: next_status,
+        window: request.window.clone(), checklist_id: current.checklist_id.clone(),
+        priority: current.priority, version: current.version + 1,
+        reschedule_count: current.reschedule_count + 1,
+        created_at: current.created_at.clone(), updated_at: now_utc.clone(),
+        cancel_reason: .None, add_on_plan_id: current.add_on_plan_id.clone(),
+        add_on_item_ids: current.add_on_item_ids.clone()
+    }
+    match validate_call(updated) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let others: Vec<ServiceCall> = []
+    for call in book.visits.clone() {
+        if call.id != updated.id { others.push(call.clone()) }
+    }
+    if !detect_conflicts(updated, others).is_empty() {
+        return .Err(.VisitConflict)
+    }
+    let visits = book.visits.clone()
+    visits[index] = updated.clone()
+    let records = book.records.clone()
+    records.push(IdempotencyRecord {
+        key: key.clone(), action: "reschedule", digest, resource_id: updated.id.clone(),
+        version: updated.version, recorded_at: now_utc.clone()
+    })
+    let next = VisitBook { tenant: book.tenant.clone(), visits, records }
+    .Ok(next)
+}
+
+pub fn apply_cancel(
+    book: VisitBook,
+    request: CancelRequest,
+    key: str,
+    now_utc: str
+) -> Result<VisitBook, FieldError> {
+    match validate_visit_book(book) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !token_valid(key) { return .Err(.InvalidIdempotencyKey) }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    if !safe_text(request.reason, MAX_TEXT_LEN, false) { return .Err(.ReasonRequired) }
+    let digest = cancel_digest(request)
+    for record in book.records.clone() {
+        if record.key == key {
+            let replay = record.action == "cancel" && record.digest == digest &&
+                record.resource_id == request.call_id
+            if replay { return .Ok(book.clone()) }
+            return .Err(.IdempotencyConflict)
+        }
+    }
+    if book.records.len() >= MAX_RECORDS { return .Err(.TooManyItems) }
+    let index: u64 = 0
+    let found: bool = false
+    for i in 0..book.visits.len() {
+        if book.visits[i].id == request.call_id && book.visits[i].tenant == book.tenant {
+            index = i
+            found = true
+        }
+    }
+    if !found { return .Err(.VisitNotFound) }
+    let current = book.visits[index].clone()
+    if current.version != request.expected_version { return .Err(.VersionConflict) }
+    let .Some(updated_epoch) = parse_epoch(now_utc) else { return .Err(.InvalidTimestamp) }
+    let .Some(current_updated) = parse_epoch(current.updated_at) else { return .Err(.InvalidTimestamp) }
+    if updated_epoch < current_updated { return .Err(.InvalidTimestamp) }
+    if is_terminal_visit(current.status) { return .Err(.InvalidTransition) }
+    let updated = ServiceCall {
+        id: current.id.clone(), tenant: current.tenant.clone(),
+        customer_id: current.customer_id.clone(), address_id: current.address_id.clone(),
+        equipment_id: current.equipment_id.clone(), asset_id: current.asset_id.clone(),
+        technician_id: current.technician_id.clone(), crew_id: current.crew_id.clone(),
+        service_type: current.service_type, status: .Cancelled,
+        window: current.window.clone(), checklist_id: current.checklist_id.clone(),
+        priority: current.priority, version: current.version + 1,
+        reschedule_count: current.reschedule_count,
+        created_at: current.created_at.clone(), updated_at: now_utc.clone(),
+        cancel_reason: .Some(request.reason.clone()),
+        add_on_plan_id: current.add_on_plan_id.clone(),
+        add_on_item_ids: current.add_on_item_ids.clone()
+    }
+    match validate_call(updated) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    let visits = book.visits.clone()
+    visits[index] = updated.clone()
+    let records = book.records.clone()
+    records.push(IdempotencyRecord {
+        key: key.clone(), action: "cancel", digest, resource_id: updated.id.clone(),
+        version: updated.version, recorded_at: now_utc.clone()
+    })
+    let next = VisitBook { tenant: book.tenant.clone(), visits, records }
+    .Ok(next)
+}
+
+// Applies a legal status transition with an optimistic version check. Cancel
+// goes through apply_cancel so a reason and idempotency key are always present.
+pub fn advance_status(
+    call: ServiceCall,
+    next: VisitStatus,
+    expected_version: u64,
+    now_utc: str
+) -> Result<ServiceCall, FieldError> {
+    match validate_call(call) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    if !timestamp_valid(now_utc) { return .Err(.InvalidTimestamp) }
+    if expected_version != call.version { return .Err(.VersionConflict) }
+    if next == .Cancelled { return .Err(.InvalidAction) }
+    if !can_transition_visit(call.status, next) { return .Err(.InvalidTransition) }
+    let .Some(updated_epoch) = parse_epoch(now_utc) else { return .Err(.InvalidTimestamp) }
+    let .Some(current_updated) = parse_epoch(call.updated_at) else { return .Err(.InvalidTimestamp) }
+    if updated_epoch < current_updated { return .Err(.InvalidTimestamp) }
+    let updated = ServiceCall {
+        id: call.id.clone(), tenant: call.tenant.clone(),
+        customer_id: call.customer_id.clone(), address_id: call.address_id.clone(),
+        equipment_id: call.equipment_id.clone(), asset_id: call.asset_id.clone(),
+        technician_id: call.technician_id.clone(), crew_id: call.crew_id.clone(),
+        service_type: call.service_type, status: next,
+        window: call.window.clone(), checklist_id: call.checklist_id.clone(),
+        priority: call.priority, version: call.version + 1,
+        reschedule_count: call.reschedule_count,
+        created_at: call.created_at.clone(), updated_at: now_utc.clone(),
+        cancel_reason: .None, add_on_plan_id: call.add_on_plan_id.clone(),
+        add_on_item_ids: call.add_on_item_ids.clone()
+    }
+    match validate_call(updated) {
+        .Ok(_) => {},
+        .Err(error) => { return .Err(error) }
+    }
+    .Ok(updated)
+}
