@@ -1,0 +1,872 @@
+namespace notifications
+
+priv fn base_config() -> Config {
+    Config {
+        enabled: true,
+        max_event_bytes: 2048,
+        max_notification_bytes: 1024,
+        max_rules: 32,
+        max_deliveries: 8,
+        max_deliveries_per_tenant: 4,
+        max_tenants: 8,
+        max_batch: 4,
+        max_attempts: 3,
+        backoff_ns: 100,
+        max_backoff_ns: 400,
+        max_channels_per_delivery: 2,
+        max_seen: 32,
+        max_dead_letters: 4,
+        retention: .DropNewest
+    }
+}
+
+priv fn base_rule(tenant_ref: u64, id: str, audience: str) -> Rule {
+    Rule {
+        schema_version: 1,
+        id: id.clone(),
+        tenant_ref,
+        event_type: "work_order.overdue",
+        outcome: "failed",
+        min_severity: "warning",
+        resource_prefix: "work_order_",
+        audience: audience.clone(),
+        channels: ["in_app", "email"],
+        template_id: "work_order_overdue",
+        cooldown_ns: 60000000000,
+        window_ns: 300000000000,
+        enabled: true
+    }
+}
+
+priv fn base_event(tenant_ref: u64, event_id: str, occurred_at: str) -> Event {
+    Event {
+        schema_version: 1,
+        event_id: event_id.clone(),
+        tenant_ref,
+        producer: "sip.service",
+        event_type: "work_order.overdue",
+        resource_ref: "work_order_1",
+        occurred_at: occurred_at.clone(),
+        outcome: "failed",
+        severity: "warning",
+        correlation_id: .Some("corr_1"),
+        traceparent: .Some("00-0123456789abcdef0123456789abcdef-1111111111111111-01")
+    }
+}
+
+priv fn auth_for(tenant_ref: u64, subscriber: str, destination: str) -> DeliveryAuthorization {
+    DeliveryAuthorization {
+        destination: destination.clone(), tenant_ref,
+        subscriber: subscriber.clone(), granted: true
+    }
+}
+
+priv fn expect_grouped_notifications(events: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    assert events.len() == 3
+    let first = events[0]
+    let second = events[1]
+    let third = events[2]
+    assert first.contains("\"notification_id\":\"notification:1:rule.group:5890752:1\"")
+    assert first.contains("\"group_id\":\"notification:1:rule.group:5890752\"")
+    assert first.contains("\"count\":1,")
+    assert second.contains("\"notification_id\":\"notification:1:rule.group:5890752:2\"")
+    assert second.contains("\"group_id\":\"notification:1:rule.group:5890752\"")
+    assert second.contains("\"count\":3,")
+    assert third.contains("\"notification_id\":\"notification:1:rule.group:5890753:1\"")
+    assert third.contains("\"group_id\":\"notification:1:rule.group:5890753\"")
+    assert third.contains("\"count\":1,")
+    .Delivered
+}
+
+priv fn expect_north_only(events: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    assert events.len() == 1
+    let event = events[0]
+    assert event.contains("\"tenant_ref\":1,")
+    assert event.contains("\"audience\":\"dispatch.supervisors\"")
+    assert !event.contains("\"tenant_ref\":2,")
+    assert !event.contains("site.coordinators")
+    assert !event.contains("secret-marker")
+    .Delivered
+}
+
+priv fn count_json_fields(encoded: str) -> u64 {
+    let c = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let count: u64 = 0
+    loop {
+        let next = try c.next_field()
+        let .Ok(item) = next else { return 0 }
+        let .Some(field) = item else { break }
+        let key = try field.key_str()
+        let .Ok(name) = key else { return 0 }
+        let _ = name
+        count += 1
+    }
+    if !std.json.Cursor.at_end(c) { return 0 }
+    count
+}
+
+test "manifest descriptor matches contract and SDK telemetry conformance passes" {
+    let descriptor = binding().expected
+    assert descriptor.id == "sip-notifications"
+    assert descriptor.version == "0.1.0"
+    assert descriptor.sip_version == "0.1.0"
+    assert descriptor.plugin_type == "functional"
+    assert !descriptor.enabled_by_default
+    assert descriptor.permissions == ["notification:read"]
+    assert descriptor.capabilities == ["sip_notifications_get"]
+    assert descriptor.dependencies.is_empty()
+    assert sdk.plugin_descriptor_valid(descriptor)
+
+    let report = sdk.check_conformance(binding())
+    assert sdk.report_ok(report)
+    assert report.failed.is_empty()
+    let passed = report.passed
+    assert passed.len() == 12
+    for name in [
+        "descriptor", "capability", "permissions", "dependencies", "lookup",
+        "telemetry_interface", "health", "errors", "logs", "metrics",
+        "traces", "audit"
+    ] {
+        assert passed.contains(name)
+    }
+}
+
+test "plugin is disabled by default and invalid configuration fails closed" {
+    let defaults = default_config()
+    assert !defaults.enabled
+    assert config_valid(defaults)
+    assert config_valid(base_config())
+
+    let disabled = Engine.new(defaults) ?? return
+    let event = std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z"))
+    let result = disabled.evaluate(event)
+    assert result.status == .Disabled
+    assert result.matched == 0 && result.generated == 0
+    let stats = disabled.stats()
+    assert stats.events_disabled == 1
+    assert stats.events_seen == 0 && stats.tenants == 0
+    assert !stats.enabled
+
+    let bad_event = base_config()
+    bad_event.max_event_bytes = 0
+    assert !config_valid(bad_event)
+    let bad_notification = base_config()
+    bad_notification.max_notification_bytes = 0
+    assert !config_valid(bad_notification)
+    let bad_rules = base_config()
+    bad_rules.max_rules = 0
+    assert !config_valid(bad_rules)
+    let bad_tenants = base_config()
+    bad_tenants.max_tenants = 0
+    assert !config_valid(bad_tenants)
+    let bad_seen = base_config()
+    bad_seen.max_seen = 0
+    assert !config_valid(bad_seen)
+    let bad_deliveries = base_config()
+    bad_deliveries.max_deliveries = 0
+    assert !config_valid(bad_deliveries)
+    let bad_quota = base_config()
+    bad_quota.max_deliveries_per_tenant = 9
+    assert !config_valid(bad_quota)
+    let bad_batch = base_config()
+    bad_batch.max_batch = 0
+    assert !config_valid(bad_batch)
+    let bad_batch_high = base_config()
+    bad_batch_high.max_batch = 9
+    assert !config_valid(bad_batch_high)
+    let bad_attempts = base_config()
+    bad_attempts.max_attempts = 0
+    assert !config_valid(bad_attempts)
+    let bad_backoff = base_config()
+    bad_backoff.backoff_ns = 500
+    assert !config_valid(bad_backoff)
+    let bad_channels = base_config()
+    bad_channels.max_channels_per_delivery = 0
+    assert !config_valid(bad_channels)
+    let bad_channels_high = base_config()
+    bad_channels_high.max_channels_per_delivery = 4
+    assert !config_valid(bad_channels_high)
+    let bad_dead = base_config()
+    bad_dead.max_dead_letters = 0
+    assert !config_valid(bad_dead)
+    assert Engine.new(bad_event).is_none()
+    assert Engine.new(bad_quota).is_none()
+}
+
+test "fixture rule lookup is bounded and scoped to north and south" {
+    let binding_value = binding()
+    let lookup = binding_value.lookup
+    let north_text = lookup("north", "R1") ?? ""
+    let south_text = lookup("south", "R1") ?? ""
+    assert !north_text.is_empty() && !south_text.is_empty()
+    assert north_text.len() <= 512 && south_text.len() <= 512
+    assert count_json_fields(north_text) == 9
+    assert count_json_fields(south_text) == 9
+    assert north_text.contains("\"rule_id\":\"rule.north.work_order_overdue\"")
+    assert north_text.contains("\"event_type\":\"work_order.overdue\"")
+    assert north_text.contains("\"audience\":\"dispatch.supervisors\"")
+    assert north_text.contains("\"cooldown_ns\":60000000000")
+    assert north_text.contains("\"window_ns\":300000000000")
+    assert north_text.contains("\"channels\":[\"in_app\",\"email\"]")
+    assert north_text.contains("\"enabled\":true")
+    assert north_text.contains("\"severity\":\"warning\"")
+    assert north_text.contains("\"template_id\":\"work_order_overdue\"")
+    assert south_text.contains("\"rule_id\":\"rule.south.work_order_overdue\"")
+    assert south_text.contains("\"audience\":\"site.coordinators\"")
+    assert south_text.contains("\"channels\":[\"in_app\"]")
+    assert south_text.contains("\"severity\":\"critical\"")
+    assert north_text != south_text
+    assert lookup("north", "R9").is_none()
+    assert lookup("unknown", "R1").is_none()
+    let north = fixture_rule("north", "R1") ?? return
+    assert north.rule_id == "rule.north.work_order_overdue"
+    assert north.channels == ["in_app", "email"]
+    assert fixture_rule("north", "R2").is_none()
+}
+
+test "event envelope allowlist rejects payload, audience and malformed data" {
+    let event = base_event(1, "evt_1", "2026-01-01T00:00:00Z")
+    let valid = std.json.encode(event)
+    assert validate_event(valid)
+    assert event_valid(event)
+    assert valid_occurred_at("2026-01-01T00:00:00Z")
+    assert !valid_occurred_at("2026-01-01T00:00:00")
+    assert !valid_occurred_at("tomorrow")
+    assert !valid.contains("audience")
+    assert !valid.contains("payload")
+
+    let with_audience = valid.replace("}", ",\"audience\":\"secret-marker\"}")
+    assert !validate_event(with_audience)
+    let with_payload = valid.replace("}", ",\"payload\":\"secret-marker\"}")
+    assert !validate_event(with_payload)
+    let with_unknown = valid.replace("}", ",\"secret\":\"secret-marker\"}")
+    assert !validate_event(with_unknown)
+    let duplicate = valid.replace(
+        "\"schema_version\":1", "\"schema_version\":1,\"schema_version\":1"
+    )
+    assert !validate_event(duplicate)
+    let missing = valid.replace("\"severity\":\"warning\",", "")
+    assert !validate_event(missing)
+    let wrong_version = valid.replace("\"schema_version\":1", "\"schema_version\":2")
+    assert !validate_event(wrong_version)
+    let bad_outcome = valid.replace("\"outcome\":\"failed\"", "\"outcome\":\"secret_marker\"")
+    assert !validate_event(bad_outcome)
+    let bad_trace = valid.replace(
+        "00-0123456789abcdef0123456789abcdef-1111111111111111-01", "not-a-traceparent"
+    )
+    assert !validate_event(bad_trace)
+    let bad_time = valid.replace("2026-01-01T00:00:00Z", "2026-01-01T00:00:00")
+    assert !validate_event(bad_time)
+    let trailing = "${valid} trailing"
+    assert !validate_event(trailing)
+
+    let zero_tenant = base_event(0, "evt_2", "2026-01-01T00:00:00Z")
+    assert !validate_event(std.json.encode(zero_tenant))
+    let bad_correlation = base_event(1, "evt_3", "2026-01-01T00:00:00Z")
+    bad_correlation.correlation_id = .Some("secret marker")
+    assert !validate_event(std.json.encode(bad_correlation))
+    let bad_id = base_event(1, "SecretMarker", "2026-01-01T00:00:00Z")
+    assert !validate_event(std.json.encode(bad_id))
+    let no_optional = base_event(1, "evt_4", "2026-01-01T00:00:00Z")
+    no_optional.correlation_id = .None
+    no_optional.traceparent = .None
+    assert validate_event(std.json.encode(no_optional))
+
+    let cfg = base_config()
+    let engine = Engine.new(cfg) ?? return
+    assert engine.add_rule(base_rule(1, "rule.one", "dispatch.supervisors"))
+    let result = engine.evaluate(with_audience)
+    assert result.status == .Invalid && result.matched == 0
+    assert engine.stats().notifications_generated == 0
+    assert engine.stats().queued_notifications == 0
+}
+
+test "rules validate and match event type outcome severity prefix and tenant" {
+    let invalid_event_type = base_rule(1, "rule.bad", "dispatch.supervisors")
+    invalid_event_type.event_type = "Bad Marker"
+    assert !rule_valid(invalid_event_type)
+    let invalid_outcome = base_rule(1, "rule.bad", "dispatch.supervisors")
+    invalid_outcome.outcome = "secret_marker"
+    assert !rule_valid(invalid_outcome)
+    let invalid_severity = base_rule(1, "rule.bad", "dispatch.supervisors")
+    invalid_severity.min_severity = "urgent"
+    assert !rule_valid(invalid_severity)
+    let invalid_prefix = base_rule(1, "rule.bad", "dispatch.supervisors")
+    invalid_prefix.resource_prefix = "bad prefix"
+    assert !rule_valid(invalid_prefix)
+    let invalid_audience = base_rule(1, "rule.bad", "Bad Marker")
+    assert !rule_valid(invalid_audience)
+    let invalid_template = base_rule(1, "rule.bad", "dispatch.supervisors")
+    invalid_template.template_id = "ai_generated"
+    assert !rule_valid(invalid_template)
+    let invalid_channels = base_rule(1, "rule.bad", "dispatch.supervisors")
+    invalid_channels.channels = ["in_app", "sms"]
+    assert !rule_valid(invalid_channels)
+    let duplicate_channels = base_rule(1, "rule.bad", "dispatch.supervisors")
+    duplicate_channels.channels = ["in_app", "in_app"]
+    assert !rule_valid(duplicate_channels)
+    let empty_channels = base_rule(1, "rule.bad", "dispatch.supervisors")
+    empty_channels.channels = []
+    assert !rule_valid(empty_channels)
+    let bad_cooldown = base_rule(1, "rule.bad", "dispatch.supervisors")
+    bad_cooldown.cooldown_ns = 0
+    assert !rule_valid(bad_cooldown)
+    let bad_window = base_rule(1, "rule.bad", "dispatch.supervisors")
+    bad_window.window_ns = 0
+    assert !rule_valid(bad_window)
+    let bad_version = base_rule(1, "rule.bad", "dispatch.supervisors")
+    bad_version.schema_version = 2
+    assert !rule_valid(bad_version)
+    let zero_tenant = base_rule(0, "rule.bad", "dispatch.supervisors")
+    assert !rule_valid(zero_tenant)
+    assert rule_valid(base_rule(1, "rule.one", "dispatch.supervisors"))
+
+    let cfg = base_config()
+    let engine = Engine.new(cfg) ?? return
+    let rule = base_rule(1, "rule.one", "dispatch.supervisors")
+    assert engine.add_rule(rule)
+    assert !engine.add_rule(rule)
+    assert engine.rule_count() == 1
+
+    let matching = engine.evaluate(std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z")))
+    assert matching.status == .Evaluated
+    assert matching.matched == 1 && matching.generated == 1 && matching.dropped == 0
+
+    let wrong_type = base_event(1, "evt_2", "2026-01-01T00:00:01Z")
+    wrong_type.event_type = "asset.fault"
+    assert engine.evaluate(std.json.encode(wrong_type)).matched == 0
+    let wrong_outcome = base_event(1, "evt_3", "2026-01-01T00:00:02Z")
+    wrong_outcome.outcome = "ok"
+    assert engine.evaluate(std.json.encode(wrong_outcome)).matched == 0
+    let low_severity = base_event(1, "evt_4", "2026-01-01T00:00:03Z")
+    low_severity.severity = "info"
+    assert engine.evaluate(std.json.encode(low_severity)).matched == 0
+    let wrong_prefix = base_event(1, "evt_5", "2026-01-01T00:00:04Z")
+    wrong_prefix.resource_ref = "asset_1"
+    assert engine.evaluate(std.json.encode(wrong_prefix)).matched == 0
+    let other_tenant = engine.evaluate(std.json.encode(base_event(2, "evt_6", "2026-01-01T00:00:05Z")))
+    assert other_tenant.matched == 0 && other_tenant.generated == 0
+
+    // Wildcards and lower severity thresholds match when enabled, disabled
+    // rules never match, and event payloads never choose an audience.
+    let wild = base_rule(3, "rule.wild", "operations.team")
+    wild.event_type = "*"
+    wild.outcome = "*"
+    wild.min_severity = "info"
+    wild.resource_prefix = ""
+    wild.channels = ["in_app"]
+    wild.template_id = "generic_event"
+    assert engine.add_rule(wild)
+    let disabled = base_rule(3, "rule.disabled", "operations.team")
+    disabled.enabled = false
+    assert engine.add_rule(disabled)
+    let wild_event = base_event(3, "evt_7", "2026-01-01T00:00:06Z")
+    wild_event.event_type = "asset.fault"
+    wild_event.outcome = "ok"
+    wild_event.severity = "info"
+    wild_event.resource_ref = "asset_9"
+    let wild_result = engine.evaluate(std.json.encode(wild_event))
+    assert wild_result.matched == 1 && wild_result.generated == 1
+    let stats = engine.stats()
+    assert stats.tenants == 3 && stats.queued_notifications == 2
+    assert stats.rules_matched == 2
+}
+
+test "tenant isolation keeps audiences host-resolved and never crosses tenants" {
+    let cfg = base_config()
+    let engine = Engine.new(cfg) ?? return
+    assert engine.add_rule(base_rule(1, "rule.shared", "dispatch.supervisors"))
+    let south_rule = base_rule(2, "rule.shared", "site.coordinators")
+    south_rule.channels = ["in_app"]
+    south_rule.template_id = "work_order_overdue"
+    assert engine.add_rule(south_rule)
+
+    let north = engine.evaluate(std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z")))
+    assert north.matched == 1 && north.generated == 1
+    let south = engine.evaluate(std.json.encode(base_event(2, "evt_2", "2026-01-01T00:00:00Z")))
+    assert south.matched == 1 && south.generated == 1
+    assert engine.stats().queued_notifications == 2
+
+    // Missing grants, wrong destination and unknown scopes are refused.
+    let adapter = synthetic_adapter(.Connected, "sink")
+    let denied = auth_for(1, "dispatch.supervisors", "sink")
+    denied.granted = false
+    assert engine.flush(adapter, denied, 0).status == .Unauthorized
+    let wrong_dest = engine.flush(adapter, auth_for(1, "dispatch.supervisors", "other"), 0)
+    assert wrong_dest.status == .Unauthorized && wrong_dest.remaining == 2
+    let empty_subscriber = engine.flush(adapter, auth_for(1, "", "sink"), 0)
+    assert empty_subscriber.status == .Unauthorized
+    let cross = engine.flush(adapter, auth_for(1, "site.coordinators", "sink"), 0)
+    assert cross.status == .Idle && cross.remaining == 2
+
+    // A tenant-scoped adapter only sees its own tenant and audience.
+    let north_adapter = Adapter {
+        name: "expect-north", destination: "sink", deliver: expect_north_only
+    }
+    let flushed = engine.flush(north_adapter, auth_for(1, "dispatch.supervisors", "sink"), 0)
+    assert flushed.status == .Delivered && flushed.delivered == 1 && flushed.remaining == 1
+    let south_flushed = engine.flush(
+        adapter, auth_for(2, "site.coordinators", "sink"), 0
+    )
+    assert south_flushed.status == .Delivered && south_flushed.delivered == 1
+    assert engine.stats().queued_notifications == 0
+
+    // A malicious payload carrying an audience is rejected before matching.
+    let encoded = std.json.encode(base_event(1, "evt_3", "2026-01-01T00:00:01Z"))
+    let injected = encoded.replace("}", ",\"audience\":\"attacker.audience\"}")
+    let rejected = engine.evaluate(injected)
+    assert rejected.status == .Invalid
+    assert engine.stats().notifications_replayed == 0
+    assert engine.stats().notifications_generated == 2
+}
+
+test "cooldown grouping and window buckets produce stable IDs and counts" {
+    let cfg = base_config()
+    let engine = Engine.new(cfg) ?? return
+    assert engine.add_rule(base_rule(1, "rule.group", "dispatch.supervisors"))
+
+    let first = engine.evaluate(std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z")))
+    assert first.generated == 1 && first.deduplicated == 0
+    let second = engine.evaluate(std.json.encode(base_event(1, "evt_2", "2026-01-01T00:00:10Z")))
+    assert second.generated == 0 && second.deduplicated == 1
+    let third = engine.evaluate(std.json.encode(base_event(1, "evt_3", "2026-01-01T00:00:20Z")))
+    assert third.generated == 0 && third.deduplicated == 1
+
+    // Cooldown elapsed: emits the grouped count for the same stable group ID.
+    let fourth = engine.evaluate(std.json.encode(base_event(1, "evt_4", "2026-01-01T00:01:05Z")))
+    assert fourth.generated == 1 && fourth.deduplicated == 0
+    // Next window bucket gets a new stable group ID.
+    let fifth = engine.evaluate(std.json.encode(base_event(1, "evt_5", "2026-01-01T00:06:00Z")))
+    assert fifth.generated == 1
+    let stats = engine.stats()
+    assert stats.notifications_generated == 3
+    assert stats.notifications_deduplicated == 2
+    assert stats.groups == 2
+    assert stats.queued_notifications == 3
+
+    let group_adapter = Adapter {
+        name: "expect-groups", destination: "sink", deliver: expect_grouped_notifications
+    }
+    let flushed = engine.flush(
+        group_adapter, auth_for(1, "dispatch.supervisors", "sink"), 0
+    )
+    assert flushed.status == .Delivered && flushed.delivered == 3 && flushed.remaining == 0
+}
+
+test "out-of-order arrivals are counted and never regress cooldown state" {
+    let cfg = base_config()
+    let engine = Engine.new(cfg) ?? return
+    assert engine.add_rule(base_rule(1, "rule.order", "dispatch.supervisors"))
+
+    let first = engine.evaluate(std.json.encode(base_event(1, "evt_a", "2026-01-01T00:00:30Z")))
+    assert first.generated == 1
+    let late = engine.evaluate(std.json.encode(base_event(1, "evt_b", "2026-01-01T00:00:10Z")))
+    assert late.matched == 1 && late.out_of_order == 1 && late.generated == 0
+    assert engine.stats().queued_notifications == 1
+
+    let soon = engine.evaluate(std.json.encode(base_event(1, "evt_c", "2026-01-01T00:00:40Z")))
+    assert soon.generated == 0 && soon.deduplicated == 1
+    let late_again = engine.evaluate(std.json.encode(base_event(1, "evt_d", "2026-01-01T00:00:25Z")))
+    assert late_again.out_of_order == 1
+    let after = engine.evaluate(std.json.encode(base_event(1, "evt_e", "2026-01-01T00:01:31Z")))
+    assert after.generated == 1
+    let stats = engine.stats()
+    assert stats.events_out_of_order == 2
+    assert stats.notifications_generated == 2
+    assert stats.notifications_deduplicated == 1
+    assert stats.notifications_replayed == 0
+    assert stats.queued_notifications == 2
+}
+
+test "replay and redelivery protection is scoped per tenant and subscriber" {
+    let cfg = base_config()
+    let engine = Engine.new(cfg) ?? return
+    assert engine.add_rule(base_rule(1, "rule.a", "aud_a"))
+    assert engine.add_rule(base_rule(1, "rule.b", "aud_b"))
+    assert engine.add_rule(base_rule(2, "rule.c", "aud_a"))
+
+    let event_one = std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z"))
+    let first = engine.evaluate(event_one)
+    assert first.matched == 2 && first.generated == 2 && first.replayed == 0
+    let replay = engine.evaluate(event_one)
+    assert replay.matched == 2 && replay.generated == 0 && replay.replayed == 2
+    assert engine.stats().notifications_replayed == 2
+
+    let new_event = std.json.encode(base_event(1, "evt_2", "2026-01-01T00:00:05Z"))
+    let grouped = engine.evaluate(new_event)
+    assert grouped.matched == 2 && grouped.generated == 0 && grouped.deduplicated == 2
+
+    // Same event ID in another tenant is not a replay for that tenant.
+    let foreign = engine.evaluate(std.json.encode(base_event(2, "evt_1", "2026-01-01T00:00:00Z")))
+    assert foreign.matched == 1 && foreign.generated == 1 && foreign.replayed == 0
+
+    let adapter = synthetic_adapter(.Connected, "sink")
+    assert engine.flush(adapter, auth_for(1, "aud_a", "sink"), 0).delivered == 1
+    assert engine.flush(adapter, auth_for(1, "aud_b", "sink"), 0).delivered == 1
+    assert engine.flush(adapter, auth_for(2, "aud_a", "sink"), 0).delivered == 1
+    // Replay after delivery is still suppressed by tenant+subscriber memory.
+    let after = engine.evaluate(event_one)
+    assert after.replayed == 2 && after.generated == 0
+    assert engine.stats().queued_notifications == 0
+}
+
+test "queue, rule, tenant, size and channel bounds fail closed or evict" {
+    // Rule capacity and duplicate rejection.
+    let limited = base_config()
+    limited.max_rules = 1
+    let one_rule = Engine.new(limited) ?? return
+    assert one_rule.add_rule(base_rule(1, "rule.one", "dispatch.supervisors"))
+    assert !one_rule.add_rule(base_rule(1, "rule.two", "dispatch.supervisors"))
+    assert one_rule.rule_count() == 1
+
+    // Tenant capacity.
+    let tenant_cfg = base_config()
+    tenant_cfg.max_tenants = 1
+    let tenant_engine = Engine.new(tenant_cfg) ?? return
+    assert tenant_engine.add_rule(base_rule(1, "rule.one", "dispatch.supervisors"))
+    assert tenant_engine.evaluate(
+        std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z"))
+    ).status == .Evaluated
+    let overflow = tenant_engine.evaluate(
+        std.json.encode(base_event(2, "evt_2", "2026-01-01T00:00:00Z"))
+    )
+    assert overflow.status == .DroppedOverflow
+    assert tenant_engine.stats().events_dropped_overflow == 1
+
+    // Event byte bound.
+    let tiny = base_config()
+    tiny.max_event_bytes = 20
+    let tiny_engine = Engine.new(tiny) ?? return
+    assert tiny_engine.add_rule(base_rule(1, "rule.one", "dispatch.supervisors"))
+    assert tiny_engine.evaluate(
+        std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z"))
+    ).status == .Oversized
+
+    // Deterministic channel bound.
+    assert select_channels(["in_app", "email", "webhook"], 2) == ["in_app", "email"]
+    assert select_channels(["in_app", "in_app", "sms", "email"], 3) == ["in_app", "email"]
+    assert select_channels(["in_app"], 0).is_empty()
+
+    // Per-tenant quota with DropNewest keeps queued entries bounded.
+    let cfg = base_config()
+    cfg.max_deliveries = 2
+    cfg.max_deliveries_per_tenant = 2
+    cfg.max_batch = 1
+    let rule = base_rule(1, "rule.quota", "dispatch.supervisors")
+    rule.cooldown_ns = 1
+    rule.window_ns = 300000000000
+    let engine = Engine.new(cfg) ?? return
+    assert engine.add_rule(rule)
+    assert engine.evaluate(
+        std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z"))
+    ).generated == 1
+    assert engine.evaluate(
+        std.json.encode(base_event(1, "evt_2", "2026-01-01T00:00:01Z"))
+    ).generated == 1
+    let dropped = engine.evaluate(
+        std.json.encode(base_event(1, "evt_3", "2026-01-01T00:00:02Z"))
+    )
+    assert dropped.generated == 1 && dropped.dropped == 1
+    let stats = engine.stats()
+    assert stats.queued_notifications == 2
+    assert stats.notifications_generated == 3
+    assert stats.notifications_accepted == 2
+    assert stats.notifications_dropped_quota == 1
+
+    // DropOldest retains the newest entries and counts evictions.
+    let oldest_cfg = base_config()
+    oldest_cfg.max_deliveries = 2
+    oldest_cfg.max_deliveries_per_tenant = 2
+    oldest_cfg.retention = .DropOldest
+    let oldest_rule = base_rule(1, "rule.oldest", "dispatch.supervisors")
+    oldest_rule.cooldown_ns = 1
+    let oldest = Engine.new(oldest_cfg) ?? return
+    assert oldest.add_rule(oldest_rule)
+    for i in 0..3 {
+        let event = base_event(1, "evt_${i}", "2026-01-01T00:00:0${i}Z")
+        assert oldest.evaluate(std.json.encode(event)).generated == 1
+    }
+    let oldest_stats = oldest.stats()
+    assert oldest_stats.queued_notifications == 2
+    assert oldest_stats.notifications_accepted == 3
+    assert oldest_stats.notifications_evicted == 1
+    assert oldest_stats.notifications_dropped_quota == 0
+
+    // Global queue overflow stops at max_deliveries.
+    let global_cfg = base_config()
+    global_cfg.max_deliveries = 2
+    global_cfg.max_deliveries_per_tenant = 2
+    let global_rule_a = base_rule(1, "rule.global", "aud_a")
+    global_rule_a.cooldown_ns = 1
+    let global_rule_b = base_rule(2, "rule.global", "aud_b")
+    global_rule_b.cooldown_ns = 1
+    let global = Engine.new(global_cfg) ?? return
+    assert global.add_rule(global_rule_a)
+    assert global.add_rule(global_rule_b)
+    assert global.evaluate(
+        std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z"))
+    ).dropped == 0
+    assert global.evaluate(
+        std.json.encode(base_event(2, "evt_2", "2026-01-01T00:00:00Z"))
+    ).dropped == 0
+    let overflow_notice = global.evaluate(
+        std.json.encode(base_event(2, "evt_3", "2026-01-01T00:00:01Z"))
+    )
+    assert overflow_notice.generated == 1 && overflow_notice.dropped == 1
+    assert global.stats().notifications_dropped_overflow == 1
+    assert global.stats().queued_notifications == 2
+
+    // Notification size bound drops oversized renders.
+    let tiny_notice = base_config()
+    tiny_notice.max_notification_bytes = 10
+    tiny_notice.max_channels_per_delivery = 1
+    let tiny_notice_rule = base_rule(1, "rule.tiny", "dispatch.supervisors")
+    let tiny_notice_engine = Engine.new(tiny_notice) ?? return
+    assert tiny_notice_engine.add_rule(tiny_notice_rule)
+    let oversize_notice = tiny_notice_engine.evaluate(
+        std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z"))
+    )
+    assert oversize_notice.generated == 1 && oversize_notice.dropped == 1
+    assert tiny_notice_engine.stats().notifications_dropped_oversized == 1
+}
+
+test "adapter disconnect retries with backoff dead-letters without blocking reads" {
+    let cfg = base_config()
+    cfg.max_deliveries = 4
+    cfg.max_deliveries_per_tenant = 4
+    cfg.max_batch = 2
+    cfg.max_attempts = 3
+    cfg.backoff_ns = 100
+    cfg.max_backoff_ns = 400
+    cfg.max_dead_letters = 2
+    let engine = Engine.new(cfg) ?? return
+    let rule = base_rule(1, "rule.retry", "dispatch.supervisors")
+    rule.cooldown_ns = 1
+    assert engine.add_rule(rule)
+    assert engine.evaluate(
+        std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z"))
+    ).generated == 1
+    assert engine.evaluate(
+        std.json.encode(base_event(1, "evt_2", "2026-01-01T00:00:01Z"))
+    ).generated == 1
+    assert engine.stats().queued_notifications == 2
+
+    let disconnected = synthetic_adapter(.Disconnected, "sink")
+    let auth = auth_for(1, "dispatch.supervisors", "sink")
+    let first = engine.flush(disconnected, auth, 0)
+    assert first.status == .Disconnected && first.delivered == 0
+    assert first.remaining == 2 && first.dead_lettered == 0
+    let health = engine.adapter_health(0)
+    assert health.status == "disconnected" && health.attempts == 1
+    assert health.consecutive_failures == 1 && health.retry_pending
+
+    let early = engine.flush(disconnected, auth, 50)
+    assert early.status == .Backoff && early.remaining == 2
+    assert engine.adapter_health(50).attempts == 1
+
+    let second = engine.flush(disconnected, auth, 100)
+    assert second.status == .Disconnected
+    let health_two = engine.adapter_health(100)
+    assert health_two.attempts == 2 && health_two.retry_pending
+    assert engine.flush(disconnected, auth, 299).status == .Backoff
+
+    let final = engine.flush(disconnected, auth, 300)
+    assert final.status == .DeadLetter
+    assert final.dead_lettered == 2 && final.remaining == 0
+    let dead_stats = engine.stats()
+    assert dead_stats.dead_lettered == 2
+    assert dead_stats.queued_notifications == 0
+    assert dead_stats.delivery_failures == 3
+    assert engine.dead_letter_count(1, "dispatch.supervisors") == 2
+    let dead = engine.dead_letters_for(1, "dispatch.supervisors")
+    assert dead.len() == 2
+    for encoded in dead {
+        assert !encoded.contains("secret-marker")
+    }
+    let health_final = engine.adapter_health(1000)
+    assert !health_final.retry_pending && health_final.status == "degraded"
+    assert health_final.dead_lettered == 2
+
+    // Ordinary reads remain available while delivery is broken.
+    assert ordinary_read_available(engine)
+    let lookup = binding().lookup
+    assert lookup("north", "R1").is_some()
+    let new_event = engine.evaluate(
+        std.json.encode(base_event(1, "evt_3", "2026-01-01T00:00:02Z"))
+    )
+    assert new_event.generated == 1 && new_event.dropped == 0
+
+    // Recovering adapter delivers on the third attempt after two disconnects.
+    let recover_cfg = base_config()
+    recover_cfg.max_attempts = 3
+    recover_cfg.backoff_ns = 100
+    recover_cfg.max_backoff_ns = 400
+    let recovering = Engine.new(recover_cfg) ?? return
+    assert recovering.add_rule(base_rule(1, "rule.recover", "dispatch.supervisors"))
+    assert recovering.evaluate(
+        std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z"))
+    ).generated == 1
+    let recovering_adapter = synthetic_adapter(.RecoverOnThird, "sink")
+    assert recovering.flush(recovering_adapter, auth, 0).status == .Disconnected
+    assert recovering.flush(recovering_adapter, auth, 100).status == .Disconnected
+    let delivered = recovering.flush(recovering_adapter, auth, 300)
+    assert delivered.status == .Delivered && delivered.delivered == 1
+    assert delivered.remaining == 0 && recovering.stats().dead_lettered == 0
+
+    // Partial acceptance delivers what was accepted, then retries the rest.
+    let partial_cfg = base_config()
+    partial_cfg.max_batch = 4
+    let partial = Engine.new(partial_cfg) ?? return
+    let partial_rule = base_rule(1, "rule.partial", "dispatch.supervisors")
+    partial_rule.cooldown_ns = 1
+    assert partial.add_rule(partial_rule)
+    assert partial.evaluate(
+        std.json.encode(base_event(1, "evt_1", "2026-01-01T00:00:00Z"))
+    ).generated == 1
+    assert partial.evaluate(
+        std.json.encode(base_event(1, "evt_2", "2026-01-01T00:00:01Z"))
+    ).generated == 1
+    let partial_adapter = synthetic_adapter(.PartialOnce, "sink")
+    let partial_first = partial.flush(partial_adapter, auth, 0)
+    assert partial_first.status == .Partial
+    assert partial_first.delivered == 1 && partial_first.remaining == 1
+    let partial_second = partial.flush(partial_adapter, auth, 100)
+    assert partial_second.status == .Delivered && partial_second.delivered == 1
+    assert partial_second.remaining == 0
+
+    // Disabled engines refuse delivery work; idle/unauthorized remain stable.
+    let disabled = Engine.new(default_config()) ?? return
+    let disabled_flush = disabled.flush(disconnected, auth, 0)
+    assert disabled_flush.status == .Disabled
+    let idle = Engine.new(base_config()) ?? return
+    assert idle.flush(disconnected, auth, 0).status == .Idle
+    let denied = auth_for(1, "dispatch.supervisors", "sink")
+    denied.granted = false
+    assert idle.flush(disconnected, denied, 0).status == .Unauthorized
+}
+
+test "templates are deterministic without AI and never echo secrets" {
+    let event = base_event(1, "evt_1", "2026-01-01T00:00:00Z")
+    assert valid_template_id("work_order_overdue")
+    assert valid_template_id("asset_fault")
+    assert valid_template_id("generic_event")
+    assert !valid_template_id("secret-marker")
+    assert template_ids().len() == 3
+
+    let overdue_one = render_template("work_order_overdue", event) ?? return
+    let overdue_two = render_template("work_order_overdue", event) ?? return
+    assert overdue_one == overdue_two
+    assert overdue_one.subject == "Work order overdue: work_order_1"
+    assert overdue_one.body == "Work order work_order_1 reported failed at 2026-01-01T00:00:00Z."
+    assert !overdue_one.body.contains("secret-marker")
+    let fault = render_template("asset_fault", event) ?? return
+    assert fault.subject == "Asset fault: work_order_1"
+    assert fault.body.contains("(warning)")
+    let generic = render_template("generic_event", event) ?? return
+    assert generic.subject == "Event work_order.overdue: work_order_1"
+    assert generic.body.contains("work_order.overdue")
+    assert render_template("ai_generated", event).is_none()
+
+    let cfg = base_config()
+    let engine = Engine.new(cfg) ?? return
+    let rule = base_rule(1, "rule.template", "dispatch.supervisors")
+    rule.template_id = "generic_event"
+    assert engine.add_rule(rule)
+    let secret_event = base_event(1, "evt_2", "2026-01-01T00:00:00Z")
+    assert engine.evaluate(std.json.encode(secret_event)).generated == 1
+    let capture = Adapter {
+        name: "capture", destination: "sink",
+        deliver: capture_notifications
+    }
+    let flushed = engine.flush(capture, auth_for(1, "dispatch.supervisors", "sink"), 0)
+    assert flushed.status == .Delivered && flushed.delivered == 1
+}
+
+priv fn capture_notifications(events: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    for encoded in events {
+        assert !encoded.contains("secret-marker")
+        assert encoded.contains("\"template_id\":\"generic_event\"")
+        assert encoded.contains("\"schema_version\":1")
+        assert encoded.contains("\"channels\":[\"in_app\",\"email\"]")
+    }
+    .Delivered
+}
+
+test "remediation is approval-gated proposal only and never executed" {
+    let proposal = RemediationProposal {
+        schema_version: 1,
+        notification_id: "notification:1:rule.x:0:1",
+        group_id: "notification:1:rule.x:0",
+        tenant_ref: 1,
+        rule_id: "rule.x",
+        action_code: "work_order.hold",
+        resource_ref: "work_order_1",
+        requires_explicit_approval: true
+    }
+    assert remediation_proposal_valid(proposal)
+    assert remediation_requires_explicit_approval()
+    assert !remediation_automatic_execution_available()
+    let now = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    assert remediation_decision(proposal, .None, now) == .ApprovalRequired
+
+    let approval = RemediationApproval {
+        schema_version: 1,
+        notification_id: "notification:1:rule.x:0:1",
+        group_id: "notification:1:rule.x:0",
+        tenant_ref: 1,
+        rule_id: "rule.x",
+        action_code: "work_order.hold",
+        resource_ref: "work_order_1",
+        actor_ref: 1,
+        approved: true,
+        expires_at: "2026-01-01T01:00:00Z"
+    }
+    assert remediation_approval_valid(proposal, approval)
+    let decision = remediation_decision(proposal, .Some(approval.clone()), now)
+    assert decision == .RequiresManualExecution
+    assert decision != .ApprovalRequired
+
+    let no_explicit = proposal.clone()
+    no_explicit.requires_explicit_approval = false
+    assert !remediation_proposal_valid(no_explicit)
+    assert remediation_decision(no_explicit, .Some(approval.clone()), now) == .ApprovalRequired
+    let bad_action = proposal.clone()
+    bad_action.action_code = "secret marker"
+    assert !remediation_proposal_valid(bad_action)
+    let bad_resource = proposal.clone()
+    bad_resource.resource_ref = "resource marker"
+    assert !remediation_proposal_valid(bad_resource)
+    let bad_notification = proposal.clone()
+    bad_notification.notification_id = "bad id with spaces"
+    assert !remediation_proposal_valid(bad_notification)
+    let wrong_tenant = proposal.clone()
+    wrong_tenant.tenant_ref = 2
+    assert remediation_proposal_valid(wrong_tenant)
+    assert !remediation_approval_valid(wrong_tenant, approval)
+    assert remediation_decision(wrong_tenant, .Some(approval.clone()), now) == .ApprovalRequired
+    let bad_version = proposal.clone()
+    bad_version.schema_version = 2
+    assert !remediation_proposal_valid(bad_version)
+
+    let unapproved = approval.clone()
+    unapproved.approved = false
+    assert !remediation_approval_valid(proposal, unapproved)
+    assert remediation_decision(proposal, .Some(unapproved), now) == .ApprovalRequired
+    let foreign = approval.clone()
+    foreign.tenant_ref = 2
+    assert !remediation_approval_valid(proposal, foreign)
+    let wrong_action = approval.clone()
+    wrong_action.action_code = "work_order.close"
+    assert !remediation_approval_valid(proposal, wrong_action)
+    let zero_actor = approval.clone()
+    zero_actor.actor_ref = 0
+    assert remediation_decision(proposal, .Some(zero_actor), now) == .ApprovalRequired
+    let bad_expiry = approval.clone()
+    bad_expiry.expires_at = "tomorrow"
+    assert !remediation_approval_valid(proposal, bad_expiry)
+    let expired_now = std.time.parse_rfc3339("2026-01-01T01:00:00Z")?
+    assert remediation_decision(proposal, .Some(approval.clone()), expired_now) == .ApprovalRequired
+    let encoded = std.json.encode(proposal)
+    assert encoded.contains("\"requires_explicit_approval\":true")
+    assert !encoded.contains("secret-marker")
+}
