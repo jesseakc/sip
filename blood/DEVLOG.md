@@ -2,6 +2,68 @@
 
 [Run the prototype](README.md) · [Roadmap](ROADMAP.md) · [Current status](../docs/PROGRESS.md#blood-prototype)
 
+## 28 December 2026 · OBS-009 optional anomaly alerting and SIEM/notification export
+
+Added the replaceable [alerts provider](alerts/lib.blood), outside SIPcore and
+disabled by default. It is not wired into the kernel; the host retains event
+validation, redaction and opaque tenant references, and the package performs no
+network I/O. Disabled alerting does no validation or state work, and adapter
+failure or disconnect never blocks ordinary host reads (proved by both package
+and host invocation tests).
+
+Deterministic bounded anomaly rules cover per-tenant tumbling-window denied and
+failure bursts plus slow lookups, emitting stable allowlisted codes
+(`alert.denied_burst`, `alert.failure_burst`, `alert.slow_lookup`), severities
+and group IDs (`alert:<tenant_ref>:<code>`). Repeated triggers group under the
+same ID and deduplicate within a cooldown/window while accumulating grouped
+counts for the next emission. Alerts carry only an exact eight-field allowlisted
+schema with canonical UTC time, optional W3C traceparent correlation and opaque
+references; invalid, oversized, marker-bearing and tenant-overflow events never
+affect rules or queues.
+
+The bounded tenant-aware queue enforces global and per-tenant alert quotas,
+tenant cardinality, alert byte caps and deterministic DropNewest/DropOldest
+retention. A replaceable `Adapter` interface separates SIEM and notification
+adapters behind explicit destination/tenant/kind/grant authorization; tests use
+synthetic connected, disconnected, partial-once and recover-on-third adapters
+with no network. Retry/backoff, batches, attempts, partial-prefix removal,
+adapter health and graceful shutdown are bounded, and failure processing never
+re-enters evaluation. Remediation is proposal-only: explicit approval is always
+required, approvals bind alert/tenant/action/resource/actor/expiry, and this
+slice exposes no automatic execution or write path (`remediation_decision`
+returns only `ApprovalRequired` or `RequiresManualExecution`).
+
+`./out/sip alerts-demo` runs the deterministic synthetic scenario showing the
+disabled default, grouping/dedup, tenant isolation, bounded disconnected SIEM
+retry/drop, notification delivery for the other tenant, an ordinary read
+succeeding while disconnected, and proposal-only remediation.
+
+### What we tested
+
+Tested revision: working tree based on `79cefa6` on
+`blood/obs-009-alerting`, using Blood 0.0.23, Clang 21.1.8 and Python 3.14.4 on
+Linux x86-64. From `blood/`:
+
+```sh
+./verify.sh
+./out/sip alerts-demo
+```
+
+| Evidence | Result |
+| --- | --- |
+| `blood check` and `blood lint` | ok, zero lint findings |
+| Native tests | 66 passed (12 alerts tests plus prior host/manifest/collector/audit coverage), including disabled default, deterministic rules, strict schema/trace, grouping/dedup/window, quota/retention/cardinality bounds, tenant isolation/redaction, adapter disconnect/backoff/partial/recovery/shutdown, bounded repeated triggers and no remediation execution |
+| [Contract tests](tests/contracts.py) | 20 passed, including `alerts-demo` deterministic output/redaction and package dependency/capability isolation |
+| `blood build app.main -o out/sip` | succeeded |
+| `./out/sip alerts-demo` | schema 1, disabled default, 4 generated / 4 accepted / 2 deduplicated, 1 delivered / 3 dropped delivery, tenant groups 2 and 1, ordinary read ok, approval required and manual-only with automatic execution unavailable |
+
+Limitations: in-memory only; fixed built-in rule set (no configurable rule
+language); no durable spool, network/OTLP/SIEM transport, background scheduler
+or configuration loading; no SQL migration. External adapters and an explicit
+host-owned remediation execution workflow with durable approval/audit remain
+future work. Rollback is removing the package, app composition/demo command and
+workspace/package entries; the kernel and ordinary reads are unchanged.
+
 ## 26 December 2026 · OBS-005 durable security audit
 
 Added the kernel-owned [audit contract](kernel/audit.blood) and replaceable

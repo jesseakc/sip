@@ -8,6 +8,7 @@ Package {
         Dep { name: "manifest", caps: [] }
         Dep { name: "collector", caps: [] }
         Dep { name: "audit_store", caps: [.Fs] }
+        Dep { name: "alerts", caps: [] }
         Dep { name: "assets", caps: [] }
         Dep { name: "orders", caps: [] }
     ]

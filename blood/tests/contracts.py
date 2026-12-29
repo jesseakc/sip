@@ -478,6 +478,32 @@ class Contracts(unittest.TestCase):
                 report["exported"] + report["evicted"] + report["remaining_events"])
             self.assertGreaterEqual(report["dropped_total"], report["evicted"])
 
+    def test_alerts_demo_disabled_default_dedup_bounds_and_no_remediation(self):
+        proc = run("alerts-demo")
+        report = json.loads(proc.stdout)
+        self.assertEqual(report, {
+            "schema_version": 1,
+            "default_enabled": False,
+            "config_enabled": True,
+            "events_evaluated": 12,
+            "alerts_generated": 4,
+            "alerts_accepted": 4,
+            "alerts_deduplicated": 2,
+            "alerts_delivered": 1,
+            "alerts_dropped_delivery": 3,
+            "alerts_queued_after_disconnect": 4,
+            "tenant_one_queued_after_disconnect": 3,
+            "tenant_two_queued_after_disconnect": 1,
+            "tenant_one_groups": 2,
+            "tenant_two_groups": 1,
+            "ordinary_read_ok": True,
+            "remediation_approval_required": True,
+            "remediation_manual_only": True,
+            "remediation_execution_available": False,
+        })
+        self.assertNotIn("secret-marker", proc.stdout)
+        self.assertNotIn("secret-marker", proc.stderr)
+
     def test_audit_demo_durable_chain_tamper_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "audit"
@@ -544,6 +570,19 @@ class Contracts(unittest.TestCase):
             re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', audit_package),
             ["sdk", "kernel"])
         self.assertRegex(audit_package, r'caps:\s*\[\.Fs\]')
+        alerts_package = (ROOT / "alerts/package.blood").read_text()
+        self.assertEqual(
+            re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', alerts_package),
+            ["sdk", "kernel"])
+        self.assertRegex(alerts_package, r'caps:\s*\[\s*\]')
+        alerts_lib = (ROOT / "alerts/lib.blood").read_text()
+        self.assertNotRegex(alerts_lib, r'needs\s*\{')
+        self.assertNotIn("Net", alerts_lib)
+        self.assertNotIn("std.sys", alerts_lib)
+        workspace = (ROOT / "workspace.blood").read_text()
+        self.assertIn('"alerts"', workspace)
+        app_package = (ROOT / "app/package.blood").read_text()
+        self.assertIn('Dep { name: "alerts", caps: [] }', app_package)
 
 
 if __name__ == "__main__":

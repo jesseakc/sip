@@ -1,0 +1,774 @@
+namespace alerts
+
+priv fn base_config() -> Config {
+    Config {
+        enabled: true,
+        denied_threshold: 2,
+        failure_threshold: 2,
+        slow_threshold_ns: 500000000,
+        rule_window_ns: 60000000000,
+        dedup_cooldown_ns: 120000000000,
+        max_event_bytes: 2048,
+        max_alert_bytes: 1024,
+        max_alerts: 8,
+        max_alerts_per_tenant: 4,
+        max_tenants: 8,
+        retention: .DropNewest,
+        max_batch: 4,
+        max_attempts: 3,
+        backoff_ns: 100,
+        max_backoff_ns: 400,
+        flush_deadline_ns: 1000
+    }
+}
+
+priv fn event_at(at: str, tenant: u64, duration: u64, outcome: kernel.Outcome) -> str fails { std.Malformed } {
+    let observed = std.time.parse_rfc3339(at)?
+    std.json.encode(kernel.event(.None, observed, duration, tenant, 1, outcome))
+}
+
+priv fn traced_event_at(at: str, tenant: u64, duration: u64, outcome: kernel.Outcome, traceparent: str) -> str fails { std.Malformed } {
+    let observed = std.time.parse_rfc3339(at)?
+    let parent = sdk.parse_traceparent(traceparent)
+    std.json.encode(kernel.event(parent, observed, duration, tenant, 1, outcome))
+}
+
+priv fn slow_event(at: str, tenant: u64) -> str fails { std.Malformed } {
+    event_at(at, tenant, 700000000, .Found)?
+}
+
+priv fn auth_for(tenant_ref: u64, destination: str, kind: AdapterKind) -> ExportAuthorization {
+    ExportAuthorization {
+        destination: destination.clone(), tenant_ref, kind, granted: true
+    }
+}
+
+priv fn expect_traced_denied(events: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    assert events.len() == 1
+    let event = events[0]
+    assert validate_alert(event)
+    assert event.contains("\"alert_id\":\"alert:1:alert.denied_burst\"")
+    assert event.contains("\"tenant_ref\":1,")
+    assert event.contains("\"code\":\"alert.denied_burst\"")
+    assert event.contains("\"severity\":\"warning\"")
+    assert event.contains("\"count\":1,")
+    assert event.contains("\"observed_at\":\"2026-12-25T00:00:01Z\"")
+    assert event.contains("\"traceparent\":\"00-0123456789abcdef0123456789abcdef-1111111111111111-01\"")
+    .Delivered
+}
+
+priv fn expect_grouped_denied(events: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    assert events.len() == 2
+    let first = events[0]
+    let second = events[1]
+    assert validate_alert(first) && validate_alert(second)
+    assert first.contains("\"alert_id\":\"alert:1:alert.denied_burst\"")
+    assert second.contains("\"alert_id\":\"alert:1:alert.denied_burst\"")
+    assert first.contains("\"count\":1,")
+    assert second.contains("\"count\":2,")
+    assert !first.contains("secret-marker") && !second.contains("secret-marker")
+    .Delivered
+}
+
+priv fn accept_valid_alerts(events: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    for event in events {
+        assert validate_alert(event)
+        assert !event.contains("secret-marker")
+    }
+    .Delivered
+}
+
+priv fn accept_tenant_one_siem(events: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    assert events.len() == 2
+    for event in events {
+        assert validate_alert(event)
+        assert event.contains("\"tenant_ref\":1,")
+        assert !event.contains("\"tenant_ref\":2,")
+        assert !event.contains("alert:2:")
+        assert !event.contains("secret-marker")
+    }
+    .Delivered
+}
+
+priv fn accept_tenant_two_notification(events: Vec<str>, _attempt: u64) -> AdapterOutcome {
+    assert events.len() == 1
+    for event in events {
+        assert validate_alert(event)
+        assert event.contains("\"tenant_ref\":2,")
+        assert !event.contains("alert:1:")
+        assert !event.contains("secret-marker")
+    }
+    .Delivered
+}
+
+test "alerting is disabled by default and invalid configuration fails closed" {
+    let defaults = default_config()
+    assert !defaults.enabled
+    assert config_valid(defaults)
+    assert config_valid(base_config())
+
+    let bad_threshold = base_config()
+    bad_threshold.denied_threshold = 0
+    assert !config_valid(bad_threshold)
+    let bad_failure = base_config()
+    bad_failure.failure_threshold = 0
+    assert !config_valid(bad_failure)
+    let bad_slow = base_config()
+    bad_slow.slow_threshold_ns = 0
+    assert !config_valid(bad_slow)
+    let bad_window = base_config()
+    bad_window.rule_window_ns = 0
+    assert !config_valid(bad_window)
+    let huge_window = base_config()
+    huge_window.rule_window_ns = std.i64.MAX.to_u64() + 1
+    assert !config_valid(huge_window)
+    let bad_cooldown = base_config()
+    bad_cooldown.dedup_cooldown_ns = 0
+    assert !config_valid(bad_cooldown)
+    let bad_event_bytes = base_config()
+    bad_event_bytes.max_event_bytes = 0
+    assert !config_valid(bad_event_bytes)
+    let bad_alert_bytes = base_config()
+    bad_alert_bytes.max_alert_bytes = 0
+    assert !config_valid(bad_alert_bytes)
+    let bad_alerts = base_config()
+    bad_alerts.max_alerts = 0
+    assert !config_valid(bad_alerts)
+    let bad_quota = base_config()
+    bad_quota.max_alerts_per_tenant = 9
+    assert !config_valid(bad_quota)
+    let bad_tenants = base_config()
+    bad_tenants.max_tenants = 0
+    assert !config_valid(bad_tenants)
+    let bad_batch = base_config()
+    bad_batch.max_batch = 0
+    assert !config_valid(bad_batch)
+    let big_batch = base_config()
+    big_batch.max_batch = 9
+    assert !config_valid(big_batch)
+    let bad_attempts = base_config()
+    bad_attempts.max_attempts = 0
+    assert !config_valid(bad_attempts)
+    let bad_backoff = base_config()
+    bad_backoff.backoff_ns = 1000
+    bad_backoff.max_backoff_ns = 400
+    assert !config_valid(bad_backoff)
+    let bad_deadline = base_config()
+    bad_deadline.flush_deadline_ns = 0
+    assert !config_valid(bad_deadline)
+
+    assert Alerts.new(bad_threshold).is_none()
+    let c = Alerts.new(default_config()) ?? return
+    let ev = slow_event("2026-12-25T00:00:00Z", 1)?
+    for _ in 0..100 {
+        let result = c.evaluate(ev)
+        assert result.status == .Disabled
+        assert result.triggers == 0 && result.generated == 0 && result.deduplicated == 0
+    }
+    assert c.evaluate("not json secret-marker").status == .Disabled
+    let stats = c.stats()
+    assert stats.enabled == false
+    assert stats.events_disabled == 101
+    assert stats.events_seen == 0 && stats.events_valid == 0 && stats.events_invalid == 0
+    assert stats.alerts_generated == 0 && stats.queued_alerts == 0
+    assert stats.groups == 0 && stats.tenants == 0
+    let adapter = synthetic_adapter(.Connected, .Siem, "siem")
+    let auth = auth_for(1, "siem", .Siem)
+    assert c.flush(adapter, auth, 0).status == .Disabled
+    let shutdown = c.shutdown(adapter, auth, 0, 10)
+    assert shutdown.status == "disabled"
+    assert shutdown.remaining_alerts == 0 && shutdown.remaining_bytes == 0
+    assert c.adapter_health(0).attempts == 0
+}
+
+test "deterministic anomaly rules emit stable alert codes ids and severities" {
+    let cfg = base_config()
+    cfg.max_batch = 1
+    let c = Alerts.new(cfg) ?? return
+    let first = c.evaluate(event_at("2026-12-25T00:00:00Z", 1, 1, .Denied)?)
+    assert first.status == .Evaluated && first.triggers == 0 && first.generated == 0
+    let second = c.evaluate(traced_event_at(
+        "2026-12-25T00:00:01Z", 1, 1, .Denied,
+        "00-0123456789abcdef0123456789abcdef-1111111111111111-01")?)
+    assert second.triggers == 1 && second.generated == 1 && second.deduplicated == 0
+    let third = c.evaluate(event_at("2026-12-25T00:00:02Z", 1, 1, .Denied)?)
+    assert third.triggers == 0
+    // Failure burst covers both host failure outcomes once per window.
+    assert c.evaluate(event_at("2026-12-25T00:00:10Z", 1, 1, .Unavailable)?).triggers == 0
+    let failure = c.evaluate(event_at("2026-12-25T00:00:11Z", 1, 1, .DependencyDisabled)?)
+    assert failure.triggers == 1 && failure.generated == 1
+    // Slow lookup compares duration against the configured threshold inclusively.
+    assert c.evaluate(event_at("2026-12-25T00:00:20Z", 1, 499999999, .Found)?).triggers == 0
+    let slow = c.evaluate(event_at("2026-12-25T00:00:21Z", 1, 500000000, .Found)?)
+    assert slow.triggers == 1 && slow.generated == 1
+    assert c.evaluate(event_at("2026-12-25T00:01:22Z", 1, 1, .StaleSession)?).triggers == 0
+    let stale = c.evaluate(event_at("2026-12-25T00:01:23Z", 1, 1, .StaleSession)?)
+    assert stale.triggers == 1 && stale.deduplicated == 1
+
+    assert code_denied_burst() == "alert.denied_burst"
+    assert code_failure_burst() == "alert.failure_burst"
+    assert code_slow_lookup() == "alert.slow_lookup"
+    assert alert_codes().len() == 3
+    assert valid_alert_code(code_denied_burst())
+    assert valid_alert_code(code_failure_burst())
+    assert valid_alert_code(code_slow_lookup())
+    assert !valid_alert_code("alert.unknown")
+    assert alert_severity(code_denied_burst()) == "warning"
+    assert alert_severity(code_failure_burst()) == "critical"
+    assert alert_severity(code_slow_lookup()) == "warning"
+    assert alert_id(1, code_denied_burst()) == "alert:1:alert.denied_burst"
+    assert alert_id(2, code_denied_burst()) == "alert:2:alert.denied_burst"
+    assert alert_id(1, code_slow_lookup()) != alert_id(1, code_denied_burst())
+
+    let stats = c.stats()
+    assert stats.events_seen == 9 && stats.events_valid == 9
+    assert stats.rule_triggers == 4
+    assert stats.rule_triggers == stats.alerts_generated + stats.alerts_deduplicated
+    assert stats.alerts_generated == 3 && stats.alerts_accepted == 3
+    assert stats.alerts_deduplicated == 1
+    assert stats.queued_alerts == 3 && stats.groups == 3 && stats.tenants == 1
+    let adapter = Adapter {
+        name: "traced", destination: "siem", kind: .Siem, deliver: expect_traced_denied
+    }
+    let header = c.flush(adapter, auth_for(1, "siem", .Siem), 0)
+    // The first queued alert is the traced denied burst.
+    assert header.status == .Delivered && header.delivered == 1
+}
+
+test "alert schema is deterministic strict and trace correlated" {
+    let alert = Alert {
+        schema_version: 1,
+        alert_id: alert_id(1, code_denied_burst()),
+        tenant_ref: 1,
+        code: code_denied_burst(),
+        severity: alert_severity(code_denied_burst()),
+        count: 1,
+        observed_at: "2026-12-25T00:00:00Z",
+        traceparent: .None
+    }
+    assert alert_valid(alert)
+    let first = std.json.encode(alert)
+    let second = std.json.encode(alert)
+    assert first == second
+    assert first == "{\"schema_version\":1,\"alert_id\":\"alert:1:alert.denied_burst\",\"tenant_ref\":1,\"code\":\"alert.denied_burst\",\"severity\":\"warning\",\"count\":1,\"observed_at\":\"2026-12-25T00:00:00Z\",\"traceparent\":null}"
+    assert validate_alert(first)
+    assert !validate_alert(first.replace("\"code\":\"alert.denied_burst\"", "\"code\":\"alert.denied_burst\",\"secret\":\"x\""))
+    assert !validate_alert(first.replace("\"code\":\"alert.denied_burst\"", "\"code\":\"alert.denied_burst\",\"code\":\"alert.denied_burst\""))
+    assert !validate_alert(first.replace(",\"traceparent\":null", ""))
+    assert !validate_alert("${first} trailing")
+    assert !validate_alert("{")
+    assert !validate_alert("[]")
+    assert !validate_alert(first.replace("\"schema_version\":1", "\"schema_version\":2"))
+    assert !validate_alert(first.replace("\"schema_version\":1", "\"schema_version\":\"1\""))
+    assert !validate_alert(first.replace("\"tenant_ref\":1", "\"tenant_ref\":0"))
+    assert !validate_alert(first.replace("\"tenant_ref\":1", "\"tenant_ref\":\"1\""))
+    assert !validate_alert(first.replace("\"alert_id\":\"alert:1:alert.denied_burst\"", "\"alert_id\":\"alert:2:alert.denied_burst\""))
+    assert !validate_alert(first.replace("\"code\":\"alert.denied_burst\"", "\"code\":\"alert.made_up\""))
+    assert !validate_alert(first.replace("\"severity\":\"warning\"", "\"severity\":\"info\""))
+    assert !validate_alert(first.replace("\"severity\":\"warning\"", "\"severity\":\"critical\""))
+    assert !validate_alert(first.replace("\"count\":1", "\"count\":0"))
+    assert !validate_alert(first.replace("\"count\":1", "\"count\":-1"))
+    assert !validate_alert(first.replace("\"observed_at\":\"2026-12-25T00:00:00Z\"", "\"observed_at\":\"yesterday\""))
+    assert !validate_alert(first.replace("\"observed_at\":\"2026-12-25T00:00:00Z\"", "\"observed_at\":\"2026-12-25T00:00:00+00:00\""))
+    assert !validate_alert(first.replace("\"traceparent\":null", "\"traceparent\":123"))
+    assert !validate_alert(first.replace("\"traceparent\":null", "\"traceparent\":\"not-a-trace\""))
+    assert !validate_alert(first.replace("\"traceparent\":null", "\"traceparent\":\"00-00000000000000000000000000000000-0000000000000001-01\""))
+
+    let bad = alert.clone()
+    bad.count = 0
+    assert !alert_valid(bad)
+    let bad_severity = alert.clone()
+    bad_severity.severity = "info"
+    assert !alert_valid(bad_severity)
+    let bad_trace = alert.clone()
+    bad_trace.traceparent = .Some("not-a-trace")
+    assert !alert_valid(bad_trace)
+    let traced = alert.clone()
+    traced.traceparent = .Some("00-00000000000000010000000000000002-0000000000000003-01")
+    assert alert_valid(traced)
+    assert validate_alert(std.json.encode(traced))
+
+    let cfg = base_config()
+    cfg.denied_threshold = 1
+    let c = Alerts.new(cfg) ?? return
+    let trace = "00-0123456789abcdef0123456789abcdef-1111111111111111-01"
+    let result = c.evaluate(traced_event_at("2026-12-25T00:00:01Z", 1, 1, .Denied, trace)?)
+    assert result.generated == 1
+    let adapter = Adapter {
+        name: "traced", destination: "siem", kind: .Siem, deliver: expect_traced_denied
+    }
+    let flush = c.flush(adapter, auth_for(1, "siem", .Siem), 0)
+    assert flush.status == .Delivered && flush.delivered == 1
+}
+
+test "repeated alerts group by id and deduplicate within cooldown" {
+    let c = Alerts.new(base_config()) ?? return
+    // Window 0: two denied events trigger one alert with count 1.
+    assert c.evaluate(event_at("2026-12-25T00:00:00Z", 1, 1, .Denied)?).triggers == 0
+    let emit_one = c.evaluate(event_at("2026-12-25T00:00:01Z", 1, 1, .Denied)?)
+    assert emit_one.generated == 1 && emit_one.deduplicated == 0
+    assert c.evaluate(event_at("2026-12-25T00:00:02Z", 1, 1, .Denied)?).triggers == 0
+    // Window 1 triggers again 60s later, inside the 120s cooldown: grouped only.
+    assert c.evaluate(event_at("2026-12-25T00:01:00Z", 1, 1, .Denied)?).triggers == 0
+    let grouped = c.evaluate(event_at("2026-12-25T00:01:01Z", 1, 1, .Denied)?)
+    assert grouped.triggers == 1 && grouped.generated == 0 && grouped.deduplicated == 1
+    // Window 2 is 120s after the last emission, so it re-emits the same group id
+    // with the grouped count from the deduplicated window plus this occurrence.
+    assert c.evaluate(event_at("2026-12-25T00:02:00Z", 1, 1, .Denied)?).triggers == 0
+    let emit_two = c.evaluate(event_at("2026-12-25T00:02:01Z", 1, 1, .Denied)?)
+    assert emit_two.triggers == 1 && emit_two.generated == 1 && emit_two.deduplicated == 0
+    // An older out-of-order trigger never rewinds or re-emits the group.
+    assert c.evaluate(event_at("2025-01-01T00:00:00Z", 1, 1, .Denied)?).triggers == 0
+    let out_of_order = c.evaluate(event_at("2025-01-01T00:00:01Z", 1, 1, .Denied)?)
+    assert out_of_order.triggers == 1 && out_of_order.deduplicated == 1
+
+    let stats = c.stats()
+    assert stats.rule_triggers == 4
+    assert stats.alerts_generated == 2 && stats.alerts_deduplicated == 2
+    assert stats.alerts_accepted == 2 && stats.queued_alerts == 2
+    assert stats.groups == 1
+    let adapter = Adapter {
+        name: "grouped", destination: "siem", kind: .Siem, deliver: expect_grouped_denied
+    }
+    let flush = c.flush(adapter, auth_for(1, "siem", .Siem), 0)
+    assert flush.status == .Delivered && flush.delivered == 2
+    let final = c.stats()
+    assert final.queued_alerts == 0 && final.delivered == 2
+    assert final.alerts_accepted == final.delivered + final.dropped_delivery +
+        final.alerts_evicted + final.queued_alerts
+}
+
+test "queue quotas and retention are deterministic and bounded" {
+    let drop_new = base_config()
+    drop_new.slow_threshold_ns = 500000000
+    drop_new.dedup_cooldown_ns = 1
+    drop_new.max_alerts = 3
+    drop_new.max_alerts_per_tenant = 2
+    drop_new.max_tenants = 2
+    let c = Alerts.new(drop_new) ?? return
+    let times = [
+        "2026-12-25T00:00:00Z", "2026-12-25T00:00:01Z",
+        "2026-12-25T00:00:02Z", "2026-12-25T00:00:03Z",
+        "2026-12-25T00:00:04Z"
+    ]
+    for time in times {
+        let result = c.evaluate(slow_event(time, 1)?)
+        assert result.status == .Evaluated && result.triggers == 1 && result.generated == 1
+    }
+    let stats1 = c.stats()
+    assert stats1.alerts_generated == 5 && stats1.alerts_accepted == 2
+    assert stats1.alerts_dropped_quota == 3 && stats1.alerts_dropped_overflow == 0
+    assert stats1.queued_alerts == 2 && stats1.groups == 1 && stats1.tenants == 1
+    let t1 = c.tenant_stats(1) ?? return
+    assert t1.alerts_generated == 5 && t1.alerts_accepted == 2
+    assert t1.alerts_dropped_quota == 3 && t1.queued_alerts == 2
+    // Tenant 2 gets its own quota, but the shared queue cap still bounds it.
+    assert c.evaluate(slow_event("2026-12-25T00:00:10Z", 2)?).dropped == 0
+    let t2_second = c.evaluate(slow_event("2026-12-25T00:00:11Z", 2)?)
+    assert t2_second.generated == 1 && t2_second.dropped == 1
+    let stats2 = c.stats()
+    assert stats2.alerts_generated == 7 && stats2.alerts_accepted == 3
+    assert stats2.alerts_dropped_quota == 3 && stats2.alerts_dropped_overflow == 1
+    assert stats2.queued_alerts == 3 && stats2.tenants == 2
+    let t2 = c.tenant_stats(2) ?? return
+    assert t2.alerts_accepted == 1 && t2.alerts_dropped_overflow == 1
+    assert t2.queued_alerts == 1
+    assert stats2.rule_triggers == stats2.alerts_generated + stats2.alerts_deduplicated
+    assert stats2.alerts_generated == stats2.alerts_accepted +
+        stats2.alerts_dropped_quota + stats2.alerts_dropped_overflow +
+        stats2.alerts_dropped_oversized
+    assert stats2.alerts_accepted == stats2.delivered + stats2.dropped_delivery +
+        stats2.alerts_evicted + stats2.queued_alerts
+    assert c.tenant_stats(99).is_none()
+
+    let drop_old = base_config()
+    drop_old.dedup_cooldown_ns = 1
+    drop_old.max_alerts = 3
+    drop_old.max_alerts_per_tenant = 2
+    drop_old.max_tenants = 2
+    drop_old.retention = .DropOldest
+    let o = Alerts.new(drop_old) ?? return
+    for time in times {
+        let _ = o.evaluate(slow_event(time, 1)?)
+        assert o.stats().queued_alerts <= drop_old.max_alerts
+    }
+    let _ = o.evaluate(slow_event("2026-12-25T00:00:10Z", 2)?)
+    let _ = o.evaluate(slow_event("2026-12-25T00:00:11Z", 2)?)
+    let ostats = o.stats()
+    assert ostats.alerts_generated == 7 && ostats.alerts_accepted == 7
+    assert ostats.alerts_evicted == 4 && ostats.queued_alerts == 3
+    assert ostats.alerts_dropped_quota == 0 && ostats.alerts_dropped_overflow == 0
+    let ot1 = o.tenant_stats(1) ?? return
+    let ot2 = o.tenant_stats(2) ?? return
+    assert ot1.alerts_accepted == 5 && ot1.alerts_evicted == 4 && ot1.queued_alerts == 1
+    assert ot2.alerts_accepted == 2 && ot2.alerts_evicted == 0 && ot2.queued_alerts == 2
+    assert ostats.alerts_accepted == ostats.delivered + ostats.dropped_delivery +
+        ostats.alerts_evicted + ostats.queued_alerts
+
+    let limited = base_config()
+    limited.max_tenants = 2
+    limited.dedup_cooldown_ns = 1
+    let l = Alerts.new(limited) ?? return
+    assert l.evaluate(slow_event("2026-12-25T00:00:00Z", 1)?).status == .Evaluated
+    assert l.evaluate(slow_event("2026-12-25T00:00:01Z", 2)?).status == .Evaluated
+    let overflow_tenant = l.evaluate(slow_event("2026-12-25T00:00:02Z", 3)?)
+    assert overflow_tenant.status == .DroppedOverflow
+    let lstats = l.stats()
+    assert lstats.events_seen == 3 && lstats.events_valid == 2
+    assert lstats.events_dropped_overflow == 1 && lstats.tenants == 2
+    assert lstats.events_seen == lstats.events_valid + lstats.events_invalid +
+        lstats.events_oversized + lstats.events_dropped_overflow
+
+    let tiny = base_config()
+    tiny.max_alert_bytes = 10
+    let t = Alerts.new(tiny) ?? return
+    let tiny_result = t.evaluate(slow_event("2026-12-25T00:00:00Z", 1)?)
+    assert tiny_result.generated == 1 && tiny_result.dropped == 1
+    let tstats = t.stats()
+    assert tstats.alerts_generated == 1 && tstats.alerts_dropped_oversized == 1
+    assert tstats.alerts_accepted == 0 && tstats.queued_alerts == 0
+    assert tstats.alerts_generated == tstats.alerts_accepted +
+        tstats.alerts_dropped_quota + tstats.alerts_dropped_overflow +
+        tstats.alerts_dropped_oversized
+}
+
+test "invalid oversized and marker events never affect rules or queues" {
+    let cfg = base_config()
+    cfg.max_event_bytes = 300
+    let c = Alerts.new(cfg) ?? return
+    assert c.evaluate("x".repeat(301)).status == .Oversized
+    assert c.evaluate("{\"secret-marker\":\"do-not-retain\",\"tenant_ref\":1}").status == .Invalid
+    assert c.evaluate("not json secret-marker").status == .Invalid
+    let valid = event_at("2026-12-25T00:00:00Z", 1, 1, .Denied)?
+    assert c.evaluate(valid.replace("\"code\":\"denied\"", "\"code\":\"secret-marker\"")).status == .Invalid
+    assert c.evaluate(valid.replace("\"traceparent\":null", "\"traceparent\":\"secret-marker\"")).status == .Invalid
+    assert c.evaluate(valid.replace("\"observed_at\":\"2026-12-25T00:00:00Z\"", "\"observed_at\":\"secret-marker\"")).status == .Invalid
+    let stats = c.stats()
+    assert stats.events_seen == 6
+    assert stats.events_valid == 0 && stats.events_invalid == 5 && stats.events_oversized == 1
+    assert stats.queued_alerts == 0 && stats.groups == 0 && stats.tenants == 0
+    assert stats.alerts_generated == 0
+    let adapter = synthetic_adapter(.Connected, .Siem, "siem")
+    let flush = c.flush(adapter, auth_for(1, "siem", .Siem), 0)
+    assert flush.status == .Idle && flush.delivered == 0
+    assert c.adapter_health(0).attempts == 0
+}
+
+test "tenant isolation rules groups queues and export stay separate" {
+    let c = Alerts.new(base_config()) ?? return
+    let t1_first = c.evaluate(event_at("2026-12-25T00:00:00Z", 1, 1, .Denied)?)
+    assert t1_first.triggers == 0
+    let t2_first = c.evaluate(event_at("2026-12-25T00:00:01Z", 2, 1, .Denied)?)
+    assert t2_first.triggers == 0
+    // Tenant 2's second failure triggers only tenant 2.
+    let t2_second = c.evaluate(event_at("2026-12-25T00:00:02Z", 2, 1, .Denied)?)
+    assert t2_second.generated == 1
+    // Tenant 1 still has its own independent window count.
+    let t1_second = c.evaluate(event_at("2026-12-25T00:00:03Z", 1, 1, .Denied)?)
+    assert t1_second.generated == 1
+    assert c.evaluate(slow_event("2026-12-25T00:00:04Z", 1)?).generated == 1
+    // Rejected marker input must not enter queues or alter account state.
+    assert c.evaluate("{\"secret-marker\":\"tenant-marker\"}").status == .Invalid
+    let stats = c.stats()
+    assert stats.tenants == 2 && stats.groups == 3
+    assert stats.alerts_generated == 3 && stats.alerts_accepted == 3
+    let t1 = c.tenant_stats(1) ?? return
+    let t2 = c.tenant_stats(2) ?? return
+    assert t1.groups == 2 && t1.queued_alerts == 2 && t1.alerts_generated == 2
+    assert t2.groups == 1 && t2.queued_alerts == 1 && t2.alerts_generated == 1
+    assert c.tenant_stats(3).is_none()
+
+    let denied_auth = ExportAuthorization {
+        destination: "siem-1", tenant_ref: 1, kind: .Siem, granted: false
+    }
+    let siem = Adapter {
+        name: "tenant-one-siem", destination: "siem-1", kind: .Siem,
+        deliver: accept_tenant_one_siem
+    }
+    assert c.flush(siem, denied_auth, 0).status == .Unauthorized
+    assert c.flush(siem, auth_for(1, "other", .Siem), 0).status == .Unauthorized
+    assert c.flush(siem, auth_for(1, "siem-1", .Notification), 0).status == .Unauthorized
+    assert c.flush(siem, auth_for(1, "siem-1", .Siem), 0).status == .Delivered
+    let t1_after = c.tenant_stats(1) ?? return
+    let t2_after = c.tenant_stats(2) ?? return
+    assert t1_after.queued_alerts == 0 && t1_after.delivered == 2
+    assert t2_after.queued_alerts == 1 && t2_after.delivered == 0
+    let notify = Adapter {
+        name: "tenant-two-notify", destination: "notify-2", kind: .Notification,
+        deliver: accept_tenant_two_notification
+    }
+    let second = c.flush(notify, auth_for(2, "notify-2", .Notification), 0)
+    assert second.status == .Delivered && second.delivered == 1
+    let final = c.stats()
+    assert final.queued_alerts == 0 && final.delivered == 3
+    assert final.alerts_accepted == final.delivered + final.dropped_delivery +
+        final.alerts_evicted + final.queued_alerts
+}
+
+test "disconnected adapter retries are bounded and never block evaluation" {
+    let cfg = base_config()
+    cfg.dedup_cooldown_ns = 1
+    cfg.max_alerts = 6
+    cfg.max_alerts_per_tenant = 6
+    cfg.max_batch = 2
+    cfg.max_attempts = 3
+    cfg.backoff_ns = 100
+    cfg.max_backoff_ns = 400
+    let c = Alerts.new(cfg) ?? return
+    for i in 0..4 {
+        let at = "2026-12-25T00:00:0${i}Z"
+        assert c.evaluate(slow_event(at, 1)?).generated == 1
+    }
+    assert c.stats().queued_alerts == 4
+    let adapter = synthetic_adapter(.Disconnected, .Siem, "siem")
+    let auth = auth_for(1, "siem", .Siem)
+    assert c.adapter_health(0).status == "unknown"
+    let first = c.flush(adapter, auth, 0)
+    assert first.status == .Disconnected && first.delivered == 0 && first.remaining == 4
+    let h1 = c.adapter_health(1)
+    assert h1.status == "disconnected" && h1.retry_pending && h1.attempts == 1
+    // Evaluation continues while the adapter is disconnected and queue is bounded.
+    let while_down = c.evaluate(slow_event("2026-12-25T00:00:05Z", 1)?)
+    assert while_down.status == .Evaluated && while_down.generated == 1
+    assert c.stats().queued_alerts == 5
+    assert c.flush(adapter, auth, 50).status == .Backoff
+    assert c.adapter_health(50).attempts == 1
+    assert c.flush(adapter, auth, 100).status == .Disconnected
+    assert c.adapter_health(150).attempts == 2
+    assert c.flush(adapter, auth, 150).status == .Backoff
+    let third = c.flush(adapter, auth, 300)
+    assert third.status == .DroppedDelivery && third.dropped == 2
+    let h3 = c.adapter_health(400)
+    assert h3.attempts == 3 && h3.status == "degraded" && !h3.retry_pending
+    let after_drop = c.stats()
+    assert after_drop.queued_alerts == 3 && after_drop.dropped_delivery == 2
+    assert after_drop.delivery_failures == 3
+    // More events while disconnected remain bounded and never recurse into export.
+    for hour in 0..10 {
+        let at = "2026-12-25T0${hour}:30:00Z"
+        let _ = c.evaluate(slow_event(at, 1)?)
+        let stats = c.stats()
+        assert stats.queued_alerts <= cfg.max_alerts
+        assert stats.queued_bytes <= cfg.max_alerts_per_tenant * cfg.max_alert_bytes
+    }
+    let bounded = c.stats()
+    assert bounded.queued_alerts <= cfg.max_alerts
+    assert bounded.alerts_generated == bounded.alerts_accepted +
+        bounded.alerts_dropped_quota + bounded.alerts_dropped_overflow +
+        bounded.alerts_dropped_oversized
+    assert bounded.alerts_accepted == bounded.delivered + bounded.dropped_delivery +
+        bounded.alerts_evicted + bounded.queued_alerts
+    // Recover with a connected adapter after retry budget reset.
+    let connected = Adapter {
+        name: "connected", destination: "siem", kind: .Siem, deliver: accept_valid_alerts
+    }
+    let recovered = c.shutdown(connected, auth, 1000, 2000)
+    assert recovered.status == "flushed"
+    assert recovered.delivered == bounded.queued_alerts && recovered.remaining_alerts == 0
+    let final = c.stats()
+    assert final.queued_alerts == 0 && final.delivered == bounded.queued_alerts
+    assert final.alerts_accepted == final.delivered + final.dropped_delivery +
+        final.alerts_evicted + final.queued_alerts
+    assert c.adapter_health(1000).status == "healthy"
+}
+
+test "partial and recovering adapters retry without duplicate accepted delivery" {
+    let cfg = base_config()
+    cfg.dedup_cooldown_ns = 1
+    cfg.max_alerts = 8
+    cfg.max_alerts_per_tenant = 8
+    cfg.max_batch = 4
+    cfg.max_attempts = 3
+    cfg.backoff_ns = 100
+    cfg.max_backoff_ns = 400
+    let c = Alerts.new(cfg) ?? return
+    for i in 0..4 {
+        assert c.evaluate(slow_event("2026-12-25T00:00:0${i}Z", 1)?).generated == 1
+    }
+    let partial = synthetic_adapter(.PartialOnce, .Siem, "siem")
+    let auth = auth_for(1, "siem", .Siem)
+    let first = c.flush(partial, auth, 0)
+    assert first.status == .Partial && first.delivered == 2 && first.remaining == 2
+    let after_first = c.stats()
+    assert after_first.delivered == 2 && after_first.queued_alerts == 2
+    assert after_first.delivery_failures == 1
+    assert c.flush(partial, auth, 50).status == .Backoff
+    let second = c.flush(partial, auth, 100)
+    assert second.status == .Delivered && second.delivered == 2 && second.remaining == 0
+    let final = c.stats()
+    assert final.delivered == 4 && final.queued_alerts == 0
+    assert final.alerts_accepted == final.delivered + final.dropped_delivery +
+        final.alerts_evicted + final.queued_alerts
+    let health = c.adapter_health(100)
+    assert health.status == "healthy" && health.consecutive_failures == 0 &&
+        health.successes == 1
+
+    let recover_cfg = base_config()
+    recover_cfg.dedup_cooldown_ns = 1
+    recover_cfg.max_alerts = 4
+    recover_cfg.max_alerts_per_tenant = 4
+    recover_cfg.max_batch = 2
+    recover_cfg.max_attempts = 4
+    recover_cfg.backoff_ns = 10
+    recover_cfg.max_backoff_ns = 100
+    let r = Alerts.new(recover_cfg) ?? return
+    assert r.evaluate(slow_event("2026-12-25T00:00:00Z", 1)?).generated == 1
+    assert r.evaluate(slow_event("2026-12-25T00:00:01Z", 1)?).generated == 1
+    let recovering = synthetic_adapter(.RecoverOnThird, .Notification, "notify")
+    let notify_auth = auth_for(1, "notify", .Notification)
+    assert r.flush(recovering, notify_auth, 0).status == .Disconnected
+    assert r.flush(recovering, notify_auth, 10).status == .Disconnected
+    let delivered = r.flush(recovering, notify_auth, 30)
+    assert delivered.status == .Delivered && delivered.delivered == 2
+    assert r.stats().delivered == 2 && r.stats().queued_alerts == 0
+    assert r.adapter_health(30).status == "healthy"
+    assert r.adapter_health(30).attempts == 3
+    assert r.adapter_health(30).successes == 1
+}
+
+test "shutdown drains boundedly and stops on deadline or adapter failure" {
+    let cfg = base_config()
+    cfg.dedup_cooldown_ns = 1
+    cfg.max_alerts = 8
+    cfg.max_alerts_per_tenant = 8
+    cfg.max_batch = 2
+    cfg.max_attempts = 3
+    cfg.backoff_ns = 100
+    cfg.flush_deadline_ns = 500
+    let c = Alerts.new(cfg) ?? return
+    for i in 0..5 {
+        assert c.evaluate(slow_event("2026-12-25T00:00:0${i}Z", 1)?).generated == 1
+    }
+    let connected = synthetic_adapter(.Connected, .Siem, "siem")
+    let auth = auth_for(1, "siem", .Siem)
+    let flushed = c.shutdown(connected, auth, 0, 1000)
+    assert flushed.status == "flushed"
+    assert flushed.delivered == 5 && flushed.dropped == 0
+    assert flushed.remaining_alerts == 0 && flushed.remaining_bytes == 0
+    assert !flushed.deadline_exceeded
+
+    let c2 = Alerts.new(cfg) ?? return
+    for i in 0..5 {
+        assert c2.evaluate(slow_event("2026-12-25T00:00:0${i}Z", 1)?).generated == 1
+    }
+    let disconnected = synthetic_adapter(.Disconnected, .Siem, "siem")
+    let failed = c2.shutdown(disconnected, auth, 0, 1000)
+    assert failed.status == "incomplete"
+    assert failed.delivered == 0 && failed.remaining_alerts == 5
+    assert !failed.deadline_exceeded
+    assert c2.adapter_health(1).attempts == 1
+    let immediate = c2.shutdown(connected, auth, 0, 0)
+    assert immediate.deadline_exceeded && immediate.remaining_alerts == 5
+    assert immediate.status == "deadline_exceeded"
+}
+
+test "repeated identical triggers dedup and keep bounded state" {
+    let cfg = base_config()
+    cfg.dedup_cooldown_ns = 60000000000
+    cfg.max_alerts = 4
+    cfg.max_alerts_per_tenant = 4
+    let c = Alerts.new(cfg) ?? return
+    let ev = slow_event("2026-12-25T00:00:00Z", 1)?
+    for i in 0..200 {
+        let result = c.evaluate(ev)
+        assert result.status == .Evaluated && result.triggers == 1
+        if i == 0 {
+            assert result.generated == 1 && result.deduplicated == 0
+        } else {
+            assert result.generated == 0 && result.deduplicated == 1
+        }
+        let stats = c.stats()
+        assert stats.queued_alerts <= cfg.max_alerts
+        assert stats.groups <= 3
+    }
+    let stats = c.stats()
+    assert stats.rule_triggers == 200
+    assert stats.alerts_generated == 1 && stats.alerts_deduplicated == 199
+    assert stats.queued_alerts == 1 && stats.groups == 1
+    assert stats.rule_triggers == stats.alerts_generated + stats.alerts_deduplicated
+}
+
+test "remediation always requires explicit approval and never executes writes" {
+    let proposal = RemediationProposal {
+        schema_version: 1,
+        alert_id: alert_id(1, code_denied_burst()),
+        tenant_ref: 1,
+        alert_code: code_denied_burst(),
+        action_code: "work_order.hold",
+        resource_ref: "work_order_1",
+        requires_explicit_approval: true
+    }
+    assert remediation_proposal_valid(proposal)
+    assert remediation_requires_explicit_approval()
+    assert !remediation_automatic_execution_available()
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?
+    assert remediation_decision(proposal, .None, now) == .ApprovalRequired
+
+    let approval = RemediationApproval {
+        schema_version: 1,
+        alert_id: alert_id(1, code_denied_burst()),
+        tenant_ref: 1,
+        alert_code: code_denied_burst(),
+        action_code: "work_order.hold",
+        resource_ref: "work_order_1",
+        actor_ref: 1,
+        approved: true,
+        expires_at: "2026-12-25T01:00:00Z"
+    }
+    assert remediation_approval_valid(proposal, approval)
+    // Even a valid approval never yields executed work: only manual handling.
+    let decision = remediation_decision(proposal, .Some(approval.clone()), now)
+    assert decision == .RequiresManualExecution
+    assert decision != .ApprovalRequired
+
+    let no_explicit = proposal.clone()
+    no_explicit.requires_explicit_approval = false
+    assert !remediation_proposal_valid(no_explicit)
+    assert remediation_decision(no_explicit, .Some(approval.clone()), now) == .ApprovalRequired
+    let wrong_id = proposal.clone()
+    wrong_id.alert_id = alert_id(2, code_denied_burst())
+    assert !remediation_proposal_valid(wrong_id)
+    let bad_action = proposal.clone()
+    bad_action.action_code = "secret marker"
+    assert !remediation_proposal_valid(bad_action)
+    let bad_resource = proposal.clone()
+    bad_resource.resource_ref = "resource marker"
+    assert !remediation_proposal_valid(bad_resource)
+    let zero_tenant = proposal.clone()
+    zero_tenant.tenant_ref = 0
+    assert !remediation_proposal_valid(zero_tenant)
+    let mismatched_code = proposal.clone()
+    mismatched_code.alert_code = code_slow_lookup()
+    assert !remediation_proposal_valid(mismatched_code)
+    let bad_version = proposal.clone()
+    bad_version.schema_version = 2
+    assert !remediation_proposal_valid(bad_version)
+
+    let unapproved = approval.clone()
+    unapproved.approved = false
+    assert !remediation_approval_valid(proposal, unapproved)
+    assert remediation_decision(proposal, .Some(unapproved), now) == .ApprovalRequired
+    let wrong_tenant = approval.clone()
+    wrong_tenant.tenant_ref = 2
+    assert !remediation_approval_valid(proposal, wrong_tenant)
+    assert remediation_decision(proposal, .Some(wrong_tenant), now) == .ApprovalRequired
+    let wrong_action = approval.clone()
+    wrong_action.action_code = "work_order.close"
+    assert !remediation_approval_valid(proposal, wrong_action)
+    assert remediation_decision(proposal, .Some(wrong_action), now) == .ApprovalRequired
+    let wrong_alert = approval.clone()
+    wrong_alert.alert_id = alert_id(1, code_failure_burst())
+    wrong_alert.alert_code = code_failure_burst()
+    assert remediation_decision(proposal, .Some(wrong_alert), now) == .ApprovalRequired
+    let zero_actor = approval.clone()
+    zero_actor.actor_ref = 0
+    assert remediation_decision(proposal, .Some(zero_actor), now) == .ApprovalRequired
+    let bad_expiry = approval.clone()
+    bad_expiry.expires_at = "tomorrow"
+    assert remediation_decision(proposal, .Some(bad_expiry), now) == .ApprovalRequired
+    let expired_now = std.time.parse_rfc3339("2026-12-25T01:00:00Z")?
+    assert remediation_decision(proposal, .Some(approval.clone()), expired_now) == .ApprovalRequired
+    let inspected = std.json.encode(proposal)
+    assert inspected.contains("\"requires_explicit_approval\":true")
+    assert !inspected.contains("secret-marker")
+}
