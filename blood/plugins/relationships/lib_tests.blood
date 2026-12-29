@@ -1,0 +1,1519 @@
+namespace relationships
+
+// Synthetic native tests for the relationships graph, bounded traversals,
+// component lifecycle history, effective BOM revisions and tenant isolation.
+
+priv fn aid(raw: str) -> str {
+    match canonical_asset_id(raw) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            "asset:invalid".clone()
+        }
+    }
+}
+
+priv fn cid(raw: str) -> str {
+    match canonical_component_id(raw) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            "component:invalid".clone()
+        }
+    }
+}
+
+priv fn node_asset(
+    tenant: str,
+    raw: str,
+    name: str,
+    parent: Option<str>,
+    loc: Option<str>
+) -> Node {
+    let parent_id: Option<str> = match parent {
+        .None => .None,
+        .Some(raw_parent) => .Some(aid(raw_parent))
+    }
+    Node {
+        tenant: tenant.clone(), id: aid(raw), kind: .Asset, name: name.clone(),
+        parent_asset_id: parent_id, location_id: loc.clone(),
+        provenance: "synthetic-asset-record"
+    }
+}
+
+priv fn node_comp(tenant: str, raw: str, name: str, loc: Option<str>) -> Node {
+    Node {
+        tenant: tenant.clone(), id: cid(raw), kind: .Component, name: name.clone(),
+        parent_asset_id: .None, location_id: loc.clone(),
+        provenance: "synthetic-component-record"
+    }
+}
+
+priv fn link(
+    tenant: str,
+    source: str,
+    target: str,
+    kind: EdgeKind,
+    from: str
+) -> Edge {
+    Edge {
+        tenant: tenant.clone(), source: source.clone(), target: target.clone(), kind,
+        effective_from: from.clone(), effective_to: .None,
+        provenance: "synthetic-edge", created_by: "test-actor"
+    }
+}
+
+priv fn link_window(
+    tenant: str,
+    source: str,
+    target: str,
+    kind: EdgeKind,
+    from: str,
+    to: str
+) -> Edge {
+    Edge {
+        tenant: tenant.clone(), source: source.clone(), target: target.clone(), kind,
+        effective_from: from.clone(), effective_to: .Some(to.clone()),
+        provenance: "synthetic-edge", created_by: "test-actor"
+    }
+}
+
+priv fn add_edge_error(graph: Graph, e: Edge) -> RelationshipError {
+    let copy = graph.clone()
+    match copy.add_edge(e) {
+        .Ok(_) => .InvalidEdge,
+        .Err(error) => error
+    }
+}
+
+priv fn add_node_error(graph: Graph, n: Node) -> RelationshipError {
+    let copy = graph.clone()
+    match copy.add_node(n) {
+        .Ok(_) => .InvalidEdge,
+        .Err(error) => error
+    }
+}
+
+priv fn demo_graph() -> Result<Graph, RelationshipError> {
+    let g = Graph.new("north")?
+    g.add_node(node_asset("north", "SITE", "North site", .None, .Some("SITE-N")))?
+    g.add_node(node_asset("north", "A1", "North pump", .Some("SITE"), .Some("L1")))? 
+    g.add_node(node_asset("north", "A2", "North pump drive", .Some("A1"), .Some("L2")))? 
+    g.add_node(node_asset("north", "A3", "North cooling loop", .Some("SITE"), .Some("L1")))? 
+    g.add_node(node_asset("north", "A4", "North control cabinet", .Some("SITE"), .Some("L3")))? 
+    g.add_node(node_asset("north", "A5", "North vibration sensor", .Some("A2"), .Some("L2")))? 
+    g.add_node(node_comp("north", "C1", "North pump motor", .Some("L1")))? 
+    g.add_node(node_comp("north", "C2", "North spare motor", .Some("L1")))? 
+    g.add_node(node_comp("north", "C3", "North pump seal", .Some("L1")))? 
+    g.add_edge(link("north", aid("A1"), aid("A2"), .Parent, "2026-01-01T00:00:00Z"))?
+    g.add_edge(link("north", aid("A2"), aid("A5"), .Parent, "2026-01-01T00:00:00Z"))?
+    g.add_edge(link("north", aid("A3"), aid("A1"), .Feeds, "2026-01-01T00:00:00Z"))?
+    g.add_edge(link("north", aid("A4"), aid("A1"), .Controls, "2026-01-01T00:00:00Z"))?
+    g.add_edge(link("north", cid("C1"), aid("A1"), .InstalledIn, "2026-01-10T00:00:00Z"))?
+    g.add_edge(link("north", cid("C1"), aid("A1"), .ComponentOf, "2026-01-10T00:00:00Z"))?
+    g.add_edge(link("north", cid("C2"), aid("A1"), .SpareFor, "2026-01-10T00:00:00Z"))?
+    g.add_edge(link("north", cid("C1"), cid("C2"), .CompatibleWith, "2026-01-10T00:00:00Z"))?
+    g.add_edge(link("north", aid("A2"), aid("A3"), .ConnectedTo, "2026-01-01T00:00:00Z"))?
+    .Ok(g)
+}
+
+priv fn comp(
+    tenant: str,
+    raw: str,
+    model: str,
+    serial: Option<str>,
+    lot: Option<str>
+) -> Component {
+    Component {
+        tenant: tenant.clone(), id: cid(raw), model: model.clone(),
+        manufacturer: "Synthetic Works", serial: serial.clone(), lot: lot.clone(),
+        firmware_revision: .Some("1.0.0"),
+        hardware_revision: .Some("rev-A"),
+        warranty: .Some("W-2027"),
+        provenance: "synthetic-registration"
+    }
+}
+
+priv fn install_req(
+    tenant: str,
+    event_id: str,
+    host_raw: str,
+    slot: str,
+    component_raw: str,
+    actor: str,
+    timestamp: str,
+    loc: str,
+    expected_version: u64
+) -> InstallRequest {
+    InstallRequest {
+        tenant: tenant.clone(), event_id: event_id.clone(), host_asset_id: aid(host_raw),
+        slot_id: slot.clone(), component_id: cid(component_raw), actor: actor.clone(),
+        timestamp: timestamp.clone(), reason: "synthetic install",
+        work_order_id: .Some("WO-1"), location_id: loc.clone(),
+        condition: .Some("new"), warranty: .None,
+        provenance: "synthetic-install", expected_version
+    }
+}
+
+priv fn remove_req(
+    tenant: str,
+    event_id: str,
+    host_raw: str,
+    slot: str,
+    component_raw: str,
+    actor: str,
+    timestamp: str,
+    loc: str,
+    disposition: Disposition,
+    expected_version: u64
+) -> RemoveRequest {
+    RemoveRequest {
+        tenant: tenant.clone(), event_id: event_id.clone(), host_asset_id: aid(host_raw),
+        slot_id: slot.clone(), expected_component_id: cid(component_raw),
+        actor: actor.clone(), timestamp: timestamp.clone(),
+        reason: "synthetic removal", work_order_id: .Some("WO-2"),
+        location_id: loc.clone(), disposition,
+        evidence: "synthetic removal evidence",
+        provenance: "synthetic-removal", expected_version
+    }
+}
+
+priv fn swap_req(
+    tenant: str,
+    transaction_id: str,
+    host_raw: str,
+    slot: str,
+    old_raw: str,
+    new_raw: str,
+    actor: str,
+    timestamp: str,
+    loc: str,
+    expected_version: u64
+) -> SwapRequest {
+    SwapRequest {
+        tenant: tenant.clone(), transaction_id: transaction_id.clone(),
+        host_asset_id: aid(host_raw), slot_id: slot.clone(),
+        expected_component_id: cid(old_raw), replacement_component_id: cid(new_raw),
+        actor: actor.clone(), timestamp: timestamp.clone(),
+        reason: "synthetic replacement", work_order_id: .Some("WO-3"),
+        location_id: loc.clone(), disposition: .Retain,
+        evidence: "synthetic swap evidence", verification: .Passed,
+        provenance: "synthetic-swap", expected_version
+    }
+}
+
+priv fn lim(depth: u64, nodes: u64, results: u64) -> TraversalLimits {
+    TraversalLimits { max_depth: depth, max_nodes: nodes, max_results: results }
+}
+
+priv fn traversal_ids(traversal: Traversal) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < traversal.items.len() {
+        out.push(traversal.items[i].id.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn traversal_err(
+    result: Result<Option<Traversal>, RelationshipError>
+) -> Option<RelationshipError> {
+    match result {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error)
+    }
+}
+
+test "binding manifest telemetry conformance and north south fixtures" {
+    let binding = binding()
+    let report = sdk.check_conformance(binding)
+    assert report.failed.is_empty()
+    assert report.passed.len() == 12
+    assert sdk.report_ok(report)
+    let expected = binding.expected
+    assert expected.id == "sip-relationships"
+    assert expected.version == "0.1.0" && expected.sip_version == "0.1.0"
+    assert expected.plugin_type == "functional" && !expected.enabled_by_default
+    assert expected.permissions == ["asset:read"]
+    assert expected.capabilities == ["sip_relationships_get"]
+    assert expected.dependencies.is_empty()
+    assert sdk.plugin_descriptor_valid(expected)
+
+    let lookup = binding.lookup
+    let .Some(north_raw) = lookup("north", "G1") else { assert false; return }
+    let .Some(south_raw) = lookup("south", "G1") else { assert false; return }
+    assert north_raw != south_raw
+    assert north_raw.starts_with("{\"data\":{\"schema_version\":1,\"tenant\":\"north\"")
+    assert south_raw.starts_with("{\"data\":{\"schema_version\":1,\"tenant\":\"south\"")
+    assert north_raw.contains("\"id\":\"asset:A1\"")
+    assert north_raw.contains("\"name\":\"North pump\"")
+    assert north_raw.contains("\"kind\":\"parent\"")
+    assert north_raw.contains("\"kind\":\"installed_in\"")
+    assert north_raw.contains("\"kind\":\"compatible_with\"")
+    assert north_raw.contains("\"id\":\"component:C1\"")
+    assert north_raw.contains("\"serial\":\"NTH-SN-001\"")
+    assert north_raw.contains("\"serial\":\"NTH-SN-002\"")
+    assert north_raw.contains("\"reason\":\"bearing vibration outside tolerance\"")
+    assert north_raw.contains("\"disposition\":\"retain\"")
+    assert north_raw.contains("\"verification\":\"passed\"")
+    assert north_raw.contains("\"revision\":\"B\"")
+    assert north_raw.contains("\"component_id\":\"component:C2\"")
+    assert south_raw.contains("\"name\":\"South fan\"")
+    assert south_raw.contains("\"serial\":\"STH-SN-101\"")
+    assert south_raw.contains("\"reason\":\"motor winding corrosion found during service\"")
+    assert south_raw.contains("\"disposition\":\"rma\"")
+    assert south_raw.contains("\"revision\":\"S\"")
+    assert !north_raw.contains("STH-SN-101")
+    assert !south_raw.contains("NTH-SN-001")
+    assert lookup("north", "G1") == .Some(north_raw.clone())
+    assert lookup("south", "G1") == .Some(south_raw.clone())
+    assert lookup("north", "G2").is_none()
+    assert lookup("south", "G1@old").is_none()
+    assert lookup("unknown", "G1").is_none()
+    assert lookup("north;drop", "G1").is_none()
+
+    let .Some(north_model) = fixture("north", "G1") else { assert false; return }
+    assert node(north_model.graph, aid("A1")) is .Some
+    assert node(north_model.graph, cid("C1")) is .Some
+    assert edge_exists(north_model.graph, .CompatibleWith, cid("C1"), cid("C2"))
+    assert current_installations(north_model.ledger)[0].component_id == cid("C2")
+    assert effective_bom_revision(
+        north_model.bom, "north", aid("A1"), "2026-04-01T00:00:00Z")
+        is .Ok(.Some(_))
+}
+
+test "canonical identifiers names hierarchy preservation and graph limits" {
+    assert canonical_asset_id("A1") == .Some("asset:A1")
+    assert canonical_asset_id("asset:A1") == .Some("asset:A1")
+    assert canonical_asset_id("component:C1").is_none()
+    assert canonical_asset_id("asset:") == .None
+    assert canonical_asset_id("A 1").is_none()
+    assert canonical_asset_id("bom:asset:A1@A").is_none()
+    assert canonical_component_id("C1") == .Some("component:C1")
+    assert canonical_component_id("asset:A1").is_none()
+    assert canonical_bom_id("asset:A1", "A") == .Some("bom:asset:A1@A")
+    assert canonical_bom_id("A1", "A") == .None
+    let .Some(asset_node) = make_asset_node("north", "A9", "Pump nine",
+        .Some("A0"), .Some("L1")) else { assert false; return }
+    assert asset_node.id == "asset:A9"
+    assert asset_node.parent_asset_id == .Some("asset:A0")
+    assert asset_node.location_id == .Some("L1")
+    assert make_asset_node("north", "bad id", "Pump", .None, .None).is_none()
+    assert make_asset_node("north", "A9", "Pump",
+        .Some("bad parent"), .None).is_none()
+    assert token_valid("tech-1") && token_valid("A1.2_a")
+    assert !token_valid("") && !token_valid("bad token") && !token_valid("bad/slash")
+    assert name_valid("North pump") && !name_valid(" North pump") && !name_valid("")
+    assert text_valid("synthetic reason", 240)
+    assert !text_valid("synthetic\nreason", 240) && !text_valid("", 240)
+    assert timestamp_valid("2026-12-28T12:00:00Z")
+    assert !timestamp_valid("2026-12-28T12:00:00+00:00")
+    assert !timestamp_valid("2026-13-28T12:00:00Z")
+
+    let .Ok(graph0) = demo_graph() else { assert false; return }
+    assert node_index(graph0.nodes, aid("A1")) is .Some
+    assert node(graph0, aid("A1")) is .Some
+    assert node(graph0, aid("GHOST")).is_none()
+    assert node(graph0, cid("C1")) is .Some
+    assert node(graph0, "A1").is_none()
+    assert degree(graph0, aid("A1")) == 6
+    // Existing location/parent hierarchy is preserved when graph edges are added.
+    let .Some(a2) = node(graph0, aid("A2")) else { assert false; return }
+    assert a2.parent_asset_id == .Some(aid("A1"))
+    assert a2.location_id == .Some("L2")
+    assert edge_exists(graph0, .Parent, aid("A1"), aid("A2"))
+    assert edge_exists(graph0, .CompatibleWith, cid("C2"), cid("C1"))
+    // Symmetric edges are stored once in canonical endpoint order.
+    let .Some(sym_edge) = edge(graph0,
+        canonical_edge_id(.CompatibleWith, cid("C1"), cid("C2"))) else { assert false; return }
+    assert sym_edge.source == cid("C1") && sym_edge.target == cid("C2")
+
+    let bad_tenant = Graph.new("North Plant")
+    assert bad_tenant is .Err(.InvalidTenant)
+    let empty_tenant = Graph.new("")
+    assert empty_tenant is .Err(.InvalidTenant)
+    assert add_node_error(graph0, node_asset("north", "A1", "Duplicate", .None, .None))
+        == .DuplicateNode
+    assert add_node_error(graph0, node_asset("south", "S1", "Foreign", .None, .None))
+        == .TenantMismatch
+    let bad_id_node = Node {
+        tenant: "north", id: "asset:bad id", kind: .Asset,
+        name: "Bad id", parent_asset_id: .None, location_id: .None,
+        provenance: "synthetic-record"
+    }
+    assert add_node_error(graph0, bad_id_node) == .InvalidIdentifier
+    let bad_name = node_asset("north", "A10", "  ", .None, .None)
+    assert add_node_error(graph0, bad_name) == .InvalidName
+    let bad_self_parent = node_asset("north", "A10", "Self parent", .Some("A10"), .None)
+    assert add_node_error(graph0, bad_self_parent) == .InvalidIdentifier
+    let wrong_kind = Node {
+        tenant: "north", id: cid("C9"), kind: .Asset, name: "Wrong kind",
+        parent_asset_id: .None, location_id: .None,
+        provenance: "synthetic-record"
+    }
+    assert add_node_error(graph0, wrong_kind) == .InvalidIdentifier
+
+    // Node limit: fill to MAX_NODES and reject the next insert without mutation.
+    let .Ok(cap) = Graph.new("north") else { assert false; return }
+    let .Ok(()) = cap.add_node(node_asset("north", "BASE", "Base", .None, .None)) else {
+        assert false
+        return
+    }
+    for i in 0..127 {
+        let raw = "N$i".clone()
+        let .Ok(()) = cap.add_node(node_asset("north", raw, "Node $i", .None, .None)) else {
+            assert false
+            return
+        }
+    }
+    assert cap.nodes.len() == MAX_NODES
+    let before = cap.clone()
+    assert add_node_error(cap, node_asset("north", "OVER", "Overflow", .None, .None))
+        == .NodeLimit
+    assert before == cap
+
+    // Degree limit: one hub may not exceed MAX_DEGREE incident edges.
+    let .Ok(star) = Graph.new("north") else { assert false; return }
+    let .Ok(()) = star.add_node(node_asset("north", "HUB", "Hub", .None, .None)) else {
+        assert false
+        return
+    }
+    for i in 0..17 {
+        let raw = "S$i".clone()
+        let .Ok(()) = star.add_node(node_asset("north", raw, "Spoke $i", .None, .None)) else {
+            assert false
+            return
+        }
+    }
+    for i in 0..16 {
+        let target = aid("S$i".clone())
+        let .Ok(_) = star.add_edge(link("north", aid("HUB"), target, .Parent,
+            "2026-01-01T00:00:00Z")) else {
+            assert false
+            return
+        }
+    }
+    assert add_edge_error(star, link("north", aid("HUB"), aid("S16"), .Parent,
+        "2026-01-01T00:00:00Z")) == .DegreeLimit
+    assert star.edges.len() == 16
+}
+
+test "edge validation duplicate conflict cycle and effective windows" {
+    let .Ok(graph) = demo_graph() else { assert false; return }
+    // Duplicate exact edge and conflicting attributes on the same triple.
+    assert add_edge_error(graph, link("north", aid("A1"), aid("A2"), .Parent,
+        "2026-01-01T00:00:00Z")) == .DuplicateEdge
+    assert add_edge_error(graph, link("north", aid("A1"), aid("A2"), .Parent,
+        "2026-02-01T00:00:00Z")) == .ConflictingEdge
+    // Symmetric reverse is the same canonical edge.
+    assert add_edge_error(graph, link("north", cid("C2"), cid("C1"), .CompatibleWith,
+        "2026-01-10T00:00:00Z")) == .DuplicateEdge
+    assert add_edge_error(graph, link("north", aid("A2"), aid("A3"), .ConnectedTo,
+        "2026-02-01T00:00:00Z")) == .ConflictingEdge
+    // Self edges and acyclic cycles are rejected, including mixed edge kinds.
+    assert add_edge_error(graph, link("north", aid("A1"), aid("A1"), .Parent,
+        "2026-01-01T00:00:00Z")) == .SelfEdge
+    assert add_edge_error(graph, link("north", aid("A2"), aid("A1"), .Parent,
+        "2026-01-01T00:00:00Z")) == .CycleDetected
+    assert add_edge_error(graph, link("north", aid("A5"), aid("A3"), .Feeds,
+        "2026-01-01T00:00:00Z")) == .CycleDetected
+    // Parent placement conflicts with InstalledIn/ComponentOf on the same pair.
+    assert add_edge_error(graph, link("north", aid("A1"), aid("A2"), .InstalledIn,
+        "2026-01-01T00:00:00Z")) == .ConflictingEdge
+    assert add_edge_error(graph, link("north", aid("A1"), aid("A2"), .ComponentOf,
+        "2026-01-01T00:00:00Z")) == .ConflictingEdge
+    // Unknown endpoints, foreign tenants, bad timestamps and metadata fail closed.
+    assert add_edge_error(graph, link("north", aid("A1"), aid("GHOST"), .Feeds,
+        "2026-01-01T00:00:00Z")) == .UnknownNode
+    assert add_edge_error(graph, link("south", aid("A1"), aid("A3"), .Feeds,
+        "2026-01-01T00:00:00Z")) == .TenantMismatch
+    assert add_edge_error(graph, link("north", aid("A1"), aid("A3"), .Feeds,
+        "2026-01-01T00:00:00+00:00")) == .InvalidTimestamp
+    let closed_bad = link_window("north", aid("A1"), aid("A3"), .Feeds,
+        "2026-02-01T00:00:00Z", "2026-01-01T00:00:00Z")
+    assert add_edge_error(graph, closed_bad) == .InvalidEdge
+    let metadata_edge = link("north", aid("A1"), aid("A3"), .Feeds,
+        "2026-01-01T00:00:00Z")
+    metadata_edge.created_by = "bad actor"
+    assert add_edge_error(graph, metadata_edge) == .InvalidIdentifier
+    let provenance_edge = link("north", aid("A1"), aid("A3"), .Feeds,
+        "2026-01-01T00:00:00Z")
+    provenance_edge.provenance = ""
+    assert add_edge_error(graph, provenance_edge) == .InvalidMetadata
+    // Valid network cycles are allowed, unlike acyclic relations.
+    let .Ok(net) = Graph.new("north") else { assert false; return }
+    let .Ok(()) = net.add_node(node_asset("north", "X", "X", .None, .None)) else { assert false; return }
+    let .Ok(()) = net.add_node(node_asset("north", "Y", "Y", .None, .None)) else { assert false; return }
+    let .Ok(()) = net.add_node(node_asset("north", "Z", "Z", .None, .None)) else { assert false; return }
+    let .Ok(_) = net.add_edge(link("north", aid("X"), aid("Y"), .ConnectedTo,
+        "2026-01-01T00:00:00Z")) else { assert false; return }
+    let .Ok(_) = net.add_edge(link("north", aid("Y"), aid("Z"), .ConnectedTo,
+        "2026-01-01T00:00:00Z")) else { assert false; return }
+    let .Ok(_) = net.add_edge(link("north", aid("Z"), aid("X"), .ConnectedTo,
+        "2026-01-01T00:00:00Z")) else { assert false; return }
+    assert nets_edges(net) == 3
+    // Effective-dated edge windows filter historical and future views.
+    let .Ok(window) = Graph.new("north") else { assert false; return }
+    let .Ok(()) = window.add_node(node_asset("north", "W1", "W1", .None, .None)) else { assert false; return }
+    let .Ok(()) = window.add_node(node_asset("north", "W2", "W2", .None, .None)) else { assert false; return }
+    let .Ok(_) = window.add_edge(link_window("north", aid("W1"), aid("W2"), .Feeds,
+        "2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z")) else {
+        assert false
+        return
+    }
+    let .Ok(at_march) = edges_at(window, "2026-03-01T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert at_march.len() == 1
+    let .Ok(at_july) = edges_at(window, "2026-07-01T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert at_july.is_empty()
+    assert edges_at(window, "bad") is .Err(.InvalidTimestamp)
+}
+
+priv fn nets_edges(graph: Graph) -> u64 {
+    graph.edges.len()
+}
+
+test "tenant isolation and bounded deterministic traversal" {
+    let .Ok(graph) = demo_graph() else { assert false; return }
+    // Ancestors of A5 restricted to Parent edges: A2 then A1.
+    let .Ok(anc_result) = ancestors(graph, aid("A5"), [.Parent], lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(anc) = anc_result else { assert false; return }
+    assert traversal_ids(anc) == [aid("A2"), aid("A1")]
+    assert anc.items[0].depth == 1 && anc.items[1].depth == 2
+    assert anc.visited == 3 && !anc.truncated
+    // Descendants of A1 through parent/containment edges: A2 then A5.
+    let .Ok(desc_result) = descendants(graph, aid("A1"), [.Parent], lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(desc) = desc_result else { assert false; return }
+    assert traversal_ids(desc) == [aid("A2"), aid("A5")]
+    // Dependencies of A1 use incoming provider -> dependent relations.
+    let .Ok(dep_result) = dependencies(graph, aid("A1"), [], lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(deps) = dep_result else { assert false; return }
+    assert traversal_ids(deps) == [aid("A3"), aid("A4"), cid("C1"), cid("C2")]
+    // Impact of component C1 flows downstream to host A1, drive A2 and sensor A5.
+    let .Ok(impact_result) = impact(graph, cid("C1"), [], lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(affected) = impact_result else { assert false; return }
+    assert traversal_ids(affected) == [aid("A1"), aid("A2"), aid("A5")]
+    // Symmetric connected_to and compatible_with relations are traversed both ways.
+    let .Ok(sym_result) = descendants(graph, cid("C2"), [.CompatibleWith], lim(2, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(sym) = sym_result else { assert false; return }
+    assert traversal_ids(sym) == [cid("C1")]
+    // Depth bound marks truncation and stops at the requested level.
+    let .Ok(deep_result) = descendants(graph, aid("A1"), [.Parent], lim(1, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(deep) = deep_result else { assert false; return }
+    assert traversal_ids(deep) == [aid("A2")]
+    assert deep.truncated
+    let .Ok(deep2_result) = descendants(graph, aid("A1"), [.Parent], lim(2, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(deep2) = deep2_result else { assert false; return }
+    assert traversal_ids(deep2) == [aid("A2"), aid("A5")]
+    assert !deep2.truncated
+    // Node and result bounds cap results deterministically and mark truncation.
+    let .Ok(node_bound_result) = descendants(graph, aid("A1"), [.Parent], lim(4, 2, 16)) else {
+        assert false
+        return
+    }
+    let .Some(node_bound) = node_bound_result else { assert false; return }
+    assert traversal_ids(node_bound) == [aid("A2")]
+    assert node_bound.visited == 2 && node_bound.truncated
+    let .Ok(result_bound_result) = ancestors(graph, aid("A5"), [.Parent], lim(4, 16, 1)) else {
+        assert false
+        return
+    }
+    let .Some(result_bound) = result_bound_result else { assert false; return }
+    assert traversal_ids(result_bound) == [aid("A2")]
+    assert result_bound.truncated
+    // Invalid bounds fail typed; hard caps cannot be bypassed.
+    assert traversal_err(ancestors(graph, aid("A5"), [.Parent], lim(0, 16, 16)))
+        == .Some(.InvalidLimits)
+    assert traversal_err(ancestors(graph, aid("A5"), [.Parent], lim(17, 16, 16)))
+        == .Some(.InvalidLimits)
+    assert traversal_err(ancestors(graph, aid("A5"), [.Parent], lim(4, 129, 16)))
+        == .Some(.InvalidLimits)
+    assert traversal_err(ancestors(graph, aid("A5"), [.Parent], lim(4, 16, 129)))
+        == .Some(.InvalidLimits)
+    // Unknown and foreign nodes are absent without count leakage.
+    let .Ok(missing_anc) = ancestors(graph, aid("GHOST"), [], lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    assert missing_anc is .None
+    let .Ok(foreign_builder) = Graph.new("south") else { assert false; return }
+    let .Ok(()) = foreign_builder.add_node(node_asset("south", "Z5", "South sensor", .None, .None)) else {
+        assert false
+        return
+    }
+    let .Ok(missing_other) = ancestors(graph, aid("Z5"), [], lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    assert missing_other is .None
+    let .Ok(south_own) = ancestors(foreign_builder, aid("Z5"), [], lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(south_own_traversal) = south_own else { assert false; return }
+    assert south_own_traversal.items.is_empty() && south_own_traversal.visited == 1
+    let .Ok(missing_desc) = descendants(graph, "A1", [], lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    assert missing_desc is .None
+    let .Ok(missing_dep) = dependencies(graph, aid("A5"), [.Parent], lim(1, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(dep) = missing_dep else { assert false; return }
+    assert traversal_ids(dep) == [aid("A2")]
+}
+
+test "component lifecycle install remove replace swap and immutable history" {
+    let .Ok(ledger0) = Ledger.new("north") else { assert false; return }
+    let ledger = ledger0
+    let .Ok(()) = ledger.register_component(comp("north", "C1", "NPM-100",
+        .Some("NTH-SN-001"), .Some("NTH-LOT-1"))) else {
+        assert false
+        return
+    }
+    let .Ok(()) = ledger.register_component(comp("north", "C2", "NPM-100",
+        .Some("NTH-SN-002"), .Some("NTH-LOT-1"))) else {
+        assert false
+        return
+    }
+    let .Ok(()) = ledger.register_component(comp("north", "C3", "NPM-100",
+        .Some("NTH-SN-003"), .Some("NTH-LOT-2"))) else {
+        assert false
+        return
+    }
+    let .Ok(()) = ledger.register_component(comp("north", "C4", "NPM-100",
+        .None, .Some("NTH-LOT-SPARES"))) else {
+        assert false
+        return
+    }
+    // Duplicate identity and duplicate non-empty serial are rejected.
+    let .Err(dup_component) = ledger.register_component(comp("north", "C1", "NPM-100",
+        .Some("NTH-SN-999"), .None)) else {
+        assert false
+        return
+    }
+    assert dup_component == .DuplicateComponent
+    let .Err(dup_serial) = ledger.register_component(comp("north", "C5", "NPM-100",
+        .Some("NTH-SN-001"), .None)) else {
+        assert false
+        return
+    }
+    assert dup_serial == .SerialConflict
+    // Unknown serials are allowed for temporary spares / historical imports.
+    assert component_record(ledger, "north", cid("C4")) is .Some
+    let .Err(cross_tenant_component) = ledger.register_component(comp("south", "C9",
+        "NPM-100", .Some("STH-SN-009"), .None)) else {
+        assert false
+        return
+    }
+    assert cross_tenant_component == .TenantMismatch
+
+    let install_one = install_req("north", "EV-1", "A1", "SLOT-MOTOR", "C1",
+        "tech-1", "2026-01-10T09:00:00Z", "L1", 0)
+    let .Ok(first) = ledger.install_component(install_one) else { assert false; return }
+    assert first.sequence == 1 && first.kind == .Install && first.component_id == cid("C1")
+    assert first.serial == .Some("NTH-SN-001") && first.lot == .Some("NTH-LOT-1")
+    assert first.location_id == "L1" && first.actor == "tech-1"
+    assert first.timestamp == "2026-01-10T09:00:00Z" && first.resulting_version == 1
+    assert ledger.version == 1
+    // Duplicate event id and stale expected version fail without mutation.
+    let before_dup = ledger.clone()
+    let .Err(dup_event) = ledger.install_component(install_one) else {
+        assert false
+        return
+    }
+    assert dup_event == .DuplicateEvent
+    assert ledger == before_dup
+    let stale = install_req("north", "EV-STALE", "A1", "SLOT-SEAL", "C3",
+        "tech-1", "2026-01-10T09:10:00Z", "L1", 0)
+    let .Err(version_error) = ledger.install_component(stale) else { assert false; return }
+    assert version_error == .VersionConflict
+    assert ledger == before_dup
+    // An occupied slot is never silently overwritten.
+    let occupied = install_req("north", "EV-OCC", "A1", "SLOT-MOTOR", "C2",
+        "tech-1", "2026-01-10T09:20:00Z", "L1", 1)
+    let .Err(slot_error) = ledger.install_component(occupied) else { assert false; return }
+    assert slot_error == .SlotOccupied
+    assert ledger == before_dup
+    // The same physical component cannot be active in two slots.
+    let double_install = install_req("north", "EV-DBL", "A1", "SLOT-SEAL", "C1",
+        "tech-1", "2026-01-10T09:30:00Z", "L1", 1)
+    let .Err(double_error) = ledger.install_component(double_install) else { assert false; return }
+    assert double_error == .ComponentAlreadyInstalled
+    assert ledger == before_dup
+    // Install the seal in the second slot.
+    let install_two = install_req("north", "EV-2", "A1", "SLOT-SEAL", "C3",
+        "tech-1", "2026-01-10T09:40:00Z", "L1", 1)
+    let .Ok(second) = ledger.install_component(install_two) else { assert false; return }
+    assert second.sequence == 2 && ledger.version == 2
+    assert second.location_id == "L1" && second.condition == .Some("new")
+    // Swap requires the expected occupant, passing verification and a new key.
+    let wrong_occupant = swap_req("north", "SWAP-WRONG", "A1", "SLOT-MOTOR", "C2", "C4",
+        "tech-2", "2026-02-01T10:00:00Z", "L1", 2)
+    let before_swap = ledger.clone()
+    let .Err(occupant_error) = ledger.swap_component(wrong_occupant) else {
+        assert false
+        return
+    }
+    assert occupant_error == .SlotOccupantMismatch
+    assert ledger == before_swap
+    let pending_verification = swap_req("north", "SWAP-PENDING", "A1", "SLOT-MOTOR", "C1", "C2",
+        "tech-2", "2026-02-01T10:00:00Z", "L1", 2)
+    pending_verification.verification = .Pending
+    let .Err(verification_error) = ledger.replace_component(pending_verification) else {
+        assert false
+        return
+    }
+    assert verification_error == .VerificationFailed
+    assert ledger == before_swap
+    let same_replacement = swap_req("north", "SWAP-SAME", "A1", "SLOT-MOTOR", "C1", "C1",
+        "tech-2", "2026-02-01T10:00:00Z", "L1", 2)
+    let .Err(same_error) = ledger.replace_component(same_replacement) else {
+        assert false
+        return
+    }
+    assert same_error == .InvalidSwap
+    assert ledger == before_swap
+    // Successful swap atomically replaces the occupant and records a transaction.
+    let swap_one = swap_req("north", "SWAP-1", "A1", "SLOT-MOTOR", "C1", "C2",
+        "tech-2", "2026-02-01T10:00:00Z", "L1", 2)
+    let .Ok(record) = ledger.swap_component(swap_one) else { assert false; return }
+    assert record.id == "SWAP-1"
+    assert record.removed_component_id == cid("C1") && record.installed_component_id == cid("C2")
+    assert record.removed_serial == .Some("NTH-SN-001")
+    assert record.installed_serial == .Some("NTH-SN-002")
+    assert record.disposition == .Retain && record.verification == .Passed
+    assert record.resulting_version == 3 && ledger.version == 3
+    assert record.event_sequence == 3
+    assert swap_record(ledger, "north", "SWAP-1") == .Some(record.clone())
+    // Duplicate transaction and stale versions leave history untouched.
+    let before_dup_swap = ledger.clone()
+    let .Err(dup_swap) = ledger.replace_component(swap_one) else { assert false; return }
+    assert dup_swap == .DuplicateTransaction
+    assert ledger == before_dup_swap
+
+    // Current vs historical views reconstruct the slot at each timestamp.
+    let .Some(current) = slot_occupant(ledger, "north", aid("A1"), "SLOT-MOTOR") else {
+        assert false
+        return
+    }
+    assert current.component_id == cid("C2") && current.installed_at == "2026-02-01T10:00:00Z"
+    let .Ok(Some(historical)) = slot_occupant_at(ledger, SlotSelector {
+        tenant: "north", host_asset_id: aid("A1"), slot_id: "SLOT-MOTOR"
+    }, "2026-01-15T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert historical.component_id == cid("C1") && historical.serial == .Some("NTH-SN-001")
+    let .Ok(Some(empty_before)) = installations_at(ledger, "north",
+        "2025-12-31T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert empty_before.is_empty()
+    let .Ok(Some(at_after)) = installations_at(ledger, "north",
+        "2026-03-01T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert at_after.len() == 2
+    assert at_after[0].component_id == cid("C2") && at_after[1].component_id == cid("C3")
+    assert slot_occupant_at(ledger, SlotSelector {
+        tenant: "north", host_asset_id: aid("A1"), slot_id: "SLOT-MOTOR"
+    }, "bad") is .Err(.InvalidTimestamp)
+    // The removed component retains its record and full lifecycle history.
+    let .Some(old_record) = component_record(ledger, "north", cid("C1")) else {
+        assert false
+        return
+    }
+    assert old_record.serial == .Some("NTH-SN-001")
+    assert old_record.lot == .Some("NTH-LOT-1")
+    assert old_record.provenance == "synthetic-registration"
+    let .Some(old_history) = component_history(ledger, "north", cid("C1")) else {
+        assert false
+        return
+    }
+    assert old_history.len() == 2
+    assert old_history[0].kind == .Install && old_history[1].kind == .Replace
+    assert old_history[1].component_id == cid("C2")
+    assert old_history[1].previous_component_id == .Some(cid("C1"))
+    assert old_history[1].disposition == .Some(.Retain)
+    assert old_history[1].actor == "tech-2"
+    assert old_history[1].timestamp == "2026-02-01T10:00:00Z"
+    let .Some(slot_events) = slot_history(ledger, "north", aid("A1"), "SLOT-MOTOR") else {
+        assert false
+        return
+    }
+    assert slot_events.len() == 2
+    assert slot_events[0].kind == .Install && slot_events[1].kind == .Replace
+    let .Some(new_history) = component_history(ledger, "north", cid("C2")) else {
+        assert false
+        return
+    }
+    assert new_history.len() == 1 && new_history[0].kind == .Replace
+    // Remove records disposition and keeps the old component for later reuse.
+    let remove_two = remove_req("north", "EV-REMOVE", "A1", "SLOT-MOTOR", "C2",
+        "tech-3", "2026-03-01T08:00:00Z", "L1", .Repair, 3)
+    let .Ok(removed) = ledger.remove_component(remove_two) else { assert false; return }
+    assert removed.kind == .Remove && removed.disposition == .Some(.Repair)
+    assert removed.component_id == cid("C2") && ledger.version == 4
+    assert slot_occupant(ledger, "north", aid("A1"), "SLOT-MOTOR").is_none()
+    let .Err(remove_empty) = ledger.remove_component(remove_req("north", "EV-EMPTY",
+        "A1", "SLOT-MOTOR", "C2", "tech-3", "2026-03-02T08:00:00Z", "L1", .Scrap, 4)) else {
+        assert false
+        return
+    }
+    assert remove_empty == .SlotEmpty
+    let .Ok(reinstalled) = ledger.install_component(install_req("north", "EV-REINSTALL",
+        "A1", "SLOT-MOTOR", "C1", "tech-3", "2026-03-03T08:00:00Z", "L1", 4)) else {
+        assert false
+        return
+    }
+    assert reinstalled.kind == .Install && ledger.version == 5
+    let .Some(old_history_after) = component_history(ledger, "north", cid("C1")) else {
+        assert false
+        return
+    }
+    assert old_history_after.len() == 3
+    assert old_history_after[2].kind == .Install
+    // Timestamp order per slot is enforced without mutating prior events.
+    let before_time = ledger.clone()
+    let .Err(backwards) = ledger.remove_component(remove_req("north", "EV-BACK",
+        "A1", "SLOT-MOTOR", "C1", "tech-3", "2026-03-01T00:00:00Z", "L1", .Scrap, 5)) else {
+        assert false
+        return
+    }
+    assert backwards == .TimestampOutOfOrder
+    assert ledger == before_time
+    assert ledger.events.len() == 5
+    // Foreign/unknown queries are absent with no cross-tenant leakage.
+    assert component_record(ledger, "south", cid("C1")).is_none()
+    assert component_history(ledger, "south", cid("C1")).is_none()
+    assert component_history(ledger, "north", cid("GHOST")).is_none()
+    assert slot_occupant(ledger, "south", aid("A1"), "SLOT-MOTOR").is_none()
+    assert slot_history(ledger, "south", aid("A1"), "SLOT-MOTOR").is_none()
+    assert slot_history(ledger, "north", aid("A1"), "SLOT-GHOST").is_none()
+    let .Ok(foreign_history) = installations_at(ledger, "south",
+        "2026-03-04T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert foreign_history is .None
+    assert lifecycle_history(ledger, "south").is_none()
+    assert swap_record(ledger, "south", "SWAP-1").is_none()
+}
+
+test "impact and topology queries combine graph and as-of installations" {
+    let .Ok(graph) = demo_graph() else { assert false; return }
+    let .Ok(ledger0) = Ledger.new("north") else { assert false; return }
+    let ledger = ledger0
+    let .Ok(()) = ledger.register_component(comp("north", "C1", "NPM-100",
+        .Some("NTH-SN-001"), .Some("NTH-LOT-1"))) else { assert false; return }
+    let .Ok(()) = ledger.register_component(comp("north", "C3", "NPS-40",
+        .Some("NTH-SN-003"), .Some("NTH-LOT-2"))) else { assert false; return }
+    let .Ok(_) = ledger.install_component(install_req("north", "EV-I1", "A1",
+        "SLOT-MOTOR", "C1", "tech-1", "2026-01-10T09:00:00Z", "L1", 0)) else {
+        assert false
+        return
+    }
+    let .Ok(_) = ledger.install_component(install_req("north", "EV-I2", "A2",
+        "SLOT-SEAL", "C3", "tech-1", "2026-01-10T09:10:00Z", "L2", 1)) else {
+        assert false
+        return
+    }
+    let .Ok(impact_result) = impact_query(graph, ledger, "north",
+        aid("A1"), "2026-02-01T00:00:00Z", lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(report) = impact_result else { assert false; return }
+    assert traversal_ids(report.impacted) == [aid("A2"), aid("A5")]
+    assert report.affected_slots.len() == 2
+    assert report.affected_slots[0].component_id == cid("C1")
+    assert report.affected_slots[1].component_id == cid("C3")
+    assert report.impacted_components == [cid("C1"), cid("C3")]
+    // Historical impact excludes components installed after as_of.
+    let .Ok(past_result) = impact_query(graph, ledger, "north",
+        aid("A1"), "2026-01-01T00:00:00Z", lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(past) = past_result else { assert false; return }
+    assert past.affected_slots.is_empty()
+    // Unknown start or foreign tenant is absent; invalid bounds fail typed.
+    let .Ok(unknown_result) = impact_query(graph, ledger, "north",
+        aid("GHOST"), "2026-02-01T00:00:00Z", lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    assert unknown_result is .None
+    let .Ok(foreign_result) = impact_query(graph, ledger, "south",
+        aid("A1"), "2026-02-01T00:00:00Z", lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    assert foreign_result is .None
+    assert impact_query(graph, ledger, "north",
+        aid("A1"), "2026-02-01T00:00:00Z", lim(0, 16, 16)) is .Err(.InvalidLimits)
+    // Topology view is sorted, as-of effective and bounded with truncation flag.
+    let .Ok(topo_result) = topology_query(graph, ledger, "north",
+        "2026-02-01T00:00:00Z", lim(4, 5, 2)) else {
+        assert false
+        return
+    }
+    let .Some(view) = topo_result else { assert false; return }
+    assert view.nodes.len() == 5 && view.nodes[0].id == aid("A1")
+    assert view.edges.len() == 2 && view.installations.len() == 2
+    assert view.truncated
+    let .Ok(full_result) = topology_query(graph, ledger, "north",
+        "2026-02-01T00:00:00Z", lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    let .Some(full) = full_result else { assert false; return }
+    assert full.nodes.len() == 9 && full.edges.len() == 9
+    assert full.installations.len() == 2 && !full.truncated
+    let .Ok(foreign_topo) = topology_query(graph, ledger, "south",
+        "2026-02-01T00:00:00Z", lim(4, 16, 16)) else {
+        assert false
+        return
+    }
+    assert foreign_topo is .None
+}
+
+priv fn bid(raw: str, revision: str) -> str {
+    match canonical_bom_id(aid(raw), revision) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            "bom:asset:invalid@X".clone()
+        }
+    }
+}
+
+priv fn approved_sub(
+    component_raw: str,
+    class: str,
+    approved_at: Option<str>,
+    expires_at: Option<str>
+) -> Substitute {
+    Substitute {
+        component_id: cid(component_raw), compatibility_class: class.clone(),
+        status: .Approved, approved_by: .Some("eng-north"),
+        approved_at: approved_at.clone(), expires_at: expires_at.clone(),
+        evidence: "synthetic compatibility evidence",
+        provenance: "engineering-change"
+    }
+}
+
+test "BOM effective revisions approved substitution and validation bounds" {
+    let .Ok(bom0) = Bom.new("north") else { assert false; return }
+    let bom = bom0
+    assert Bom.new("North Plant") is .Err(.InvalidTenant)
+    assert canonical_bom_id("asset:A1", "A") == .Some("bom:asset:A1@A")
+    let rev_a = BomRevision {
+        id: bid("A1", "A"), tenant: "north", assembly_id: aid("A1"),
+        revision: "A", status: .Approved,
+        effective_from: .Some("2026-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2025-12-20T00:00:00Z"),
+        provenance: "release-A",
+        items: [
+            BomItem {
+                position: "P1", component_id: cid("C1"), quantity: 2,
+                compatibility_class: "CLS-A",
+                substitutes: [
+                    approved_sub("C2", "CLS-A", .Some("2025-12-01T00:00:00Z"), .None),
+                    approved_sub("C3", "CLS-A", .Some("2025-12-01T00:00:00Z"),
+                        .Some("2026-06-01T00:00:00Z")),
+                    Substitute {
+                        component_id: cid("C4"), compatibility_class: "CLS-A",
+                        status: .Pending, approved_by: .None, approved_at: .None,
+                        expires_at: .None, evidence: "pending bench validation",
+                        provenance: "engineering-change"
+                    },
+                    Substitute {
+                        component_id: cid("C5"), compatibility_class: "CLS-A",
+                        status: .Revoked, approved_by: .Some("eng-north"),
+                        approved_at: .Some("2025-12-01T00:00:00Z"),
+                        expires_at: .None, evidence: "revoked compatibility evidence",
+                        provenance: "engineering-change"
+                    }
+                ]
+            },
+            BomItem {
+                position: "P2", component_id: cid("C6"), quantity: 3,
+                compatibility_class: "CLS-B", substitutes: []
+            }
+        ]
+    }
+    let .Ok(()) = bom.add_revision(rev_a.clone()) else { assert false; return }
+    let rev_b = BomRevision {
+        id: bid("A1", "B"), tenant: "north", assembly_id: aid("A1"),
+        revision: "B", status: .Approved,
+        effective_from: .Some("2026-03-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2026-02-20T00:00:00Z"),
+        provenance: "release-B",
+        items: [
+            BomItem {
+                position: "P1", component_id: cid("C1"), quantity: 1,
+                compatibility_class: "CLS-A",
+                substitutes: [
+                    approved_sub("C2", "CLS-A", .Some("2026-02-20T00:00:00Z"), .None)
+                ]
+            }
+        ]
+    }
+    let .Ok(()) = bom.add_revision(rev_b) else { assert false; return }
+    let rev_c = BomRevision {
+        id: bid("A1", "C"), tenant: "north", assembly_id: aid("A1"),
+        revision: "C", status: .Draft, effective_from: .None,
+        approved_by: .None, approved_at: .None, provenance: "draft-C",
+        items: [
+            BomItem {
+                position: "P1", component_id: cid("C1"), quantity: 1,
+                compatibility_class: "CLS-A", substitutes: []
+            }
+        ]
+    }
+    let .Ok(()) = bom.add_revision(rev_c) else { assert false; return }
+    let rev_f = BomRevision {
+        id: bid("A1", "F"), tenant: "north", assembly_id: aid("A1"),
+        revision: "F", status: .Approved,
+        effective_from: .Some("2027-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2026-12-01T00:00:00Z"),
+        provenance: "release-F",
+        items: [
+            BomItem {
+                position: "P1", component_id: cid("C1"), quantity: 1,
+                compatibility_class: "CLS-A", substitutes: []
+            }
+        ]
+    }
+    let .Ok(()) = bom.add_revision(rev_f) else { assert false; return }
+    // Effective revision as-of selects the latest approved effective revision.
+    let before = effective_bom_revision(bom, "north", aid("A1"),
+        "2025-12-31T23:59:59Z")
+    assert before is .Ok(.None)
+    let .Ok(Some(effective_a)) = effective_bom_revision(bom, "north",
+        aid("A1"), "2026-01-15T00:00:00Z") else { assert false; return }
+    assert effective_a.revision == "A"
+    let .Ok(Some(effective_b)) = effective_bom_revision(bom, "north",
+        aid("A1"), "2026-03-01T00:00:00Z") else { assert false; return }
+    assert effective_b.revision == "B"
+    let .Ok(Some(effective_june)) = effective_bom_revision(bom, "north",
+        aid("A1"), "2026-06-01T00:00:00Z") else { assert false; return }
+    assert effective_june.revision == "B"
+    let .Ok(Some(effective_f)) = effective_bom_revision(bom, "north",
+        aid("A1"), "2027-01-01T00:00:00Z") else { assert false; return }
+    assert effective_f.revision == "F"
+    assert effective_bom_revision(bom, "south", aid("A1"),
+        "2026-03-01T00:00:00Z") is .Ok(.None)
+    assert effective_bom_revision(bom, "north", aid("A1"),
+        "bad") is .Err(.InvalidTimestamp)
+    assert effective_bom_revision(bom, "north", aid("OTHER"),
+        "2026-03-01T00:00:00Z") is .Ok(.None)
+    let .Some(history) = bom_history(bom, "north", aid("A1")) else {
+        assert false
+        return
+    }
+    assert history.len() == 4
+    assert history[0].status == .Draft && history[0].revision == "C"
+    assert history[1].revision == "A" && history[2].revision == "B" && history[3].revision == "F"
+    assert bom_history(bom, "south", aid("A1")).is_none()
+    assert bom_history(bom, "north", aid("OTHER")).is_none()
+    assert bom_revision(bom, "north", aid("A1"), "A") == .Some(rev_a.clone())
+    assert bom_revision(bom, "south", aid("A1"), "A").is_none()
+    assert bom_revision(bom, "north", aid("A1"), "Z").is_none()
+    // Approved substitute compatibility is class-scoped, time-bounded and status-aware.
+    let item_a = rev_a.items[0].clone()
+    assert approved_substitutes(item_a, "2026-02-01T00:00:00Z")
+        == [item_a.substitutes[0].clone(), item_a.substitutes[1].clone()]
+    assert approved_substitutes(item_a, "2026-07-01T00:00:00Z")
+        == [item_a.substitutes[0].clone()]
+    assert is_approved_substitute(item_a, cid("C2"), "2026-07-01T00:00:00Z")
+    assert is_approved_substitute(item_a, cid("C3"), "2026-02-01T00:00:00Z")
+    assert !is_approved_substitute(item_a, cid("C3"), "2026-07-01T00:00:00Z")
+    assert !is_approved_substitute(item_a, cid("C4"), "2026-02-01T00:00:00Z")
+    assert !is_approved_substitute(item_a, cid("C5"), "2026-02-01T00:00:00Z")
+    assert !substitute_is_approved(item_a.substitutes[0].clone(), "2025-11-01T00:00:00Z")
+    assert substitute_is_approved(item_a.substitutes[0].clone(), "2026-02-01T00:00:00Z")
+    let .Ok(graph) = demo_graph() else { assert false; return }
+    assert bom_compatible(graph, "north", cid("C1"), cid("C2"))
+    assert !bom_compatible(graph, "north", cid("C1"), cid("C3"))
+    assert !bom_compatible(graph, "south", cid("C1"), cid("C2"))
+    // Invalid revisions are rejected without changing stored history.
+    let before_bad = bom.clone()
+    let mut_dup = rev_a.clone()
+    let .Err(dup_rev) = bom.add_revision(mut_dup) else { assert false; return }
+    assert dup_rev == .DuplicateBomRevision
+    let mut_incompatible = rev_b.clone()
+    mut_incompatible.id = bid("A1", "X1")
+    mut_incompatible.revision = "X1"
+    mut_incompatible.items[0].substitutes[0].compatibility_class = "CLS-OTHER"
+    let .Err(incompatible) = bom.add_revision(mut_incompatible) else { assert false; return }
+    assert incompatible == .IncompatibleSubstitute
+    let mut_dup_sub = rev_b.clone()
+    mut_dup_sub.id = bid("A1", "X2")
+    mut_dup_sub.revision = "X2"
+    let dup_sub = mut_dup_sub.items[0].substitutes[0].clone()
+    mut_dup_sub.items[0].substitutes.push(dup_sub)
+    let .Err(duplicate_sub) = bom.add_revision(mut_dup_sub) else { assert false; return }
+    assert duplicate_sub == .DuplicateSubstitute
+    let mut_same_sub = rev_b.clone()
+    mut_same_sub.id = bid("A1", "X3")
+    mut_same_sub.revision = "X3"
+    mut_same_sub.items[0].substitutes[0].component_id = cid("C1")
+    let .Err(same_sub) = bom.add_revision(mut_same_sub) else { assert false; return }
+    assert same_sub == .InvalidSubstitute
+    let mut_unapproved = rev_b.clone()
+    mut_unapproved.id = bid("A1", "X4")
+    mut_unapproved.revision = "X4"
+    mut_unapproved.items[0].substitutes[0].approved_by = .None
+    let .Err(unapproved) = bom.add_revision(mut_unapproved) else { assert false; return }
+    assert unapproved == .InvalidSubstitute
+    let mut_dup_pos = rev_b.clone()
+    mut_dup_pos.id = bid("A1", "X5")
+    mut_dup_pos.revision = "X5"
+    mut_dup_pos.items.push(mut_dup_pos.items[0].clone())
+    let .Err(dup_pos) = bom.add_revision(mut_dup_pos) else { assert false; return }
+    assert dup_pos == .DuplicateBomPosition
+    let mut_zero_qty = rev_b.clone()
+    mut_zero_qty.id = bid("A1", "X6")
+    mut_zero_qty.revision = "X6"
+    mut_zero_qty.items[0].quantity = 0
+    assert bom.add_revision(mut_zero_qty) is .Err(.InvalidQuantity)
+    let mut_big_qty = rev_b.clone()
+    mut_big_qty.id = bid("A1", "X7")
+    mut_big_qty.revision = "X7"
+    mut_big_qty.items[0].quantity = MAX_BOM_QUANTITY + 1
+    assert bom.add_revision(mut_big_qty) is .Err(.InvalidQuantity)
+    let mut_self = rev_b.clone()
+    mut_self.id = bid("A1", "X8")
+    mut_self.revision = "X8"
+    mut_self.items[0].component_id = aid("A1")
+    assert bom.add_revision(mut_self) is .Err(.BomCycle)
+    let mut_empty = rev_b.clone()
+    mut_empty.id = bid("A1", "X9")
+    mut_empty.revision = "X9"
+    mut_empty.items = []
+    assert bom.add_revision(mut_empty) is .Err(.BomItemLimit)
+    let mut_no_date = rev_b.clone()
+    mut_no_date.id = bid("A1", "X10")
+    mut_no_date.revision = "X10"
+    mut_no_date.effective_from = .None
+    assert bom.add_revision(mut_no_date) is .Err(.InvalidBomRevision)
+    let mut_draft_date = rev_c.clone()
+    mut_draft_date.id = bid("A1", "X11")
+    mut_draft_date.revision = "X11"
+    mut_draft_date.effective_from = .Some("2026-01-01T00:00:00Z")
+    assert bom.add_revision(mut_draft_date) is .Err(.InvalidBomRevision)
+    let mut_bad_id = rev_b.clone()
+    mut_bad_id.id = bid("A1", "X12")
+    assert bom.add_revision(mut_bad_id) is .Err(.InvalidBomRevision)
+    let mut_bad_prov = rev_b.clone()
+    mut_bad_prov.id = bid("A1", "X13")
+    mut_bad_prov.revision = "X13"
+    mut_bad_prov.provenance = ""
+    assert bom.add_revision(mut_bad_prov) is .Err(.InvalidMetadata)
+    // Substitute limit is enforced before partial storage.
+    let mut_too_many_sub = rev_b.clone()
+    mut_too_many_sub.id = bid("A1", "X14")
+    mut_too_many_sub.revision = "X14"
+    let subs: Vec<Substitute> = []
+    for i in 0..9 {
+        subs.push(approved_sub("C$i".clone(), "CLS-A",
+            .Some("2026-02-20T00:00:00Z"), .None))
+    }
+    mut_too_many_sub.items[0].substitutes = subs
+    assert bom.add_revision(mut_too_many_sub) is .Err(.SubstituteLimit)
+    assert bom == before_bad
+
+    // BOM cycles across nested assemblies are rejected; revision cap is bounded.
+    let .Ok(cycle_bom) = Bom.new("north") else { assert false; return }
+    let .Ok(()) = cycle_bom.add_revision(BomRevision {
+        id: bid("A1", "A"), tenant: "north", assembly_id: aid("A1"),
+        revision: "A", status: .Approved,
+        effective_from: .Some("2026-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2025-12-20T00:00:00Z"),
+        provenance: "cycle-test",
+        items: [BomItem { position: "P1", component_id: aid("A2"),
+            quantity: 1, compatibility_class: "ASM", substitutes: [] }]
+    }) else { assert false; return }
+    let .Err(cycle_error) = cycle_bom.add_revision(BomRevision {
+        id: bid("A2", "A"), tenant: "north", assembly_id: aid("A2"),
+        revision: "A", status: .Approved,
+        effective_from: .Some("2026-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2025-12-20T00:00:00Z"),
+        provenance: "cycle-test",
+        items: [BomItem { position: "P1", component_id: aid("A1"),
+            quantity: 1, compatibility_class: "ASM", substitutes: [] }]
+    }) else { assert false; return }
+    assert cycle_error == .BomCycle
+    let .Ok(limit_bom) = Bom.new("north") else { assert false; return }
+    for i in 0..MAX_BOM_REVISIONS_PER_ASSEMBLY {
+        let rev_name = "R$i".clone()
+        let .Ok(()) = limit_bom.add_revision(BomRevision {
+            id: bid("LIM", rev_name), tenant: "north",
+            assembly_id: aid("LIM"), revision: rev_name.clone(), status: .Approved,
+            effective_from: .Some("2026-01-01T00:00:00Z"),
+            approved_by: .Some("eng-north"),
+            approved_at: .Some("2025-12-20T00:00:00Z"),
+            provenance: "limit-test",
+            items: [BomItem { position: "P1", component_id: cid("C1"),
+                quantity: 1, compatibility_class: "CLS-A", substitutes: [] }]
+        }) else { assert false; return }
+    }
+    let over_rev = "OVER"
+    let .Err(rev_limit) = limit_bom.add_revision(BomRevision {
+        id: bid("LIM", over_rev), tenant: "north",
+        assembly_id: aid("LIM"), revision: over_rev.clone(), status: .Approved,
+        effective_from: .Some("2026-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2025-12-20T00:00:00Z"),
+        provenance: "limit-test",
+        items: [BomItem { position: "P1", component_id: cid("C1"),
+            quantity: 1, compatibility_class: "CLS-A", substitutes: [] }]
+    }) else { assert false; return }
+    assert rev_limit == .BomRevisionLimit
+}
+
+test "BOM explosion quantities effective revisions and as-maintained history" {
+    let .Ok(bom0) = Bom.new("north") else { assert false; return }
+    let bom = bom0
+    let .Ok(()) = bom.add_revision(BomRevision {
+        id: bid("A1", "A"), tenant: "north", assembly_id: aid("A1"),
+        revision: "A", status: .Approved,
+        effective_from: .Some("2026-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2025-12-20T00:00:00Z"),
+        provenance: "nested-A1",
+        items: [BomItem { position: "P1", component_id: aid("A2"),
+            quantity: 2, compatibility_class: "ASM", substitutes: [] }]
+    }) else { assert false; return }
+    let .Ok(()) = bom.add_revision(BomRevision {
+        id: bid("A2", "A"), tenant: "north", assembly_id: aid("A2"),
+        revision: "A", status: .Approved,
+        effective_from: .Some("2026-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2025-12-20T00:00:00Z"),
+        provenance: "nested-A2",
+        items: [
+            BomItem { position: "P1", component_id: cid("C1"), quantity: 3,
+                compatibility_class: "MOTOR", substitutes: [] },
+            BomItem { position: "P2", component_id: cid("C2"), quantity: 1,
+                compatibility_class: "SEAL", substitutes: [] }
+        ]
+    }) else { assert false; return }
+    let .Ok(Some(flat)) = explode_bom(bom, "north", aid("A1"),
+        "2026-02-01T00:00:00Z", 1) else { assert false; return }
+    assert flat.len() == 1 && flat[0].component_id == aid("A2")
+    assert flat[0].quantity == 2 && flat[0].depth == 0
+    let .Ok(Some(exploded)) = explode_bom(bom, "north", aid("A1"),
+        "2026-02-01T00:00:00Z", 2) else { assert false; return }
+    assert exploded.len() == 2
+    assert exploded[0].component_id == cid("C1") && exploded[0].quantity == 6
+    assert exploded[0].depth == 1 && exploded[0].assembly_id == aid("A2")
+    assert exploded[1].component_id == cid("C2") && exploded[1].quantity == 2
+    let .Ok(Some(rev_a2)) = effective_bom_revision(bom, "north", aid("A2"),
+        "2026-02-01T00:00:00Z") else { assert false; return }
+    let reqs = revision_requirements(rev_a2)
+    assert reqs.len() == 2 && reqs[0].component_id == cid("C1") && reqs[0].quantity == 3
+    assert reqs[1].quantity == 1
+    assert explode_bom(bom, "north", aid("A1"),
+        "2026-02-01T00:00:00Z", 0) is .Err(.InvalidLimits)
+    assert explode_bom(bom, "north", aid("A1"),
+        "2026-02-01T00:00:00Z", MAX_BOM_DEPTH + 1) is .Err(.InvalidLimits)
+    assert explode_bom(bom, "north", aid("GHOST"),
+        "2026-02-01T00:00:00Z", 2) is .Ok(.None)
+    assert explode_bom(bom, "south", aid("A1"),
+        "2026-02-01T00:00:00Z", 2) is .Ok(.None)
+    assert explode_bom(bom, "north", aid("A1"),
+        "bad", 2) is .Err(.InvalidTimestamp)
+    // Quantity overflow through nested assemblies fails closed.
+    let .Ok(()) = bom.add_revision(BomRevision {
+        id: bid("OV1", "A"), tenant: "north", assembly_id: aid("OV1"),
+        revision: "A", status: .Approved,
+        effective_from: .Some("2026-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2025-12-20T00:00:00Z"),
+        provenance: "overflow-test",
+        items: [BomItem { position: "P1", component_id: aid("OV2"),
+            quantity: MAX_BOM_QUANTITY, compatibility_class: "ASM", substitutes: [] }]
+    }) else { assert false; return }
+    let .Ok(()) = bom.add_revision(BomRevision {
+        id: bid("OV2", "A"), tenant: "north", assembly_id: aid("OV2"),
+        revision: "A", status: .Approved,
+        effective_from: .Some("2026-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2025-12-20T00:00:00Z"),
+        provenance: "overflow-test",
+        items: [BomItem { position: "P1", component_id: cid("C1"),
+            quantity: MAX_BOM_QUANTITY, compatibility_class: "MOTOR", substitutes: [] }]
+    }) else { assert false; return }
+    assert explode_bom(bom, "north", aid("OV1"),
+        "2026-02-01T00:00:00Z", 2) is .Err(.QuantityOverflow)
+
+    // As-maintained configurations reconstruct historical and current states.
+    let .Some(north) = fixture("north", "G1") else { assert false; return }
+    let .Ok(Some(feb)) = as_maintained(north.bom, north.ledger,
+        "north", aid("A1"), "2026-02-01T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert feb.revision == "A" && feb.revision_id == "bom:asset:A1@A"
+    assert feb.complete && feb.lines.len() == 2
+    assert feb.lines[0].position == "SLOT-MOTOR"
+    assert feb.lines[0].status == .Matches
+    assert feb.lines[0].installed_component_id == .Some(cid("C1"))
+    assert feb.lines[0].installed_serial == .Some("NTH-SN-001")
+    assert feb.lines[0].installed_lot == .Some("NTH-LOT-1")
+    assert feb.lines[0].location_id == .Some("L1")
+    assert feb.lines[0].installed_at == .Some("2026-01-10T09:00:00Z")
+    assert feb.lines[1].position == "SLOT-SEAL" && feb.lines[1].status == .Matches
+    let .Ok(Some(may)) = as_maintained(north.bom, north.ledger,
+        "north", aid("A1"), "2026-05-01T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert may.revision == "B" && may.complete
+    assert may.lines[0].status == .Matches
+    let .Ok(Some(jul)) = as_maintained(north.bom, north.ledger,
+        "north", aid("A1"), "2026-07-01T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert jul.revision == "B" && jul.complete
+    assert jul.lines[0].status == .Substitute
+    assert jul.lines[0].installed_component_id == .Some(cid("C2"))
+    assert jul.lines[0].installed_serial == .Some("NTH-SN-002")
+    assert jul.lines[0].installed_at == .Some("2026-06-15T14:00:00Z")
+    assert jul.lines[1].status == .Matches
+    // Before any installation the BOM is effective but every serialized slot is Missing.
+    let .Ok(Some(missing)) = as_maintained(north.bom, north.ledger,
+        "north", aid("A1"), "2026-01-05T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert !missing.complete && missing.lines.len() == 2
+    assert missing.lines[0].status == .Missing
+    assert missing.lines[1].status == .Missing
+    // South fixture uses distinct serials and effective revision S.
+    let .Some(south) = fixture("south", "G1") else { assert false; return }
+    let .Ok(Some(south_now)) = as_maintained(south.bom, south.ledger,
+        "south", aid("A1"), "2026-09-01T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert south_now.revision == "S" && south_now.complete
+    assert south_now.lines[0].status == .Substitute
+    assert south_now.lines[0].installed_serial == .Some("STH-SN-102")
+    assert south_now.lines[1].status == .Matches
+    assert south_now.lines[1].installed_serial.is_none()
+    // Unknown / foreign as-maintained queries are absent; bad time fails typed.
+    assert as_maintained(north.bom, north.ledger, "south",
+        aid("A1"), "2026-07-01T00:00:00Z") is .Ok(.None)
+    assert as_maintained(north.bom, north.ledger, "north",
+        aid("GHOST"), "2026-07-01T00:00:00Z") is .Ok(.None)
+    assert as_maintained(north.bom, north.ledger, "north",
+        aid("A1"), "bad") is .Err(.InvalidTimestamp)
+    // Fresh ledger: mismatched non-substitute occupancy is reported Mismatch.
+    let .Ok(mismatch_ledger0) = Ledger.new("north") else { assert false; return }
+    let mismatch_ledger = mismatch_ledger0
+    let .Ok(()) = mismatch_ledger.register_component(comp("north", "C2", "NPM-100",
+        .Some("NTH-SN-002"), .Some("NTH-LOT-1"))) else {
+        assert false
+        return
+    }
+    let .Ok(()) = mismatch_ledger.register_component(comp("north", "C3", "NPS-40",
+        .Some("NTH-SN-003"), .Some("NTH-LOT-2"))) else {
+        assert false
+        return
+    }
+    let .Ok(_) = mismatch_ledger.install_component(install_req("north", "EV-M1", "A1",
+        "SLOT-MOTOR", "C2", "tech-1", "2026-04-01T09:00:00Z", "L1", 0)) else {
+        assert false
+        return
+    }
+    let .Ok(_) = mismatch_ledger.install_component(install_req("north", "EV-M2", "A1",
+        "SLOT-SEAL", "C3", "tech-1", "2026-04-01T09:10:00Z", "L1", 1)) else {
+        assert false
+        return
+    }
+    let .Ok(Some(mismatched)) = as_maintained(north.bom, mismatch_ledger,
+        "north", aid("A1"), "2026-07-01T00:00:00Z") else {
+        assert false
+        return
+    }
+    assert !mismatched.complete
+    assert mismatched.lines[0].status == .Substitute
+    assert mismatched.lines[1].status == .Mismatch
+    // Provenance: swap record and old component history survive in the fixture.
+    let .Some(north_swap) = swap_record(north.ledger, "north", "SWAP-N-1") else {
+        assert false
+        return
+    }
+    assert north_swap.removed_component_id == cid("C1")
+    assert north_swap.evidence == "vibration trace VT-1002"
+    assert north_swap.disposition == .Retain && north_swap.verification == .Passed
+    let .Some(old_history) = component_history(north.ledger, "north", cid("C1")) else {
+        assert false
+        return
+    }
+    assert old_history.len() == 2
+    assert old_history[0].serial == .Some("NTH-SN-001")
+    assert old_history[1].previous_component_id == .Some(cid("C1"))
+    assert component_record(north.ledger, "north", cid("C1")) is .Some
+}
+
+test "edge cap lifecycle collections and BOM item caps fail closed" {
+    // Edge cap: 128 nodes connected by 256 unique symmetric edges; the next fails.
+    let .Ok(edges_graph) = Graph.new("north") else { assert false; return }
+    for i in 0..MAX_NODES {
+        let raw = "N$i".clone()
+        let .Ok(()) = edges_graph.add_node(node_asset("north", raw, "Node $i", .None, .None)) else {
+            assert false
+            return
+        }
+    }
+    for i in 0..MAX_NODES {
+        let next = (i + 1) % MAX_NODES
+        let target = aid("N$next".clone())
+        let .Ok(_) = edges_graph.add_edge(link("north", aid("N$i".clone()), target,
+            .ConnectedTo, "2026-01-01T00:00:00Z")) else {
+            assert false
+            return
+        }
+    }
+    for i in 0..MAX_NODES {
+        let next = (i + 2) % MAX_NODES
+        let target = aid("N$next".clone())
+        let .Ok(_) = edges_graph.add_edge(link("north", aid("N$i".clone()), target,
+            .ConnectedTo, "2026-01-01T00:00:00Z")) else {
+            assert false
+            return
+        }
+    }
+    assert edges_graph.edges.len() == MAX_EDGES
+    let ok_extra = edges_graph.add_edge(link("north", aid("N0"), aid("N3"),
+        .ConnectedTo, "2026-01-01T00:00:00Z"))
+    assert ok_extra is .Err(.EdgeLimit)
+    // Add the 257th valid edge only after dropping below the cap is not possible
+    // without removal; the failed add must preserve all 256 stored edges.
+    assert edges_graph.edges.len() == MAX_EDGES
+
+    // Component cap: 256 registered components, next rejected without mutation.
+    let .Ok(ledger0) = Ledger.new("north") else { assert false; return }
+    let ledger = ledger0
+    for i in 0..MAX_COMPONENTS {
+        let raw = "K$i".clone()
+        let model = "M$i".clone()
+        let .Ok(()) = ledger.register_component(comp("north", raw, model, .None, .None)) else {
+            assert false
+            return
+        }
+    }
+    assert ledger.components.len() == MAX_COMPONENTS
+    let before_components = ledger.clone()
+    let .Err(component_limit) = ledger.register_component(comp("north", "KOVER",
+        "M-OVER", .None, .None)) else {
+        assert false
+        return
+    }
+    assert component_limit == .ComponentLimit
+    assert ledger == before_components
+
+    // Event cap: 512 alternating installs/removes on one slot, next rejected.
+    let .Ok(events_ledger0) = Ledger.new("north") else { assert false; return }
+    let events_ledger = events_ledger0
+    let .Ok(()) = events_ledger.register_component(comp("north", "C1", "NPM-100",
+        .Some("NTH-SN-001"), .Some("NTH-LOT-1"))) else {
+        assert false
+        return
+    }
+    for i in 0..MAX_LIFECYCLE_EVENTS {
+        let event_id = "L$i".clone()
+        if i % 2 == 0 {
+            let install = install_req("north", event_id, "A1", "SLOT-MOTOR", "C1",
+                "tech-1", "2026-01-01T00:00:00Z", "L1", i)
+            let .Ok(_) = events_ledger.install_component(install) else {
+                assert false
+                return
+            }
+        } else {
+            let remove = remove_req("north", event_id, "A1", "SLOT-MOTOR", "C1",
+                "tech-1", "2026-01-01T00:00:00Z", "L1", .Retain, i)
+            let .Ok(_) = events_ledger.remove_component(remove) else {
+                assert false
+                return
+            }
+        }
+    }
+    assert events_ledger.events.len() == MAX_LIFECYCLE_EVENTS
+    assert events_ledger.version == MAX_LIFECYCLE_EVENTS
+    let before_events = events_ledger.clone()
+    let .Err(event_limit) = events_ledger.install_component(install_req("north", "L-OVER",
+        "A1", "SLOT-MOTOR", "C1", "tech-1", "2026-01-02T00:00:00Z", "L1",
+        MAX_LIFECYCLE_EVENTS)) else {
+        assert false
+        return
+    }
+    assert event_limit == .EventLimit
+    assert events_ledger == before_events
+
+    // BOM item cap: one revision may not exceed MAX_BOM_ITEMS lines.
+    let .Ok(bom0) = Bom.new("north") else { assert false; return }
+    let bom = bom0
+    let items: Vec<BomItem> = []
+    for i in 0..(MAX_BOM_ITEMS + 1) {
+        let position = "P$i".clone()
+        items.push(BomItem { position, component_id: cid("C1"), quantity: 1,
+            compatibility_class: "CLS-A", substitutes: [] })
+    }
+    let .Err(item_limit) = bom.add_revision(BomRevision {
+        id: bid("A1", "A"), tenant: "north", assembly_id: aid("A1"),
+        revision: "A", status: .Approved,
+        effective_from: .Some("2026-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2025-12-20T00:00:00Z"),
+        provenance: "item-cap-test", items
+    }) else {
+        assert false
+        return
+    }
+    assert item_limit == .BomItemLimit
+    assert bom.revisions.is_empty()
+}

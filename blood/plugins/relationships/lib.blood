@@ -1,0 +1,3067 @@
+namespace relationships
+
+// Removable asset-relationships plugin. Business rules live here: a typed,
+// tenant-scoped directed graph over assets/components, bounded traversals,
+// replaceable component identity with immutable lifecycle history, and an
+// engineering BOM with effective revisions, approved substitutes and
+// as-maintained views. Pure Blood: no filesystem, database, clock or network.
+// The graph never replaces the existing location/parent hierarchy: Node keeps
+// parent_asset_id and location_id as separate provenance fields, and graph
+// Parent edges are independent records.
+
+pub const MAX_TENANT_LEN: u64 = 64
+pub const MAX_TOKEN_LEN: u64 = 64
+pub const MAX_CANONICAL_LEN: u64 = 128
+pub const MAX_NAME_LEN: u64 = 120
+pub const MAX_TEXT_LEN: u64 = 240
+pub const MAX_NODES: u64 = 128
+pub const MAX_EDGES: u64 = 256
+pub const MAX_DEGREE: u64 = 16
+pub const MAX_TRAVERSAL_DEPTH: u64 = 16
+pub const MAX_TRAVERSAL_NODES: u64 = 128
+pub const MAX_TRAVERSAL_RESULTS: u64 = 128
+pub const MAX_COMPONENTS: u64 = 256
+pub const MAX_LIFECYCLE_EVENTS: u64 = 512
+pub const MAX_SWAPS: u64 = 256
+pub const MAX_BOM_REVISIONS: u64 = 64
+pub const MAX_BOM_REVISIONS_PER_ASSEMBLY: u64 = 16
+pub const MAX_BOM_ITEMS: u64 = 64
+pub const MAX_BOM_SUBSTITUTES: u64 = 8
+pub const MAX_BOM_DEPTH: u64 = 8
+pub const MAX_BOM_EXPLODE_ITEMS: u64 = 256
+pub const MAX_BOM_QUANTITY: u64 = 1_000_000
+pub const MAX_BOM_TOTAL_QUANTITY: u64 = 1_000_000_000
+pub const MAX_DEGREE_LIMIT: u64 = 16
+
+@derive(Copy, Eq)
+pub enum RelationshipError {
+    InvalidTenant,
+    TenantMismatch,
+    InvalidIdentifier,
+    InvalidName,
+    InvalidTimestamp,
+    InvalidMetadata,
+    InvalidLimits,
+    UnknownNode,
+    DuplicateNode,
+    NodeLimit,
+    DuplicateEdge,
+    ConflictingEdge,
+    SelfEdge,
+    CycleDetected,
+    EdgeLimit,
+    DegreeLimit,
+    InvalidEdge,
+    InvalidComponent,
+    DuplicateComponent,
+    ComponentLimit,
+    UnknownComponent,
+    SlotOccupied,
+    SlotEmpty,
+    SlotOccupantMismatch,
+    ComponentAlreadyInstalled,
+    SerialConflict,
+    DuplicateEvent,
+    DuplicateTransaction,
+    VersionConflict,
+    TimestampOutOfOrder,
+    InvalidSwap,
+    VerificationFailed,
+    EventLimit,
+    SwapLimit,
+    InvalidBomRevision,
+    DuplicateBomRevision,
+    BomRevisionLimit,
+    BomItemLimit,
+    InvalidBomItem,
+    DuplicateBomPosition,
+    InvalidQuantity,
+    QuantityOverflow,
+    InvalidSubstitute,
+    DuplicateSubstitute,
+    SubstituteLimit,
+    IncompatibleSubstitute,
+    BomCycle,
+    BomExplosionLimit
+}
+
+pub fn error_code(error: RelationshipError) -> str {
+    match error {
+        .InvalidTenant => "invalid_tenant",
+        .TenantMismatch => "tenant_mismatch",
+        .InvalidIdentifier => "invalid_identifier",
+        .InvalidName => "invalid_name",
+        .InvalidTimestamp => "invalid_timestamp",
+        .InvalidMetadata => "invalid_metadata",
+        .InvalidLimits => "invalid_limits",
+        .UnknownNode => "unknown_node",
+        .DuplicateNode => "duplicate_node",
+        .NodeLimit => "node_limit",
+        .DuplicateEdge => "duplicate_edge",
+        .ConflictingEdge => "conflicting_edge",
+        .SelfEdge => "self_edge",
+        .CycleDetected => "cycle_detected",
+        .EdgeLimit => "edge_limit",
+        .DegreeLimit => "degree_limit",
+        .InvalidEdge => "invalid_edge",
+        .InvalidComponent => "invalid_component",
+        .DuplicateComponent => "duplicate_component",
+        .ComponentLimit => "component_limit",
+        .UnknownComponent => "unknown_component",
+        .SlotOccupied => "slot_occupied",
+        .SlotEmpty => "slot_empty",
+        .SlotOccupantMismatch => "slot_occupant_mismatch",
+        .ComponentAlreadyInstalled => "component_already_installed",
+        .SerialConflict => "serial_conflict",
+        .DuplicateEvent => "duplicate_event",
+        .DuplicateTransaction => "duplicate_transaction",
+        .VersionConflict => "version_conflict",
+        .TimestampOutOfOrder => "timestamp_out_of_order",
+        .InvalidSwap => "invalid_swap",
+        .VerificationFailed => "verification_failed",
+        .EventLimit => "event_limit",
+        .SwapLimit => "swap_limit",
+        .InvalidBomRevision => "invalid_bom_revision",
+        .DuplicateBomRevision => "duplicate_bom_revision",
+        .BomRevisionLimit => "bom_revision_limit",
+        .BomItemLimit => "bom_item_limit",
+        .InvalidBomItem => "invalid_bom_item",
+        .DuplicateBomPosition => "duplicate_bom_position",
+        .InvalidQuantity => "invalid_quantity",
+        .QuantityOverflow => "quantity_overflow",
+        .InvalidSubstitute => "invalid_substitute",
+        .DuplicateSubstitute => "duplicate_substitute",
+        .SubstituteLimit => "substitute_limit",
+        .IncompatibleSubstitute => "incompatible_substitute",
+        .BomCycle => "bom_cycle",
+        .BomExplosionLimit => "bom_explosion_limit"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NodeKind { Asset, Component }
+
+pub fn node_kind_name(kind: NodeKind) -> str {
+    match kind {
+        .Asset => "asset",
+        .Component => "component"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum EdgeKind {
+    Parent,
+    InstalledIn,
+    Feeds,
+    Controls,
+    ConnectedTo,
+    ComponentOf,
+    SpareFor,
+    CompatibleWith
+}
+
+pub fn edge_kind_name(kind: EdgeKind) -> str {
+    match kind {
+        .Parent => "parent",
+        .InstalledIn => "installed_in",
+        .Feeds => "feeds",
+        .Controls => "controls",
+        .ConnectedTo => "connected_to",
+        .ComponentOf => "component_of",
+        .SpareFor => "spare_for",
+        .CompatibleWith => "compatible_with"
+    }
+}
+
+// Symmetric relations are stored once in canonical lexicographic endpoint order.
+pub fn edge_symmetric(kind: EdgeKind) -> bool {
+    kind == .ConnectedTo || kind == .CompatibleWith
+}
+
+// Acyclic relations participate in cycle rejection and dependency traversals.
+// Network (connected_to) and compatibility cycles are valid and excluded.
+pub fn edge_acyclic(kind: EdgeKind) -> bool {
+    !edge_symmetric(kind)
+}
+
+pub fn edge_types_conflict(a: EdgeKind, b: EdgeKind) -> bool {
+    if a == b { return false }
+    match a {
+        .Parent => b == .InstalledIn || b == .ComponentOf,
+        .InstalledIn => b == .Parent,
+        .ComponentOf => b == .Parent,
+        _ => false
+    }
+}
+
+pub fn dependency_kinds() -> Vec<EdgeKind> {
+    [.Parent, .InstalledIn, .Feeds, .Controls, .ComponentOf, .SpareFor]
+}
+
+@derive(Copy, Eq)
+pub enum EventKind { Install, Remove, Replace }
+
+pub fn event_kind_name(kind: EventKind) -> str {
+    match kind {
+        .Install => "install",
+        .Remove => "remove",
+        .Replace => "replace"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Disposition { Retain, Rma, Repair, Quarantine, Scrap }
+
+pub fn disposition_name(value: Disposition) -> str {
+    match value {
+        .Retain => "retain",
+        .Rma => "rma",
+        .Repair => "repair",
+        .Quarantine => "quarantine",
+        .Scrap => "scrap"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Verification { Passed, Pending, Failed }
+
+pub fn verification_name(value: Verification) -> str {
+    match value {
+        .Passed => "passed",
+        .Pending => "pending",
+        .Failed => "failed"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BomStatus { Draft, Approved, Retired }
+
+pub fn bom_status_name(value: BomStatus) -> str {
+    match value {
+        .Draft => "draft",
+        .Approved => "approved",
+        .Retired => "retired"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SubstituteStatus { Pending, Approved, Revoked }
+
+pub fn substitute_status_name(value: SubstituteStatus) -> str {
+    match value {
+        .Pending => "pending",
+        .Approved => "approved",
+        .Revoked => "revoked"
+    }
+}
+
+
+// --- Validation and canonical identifiers -----------------------------------
+
+pub fn text_order(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+        i += 1
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+pub fn sort_texts(values: Vec<str>) -> Vec<str> {
+    let out = values.clone()
+    out.sort_by { a, b => text_order(a, b) }
+    out
+}
+
+pub fn tenant_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_TENANT_LEN { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let lower = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        let punctuation = b == 45 || b == 95
+        if !lower && !digit && !punctuation { return false }
+    }
+    true
+}
+
+pub fn token_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_TOKEN_LEN { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let letter = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+        let digit = b >= 48 && b <= 57
+        let punctuation = b == 95 || b == 45 || b == 46
+        if !letter && !digit && !punctuation { return false }
+    }
+    true
+}
+
+pub fn name_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_NAME_LEN { return false }
+    if value != value.trim() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+pub fn text_valid(value: str, max_len: u64) -> bool {
+    if value.is_empty() || value.len() > max_len { return false }
+    if value.trim().is_empty() || value != value.trim() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+pub fn timestamp_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > 40 { return false }
+    let parsed = try std.time.parse_rfc3339(value)
+    let .Ok(timestamp) = parsed else { return false }
+    std.time.format_rfc3339(timestamp) == value
+}
+
+pub fn canonical_asset_id(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > MAX_CANONICAL_LEN { return .None }
+    let body = if raw.starts_with("asset:") {
+        raw[6..raw.len()]
+    } else if raw.starts_with("component:") || raw.starts_with("bom:") {
+        return .None
+    } else {
+        raw
+    }
+    if !token_valid(body) { return .None }
+    .Some("asset:$body")
+}
+
+pub fn canonical_component_id(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > MAX_CANONICAL_LEN { return .None }
+    let body = if raw.starts_with("component:") {
+        raw[10..raw.len()]
+    } else if raw.starts_with("asset:") || raw.starts_with("bom:") {
+        return .None
+    } else {
+        raw
+    }
+    if !token_valid(body) { return .None }
+    .Some("component:$body")
+}
+
+pub fn canonical_bom_id(assembly_id: str, revision: str) -> Option<str> {
+    let .Some(asset) = canonical_asset_id(assembly_id) else { return .None }
+    if asset != assembly_id { return .None }
+    if !token_valid(revision) { return .None }
+    let value = "bom:$assembly_id@$revision"
+    if value.len() > MAX_CANONICAL_LEN { return .None }
+    .Some(value)
+}
+
+priv fn canonical_node_ref(value: str) -> bool {
+    match canonical_asset_id(value) {
+        .Some(asset) => {
+            if asset == value { return true }
+        },
+        .None => {}
+    }
+    match canonical_component_id(value) {
+        .Some(component) => component == value,
+        .None => false
+    }
+}
+
+pub fn canonical_edge_id(kind: EdgeKind, source: str, target: str) -> str {
+    "edge:${edge_kind_name(kind)}:$source->$target"
+}
+
+priv fn node_id_for_kind(id: str, kind: NodeKind) -> bool {
+    match kind {
+        .Asset => match canonical_asset_id(id) {
+            .Some(value) => value == id,
+            .None => false
+        },
+        .Component => match canonical_component_id(id) {
+            .Some(value) => value == id,
+            .None => false
+        }
+    }
+}
+
+// --- Typed asset/component graph --------------------------------------------
+
+@derive(Eq)
+pub struct Node {
+    pub tenant: str
+    pub id: str
+    pub kind: NodeKind
+    pub name: str
+    // Existing hierarchy fields are preserved separately from graph edges.
+    pub parent_asset_id: Option<str>
+    pub location_id: Option<str>
+    pub provenance: str
+}
+
+@derive(Eq)
+pub struct Edge {
+    pub tenant: str
+    pub source: str
+    pub target: str
+    pub kind: EdgeKind
+    pub effective_from: str
+    pub effective_to: Option<str>
+    pub provenance: str
+    pub created_by: str
+}
+
+@derive(Eq)
+pub struct Graph {
+    pub tenant: str
+    pub nodes: Vec<Node>
+    pub edges: Vec<Edge>
+}
+
+pub fn Graph.new(tenant: str) -> Result<Graph, RelationshipError> {
+    if !tenant_valid(tenant) { return .Err(.InvalidTenant) }
+    .Ok(Graph { tenant: tenant.clone(), nodes: [], edges: [] })
+}
+
+priv fn validate_node(node: Node) -> Result<(), RelationshipError> {
+    if !node_id_for_kind(node.id, node.kind) { return .Err(.InvalidIdentifier) }
+    if !name_valid(node.name) { return .Err(.InvalidName) }
+    if !text_valid(node.provenance, MAX_TEXT_LEN) { return .Err(.InvalidMetadata) }
+    if node.parent_asset_id is .Some(value) {
+        if value == node.id { return .Err(.InvalidIdentifier) }
+        match canonical_asset_id(value) {
+            .Some(asset) => {
+                if asset != value { return .Err(.InvalidIdentifier) }
+            },
+            .None => { return .Err(.InvalidIdentifier) }
+        }
+    }
+    if node.location_id is .Some(value) {
+        if !token_valid(value) { return .Err(.InvalidIdentifier) }
+    }
+    .Ok(())
+}
+
+pub fn make_asset_node(
+    tenant: str,
+    raw_id: str,
+    name: str,
+    parent_asset_id: Option<str>,
+    location_id: Option<str>
+) -> Option<Node> {
+    let .Some(id) = canonical_asset_id(raw_id) else { return .None }
+    let parent: Option<str> = match parent_asset_id {
+        .None => .None,
+        .Some(raw_parent) => {
+            let .Some(value) = canonical_asset_id(raw_parent) else { return .None }
+            .Some(value)
+        }
+    }
+    let location: Option<str> = match location_id {
+        .None => .None,
+        .Some(raw_location) => {
+            if !token_valid(raw_location) { return .None }
+            .Some(raw_location.clone())
+        }
+    }
+    .Some(Node {
+        tenant: tenant.clone(), id, kind: .Asset, name: name.clone(),
+        parent_asset_id: parent, location_id: location,
+        provenance: "existing-hierarchy-record"
+    })
+}
+
+pub fn make_component_node(
+    tenant: str,
+    raw_id: str,
+    name: str,
+    location_id: Option<str>
+) -> Option<Node> {
+    let .Some(id) = canonical_component_id(raw_id) else { return .None }
+    let location: Option<str> = match location_id {
+        .None => .None,
+        .Some(raw_location) => {
+            if !token_valid(raw_location) { return .None }
+            .Some(raw_location.clone())
+        }
+    }
+    .Some(Node {
+        tenant: tenant.clone(), id, kind: .Component, name: name.clone(),
+        parent_asset_id: .None, location_id: location.clone(),
+        provenance: "existing-component-record"
+    })
+}
+
+pub fn make_edge(
+    tenant: str,
+    source: str,
+    target: str,
+    kind: EdgeKind,
+    effective_from: str,
+    effective_to: Option<str>,
+    provenance: str,
+    created_by: str
+) -> Edge {
+    Edge {
+        tenant: tenant.clone(), source: source.clone(), target: target.clone(), kind,
+        effective_from: effective_from.clone(), effective_to: effective_to.clone(),
+        provenance: provenance.clone(), created_by: created_by.clone()
+    }
+}
+
+pub fn node_index(nodes: Vec<Node>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < nodes.len() {
+        if nodes[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn node(graph: Graph, id: str) -> Option<Node> {
+    let .Some(index) = node_index(graph.nodes, id) else { return .None }
+    .Some(graph.nodes[index].clone())
+}
+
+pub fn nodes_sorted(graph: Graph) -> Vec<Node> {
+    let out = graph.nodes.clone()
+    out.sort_by { a, b => text_order(a.id, b.id) }
+    out
+}
+
+pub fn edge_index(graph: Graph, edge_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < graph.edges.len() {
+        let current = graph.edges[i]
+        let current_id = canonical_edge_id(current.kind, current.source, current.target)
+        if current_id == edge_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn edge(graph: Graph, edge_id: str) -> Option<Edge> {
+    let .Some(index) = edge_index(graph, edge_id) else { return .None }
+    .Some(graph.edges[index].clone())
+}
+
+pub fn edges_sorted(graph: Graph) -> Vec<Edge> {
+    let out = graph.edges.clone()
+    out.sort_by { a, b => text_order(
+        canonical_edge_id(a.kind, a.source, a.target),
+        canonical_edge_id(b.kind, b.source, b.target)
+    ) }
+    out
+}
+
+pub fn degree(graph: Graph, id: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < graph.edges.len() {
+        let e = graph.edges[i]
+        if e.source == id || e.target == id { count += 1 }
+        i += 1
+    }
+    count
+}
+
+pub fn edges_from(graph: Graph, id: str) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let i: u64 = 0
+    while i < graph.edges.len() {
+        let e = graph.edges[i]
+        if e.source == id { out.push(e.clone()) }
+        i += 1
+    }
+    out.sort_by { a, b => text_order(
+        canonical_edge_id(a.kind, a.source, a.target),
+        canonical_edge_id(b.kind, b.source, b.target)
+    ) }
+    out
+}
+
+pub fn edges_to(graph: Graph, id: str) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let i: u64 = 0
+    while i < graph.edges.len() {
+        let e = graph.edges[i]
+        if e.target == id { out.push(e.clone()) }
+        i += 1
+    }
+    out.sort_by { a, b => text_order(
+        canonical_edge_id(a.kind, a.source, a.target),
+        canonical_edge_id(b.kind, b.source, b.target)
+    ) }
+    out
+}
+
+pub fn edges_at(graph: Graph, as_of: str) -> Result<Vec<Edge>, RelationshipError> {
+    if !timestamp_valid(as_of) { return .Err(.InvalidTimestamp) }
+    let out: Vec<Edge> = []
+    let i: u64 = 0
+    while i < graph.edges.len() {
+        let e = graph.edges[i].clone()
+        let started = text_order(e.effective_from, as_of) != .Greater
+        let open = match e.effective_to {
+            .None => true,
+            .Some(until) => text_order(as_of, until) == .Less
+        }
+        if started && open { out.push(e) }
+        i += 1
+    }
+    out.sort_by { a, b => text_order(
+        canonical_edge_id(a.kind, a.source, a.target),
+        canonical_edge_id(b.kind, b.source, b.target)
+    ) }
+    .Ok(out)
+}
+
+pub fn edge_exists(graph: Graph, kind: EdgeKind, source: str, target: str) -> bool {
+    let a = source.clone()
+    let b = target.clone()
+    let first = if edge_symmetric(kind) && text_order(a, b) == .Greater { b.clone() } else { a.clone() }
+    let second = if edge_symmetric(kind) && text_order(a, b) == .Greater { a.clone() } else { b.clone() }
+    let id = canonical_edge_id(kind, first, second)
+    edge(graph, id) is .Some
+}
+
+priv fn reachable_acyclic(graph: Graph, start: str, goal: str) -> bool {
+    let seen: Vec<str> = [start.clone()]
+    let queue: Vec<str> = [start.clone()]
+    let head: u64 = 0
+    while head < queue.len() {
+        let current = queue[head].clone()
+        head += 1
+        if current == goal { return true }
+        let i: u64 = 0
+        while i < graph.edges.len() {
+            let e = graph.edges[i]
+            if edge_acyclic(e.kind) && e.source == current && !seen.contains(e.target) {
+                seen.push(e.target.clone())
+                queue.push(e.target.clone())
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+pub fn Graph.add_node(mut graph: Graph, node: Node) -> Result<(), RelationshipError> {
+    if node.tenant != graph.tenant { return .Err(.TenantMismatch) }
+    validate_node(node)?
+    if node_index(graph.nodes, node.id) is .Some(_) { return .Err(.DuplicateNode) }
+    if graph.nodes.len() >= MAX_NODES { return .Err(.NodeLimit) }
+    graph.nodes.push(node.clone())
+    .Ok(())
+}
+
+pub fn Graph.add_edge(mut graph: Graph, edge_in: Edge) -> Result<Edge, RelationshipError> {
+    if edge_in.tenant != graph.tenant { return .Err(.TenantMismatch) }
+    if node_index(graph.nodes, edge_in.source).is_none() ||
+        node_index(graph.nodes, edge_in.target).is_none() {
+        return .Err(.UnknownNode)
+    }
+    if edge_in.source == edge_in.target { return .Err(.SelfEdge) }
+    if !timestamp_valid(edge_in.effective_from) { return .Err(.InvalidTimestamp) }
+    let until_valid = match edge_in.effective_to {
+        .None => true,
+        .Some(until) => timestamp_valid(until) &&
+            text_order(edge_in.effective_from, until) == .Less
+    }
+    if !until_valid { return .Err(.InvalidEdge) }
+    if !text_valid(edge_in.provenance, MAX_TEXT_LEN) { return .Err(.InvalidMetadata) }
+    if !token_valid(edge_in.created_by) { return .Err(.InvalidIdentifier) }
+
+    let mut_source = edge_in.source.clone()
+    let mut_target = edge_in.target.clone()
+    if edge_symmetric(edge_in.kind) && text_order(mut_source, mut_target) == .Greater {
+        let old_source = mut_source.clone()
+        mut_source = mut_target.clone()
+        mut_target = old_source
+    }
+    let proposed = Edge {
+        tenant: graph.tenant.clone(), source: mut_source, target: mut_target,
+        kind: edge_in.kind, effective_from: edge_in.effective_from.clone(),
+        effective_to: edge_in.effective_to.clone(),
+        provenance: edge_in.provenance.clone(), created_by: edge_in.created_by.clone()
+    }
+
+    let i: u64 = 0
+    while i < graph.edges.len() {
+        let existing = graph.edges[i]
+        if existing.source == proposed.source && existing.target == proposed.target {
+            if existing.kind == proposed.kind {
+                if existing == proposed { return .Err(.DuplicateEdge) }
+                return .Err(.ConflictingEdge)
+            }
+            if edge_types_conflict(existing.kind, proposed.kind) {
+                return .Err(.ConflictingEdge)
+            }
+        }
+        i += 1
+    }
+    if graph.edges.len() >= MAX_EDGES { return .Err(.EdgeLimit) }
+    if edge_acyclic(proposed.kind) && reachable_acyclic(graph, proposed.target, proposed.source) {
+        return .Err(.CycleDetected)
+    }
+    if degree(graph, proposed.source) >= MAX_DEGREE ||
+        degree(graph, proposed.target) >= MAX_DEGREE {
+        return .Err(.DegreeLimit)
+    }
+    graph.edges.push(proposed.clone())
+    .Ok(proposed)
+}
+
+
+// --- Bounded deterministic traversal ----------------------------------------
+
+@derive(Copy, Eq)
+pub struct TraversalLimits {
+    pub max_depth: u64
+    pub max_nodes: u64
+    pub max_results: u64
+}
+
+pub fn default_limits() -> TraversalLimits {
+    TraversalLimits { max_depth: 4, max_nodes: 64, max_results: 64 }
+}
+
+pub fn limits_valid(limits: TraversalLimits) -> bool {
+    limits.max_depth >= 1 && limits.max_depth <= MAX_TRAVERSAL_DEPTH &&
+        limits.max_nodes >= 1 && limits.max_nodes <= MAX_TRAVERSAL_NODES &&
+        limits.max_results >= 1 && limits.max_results <= MAX_TRAVERSAL_RESULTS
+}
+
+@derive(Eq)
+pub struct TraversalItem {
+    pub id: str
+    pub depth: u64
+}
+
+@derive(Eq)
+pub struct Traversal {
+    pub start: str
+    pub items: Vec<TraversalItem>
+    pub visited: u64
+    pub truncated: bool
+}
+
+priv fn kind_allowed(allowed: Vec<EdgeKind>, kind: EdgeKind) -> bool {
+    allowed.is_empty() || allowed.contains(kind)
+}
+
+priv fn edge_neighbor(e: Edge, current: str, incoming: bool) -> Option<str> {
+    if edge_symmetric(e.kind) {
+        if e.source == current { return .Some(e.target.clone()) }
+        if e.target == current { return .Some(e.source.clone()) }
+        return .None
+    }
+    if incoming {
+        if e.target == current { return .Some(e.source.clone()) }
+    } else {
+        if e.source == current { return .Some(e.target.clone()) }
+    }
+    .None
+}
+
+priv fn traverse(
+    graph: Graph,
+    start: str,
+    allowed: Vec<EdgeKind>,
+    limits: TraversalLimits,
+    incoming: bool
+) -> Traversal {
+    let seen: Vec<str> = [start.clone()]
+    let frontier: Vec<str> = [start.clone()]
+    let items: Vec<TraversalItem> = []
+    let depth: u64 = 0
+    let truncated = false
+    while !frontier.is_empty() && depth < limits.max_depth && !truncated {
+        let candidates: Vec<str> = []
+        let fi: u64 = 0
+        while fi < frontier.len() {
+            let current = frontier[fi].clone()
+            fi += 1
+            let ei: u64 = 0
+            while ei < graph.edges.len() {
+                let e = graph.edges[ei].clone()
+                ei += 1
+                if !kind_allowed(allowed, e.kind) { continue }
+                let candidate = edge_neighbor(e, current, incoming)
+                if candidate is .Some(next_id) {
+                    if next_id != start && !seen.contains(next_id) &&
+                        !candidates.contains(next_id) {
+                        candidates.push(next_id.clone())
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() { break }
+        candidates.sort_by { a, b => text_order(a, b) }
+        let next_frontier: Vec<str> = []
+        let ci: u64 = 0
+        while ci < candidates.len() {
+            let candidate = candidates[ci].clone()
+            ci += 1
+            if seen.len() >= limits.max_nodes || items.len() >= limits.max_results {
+                truncated = true
+                break
+            }
+            seen.push(candidate.clone())
+            items.push(TraversalItem { id: candidate.clone(), depth: depth + 1 })
+            next_frontier.push(candidate)
+        }
+        if truncated { break }
+        frontier = next_frontier
+        depth += 1
+    }
+    if !truncated && depth >= limits.max_depth {
+        let fi: u64 = 0
+        while fi < frontier.len() && !truncated {
+            let current = frontier[fi].clone()
+            fi += 1
+            let ei: u64 = 0
+            while ei < graph.edges.len() {
+                let e = graph.edges[ei].clone()
+                ei += 1
+                if !kind_allowed(allowed, e.kind) { continue }
+                let candidate = edge_neighbor(e, current, incoming)
+                if candidate is .Some(next_id) {
+                    if next_id != start && !seen.contains(next_id) {
+                        truncated = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    Traversal { start: start.clone(), items, visited: seen.len(), truncated }
+}
+
+pub fn ancestors(
+    graph: Graph,
+    start: str,
+    kinds: Vec<EdgeKind>,
+    limits: TraversalLimits
+) -> Result<Option<Traversal>, RelationshipError> {
+    if !limits_valid(limits) { return .Err(.InvalidLimits) }
+    if node_index(graph.nodes, start) is .None { return .Ok(.None) }
+    .Ok(.Some(traverse(graph, start, kinds, limits, true)))
+}
+
+pub fn descendants(
+    graph: Graph,
+    start: str,
+    kinds: Vec<EdgeKind>,
+    limits: TraversalLimits
+) -> Result<Option<Traversal>, RelationshipError> {
+    if !limits_valid(limits) { return .Err(.InvalidLimits) }
+    if node_index(graph.nodes, start) is .None { return .Ok(.None) }
+    .Ok(.Some(traverse(graph, start, kinds, limits, false)))
+}
+
+// Dependencies follow incoming provider -> dependent relations; impact follows
+// the same relations downstream. Empty kinds use the dependency kind set.
+pub fn dependencies(
+    graph: Graph,
+    start: str,
+    kinds: Vec<EdgeKind>,
+    limits: TraversalLimits
+) -> Result<Option<Traversal>, RelationshipError> {
+    if !limits_valid(limits) { return .Err(.InvalidLimits) }
+    if node_index(graph.nodes, start) is .None { return .Ok(.None) }
+    let allowed = if kinds.is_empty() { dependency_kinds() } else { kinds.clone() }
+    .Ok(.Some(traverse(graph, start, allowed, limits, true)))
+}
+
+pub fn impact(
+    graph: Graph,
+    start: str,
+    kinds: Vec<EdgeKind>,
+    limits: TraversalLimits
+) -> Result<Option<Traversal>, RelationshipError> {
+    if !limits_valid(limits) { return .Err(.InvalidLimits) }
+    if node_index(graph.nodes, start) is .None { return .Ok(.None) }
+    let allowed = if kinds.is_empty() { dependency_kinds() } else { kinds.clone() }
+    .Ok(.Some(traverse(graph, start, allowed, limits, false)))
+}
+
+
+// --- Replaceable component identity and immutable lifecycle history ----------
+
+@derive(Eq)
+pub struct Component {
+    pub tenant: str
+    pub id: str
+    pub model: str
+    pub manufacturer: str
+    pub serial: Option<str>
+    pub lot: Option<str>
+    pub firmware_revision: Option<str>
+    pub hardware_revision: Option<str>
+    pub warranty: Option<str>
+    pub provenance: str
+}
+
+@derive(Eq)
+pub struct LifecycleEvent {
+    pub sequence: u64
+    pub id: str
+    pub tenant: str
+    pub kind: EventKind
+    pub host_asset_id: str
+    pub slot_id: str
+    pub component_id: str
+    pub previous_component_id: Option<str>
+    pub model: str
+    pub serial: Option<str>
+    pub lot: Option<str>
+    pub location_id: str
+    pub actor: str
+    pub timestamp: str
+    pub reason: str
+    pub work_order_id: Option<str>
+    pub condition: Option<str>
+    pub warranty: Option<str>
+    pub provenance: str
+    pub disposition: Option<Disposition>
+    pub evidence: Option<str>
+    pub swap_id: Option<str>
+    pub expected_version: u64
+    pub resulting_version: u64
+}
+
+@derive(Eq)
+pub struct SlotState {
+    pub tenant: str
+    pub host_asset_id: str
+    pub slot_id: str
+    pub component_id: str
+    pub model: str
+    pub serial: Option<str>
+    pub lot: Option<str>
+    pub location_id: str
+    pub installed_at: str
+    pub actor: str
+    pub work_order_id: Option<str>
+    pub provenance: str
+}
+
+@derive(Eq)
+pub struct SwapRecord {
+    pub id: str
+    pub tenant: str
+    pub host_asset_id: str
+    pub slot_id: str
+    pub removed_component_id: str
+    pub installed_component_id: str
+    pub removed_model: str
+    pub installed_model: str
+    pub removed_serial: Option<str>
+    pub installed_serial: Option<str>
+    pub removed_lot: Option<str>
+    pub installed_lot: Option<str>
+    pub location_id: str
+    pub actor: str
+    pub timestamp: str
+    pub reason: str
+    pub work_order_id: Option<str>
+    pub disposition: Disposition
+    pub evidence: str
+    pub verification: Verification
+    pub expected_version: u64
+    pub resulting_version: u64
+    pub provenance: str
+    pub event_sequence: u64
+}
+
+@derive(Eq)
+pub struct Ledger {
+    pub tenant: str
+    pub version: u64
+    pub components: Vec<Component>
+    pub events: Vec<LifecycleEvent>
+    pub swaps: Vec<SwapRecord>
+}
+
+@derive(Eq)
+pub struct InstallRequest {
+    pub tenant: str
+    pub event_id: str
+    pub host_asset_id: str
+    pub slot_id: str
+    pub component_id: str
+    pub actor: str
+    pub timestamp: str
+    pub reason: str
+    pub work_order_id: Option<str>
+    pub location_id: str
+    pub condition: Option<str>
+    pub warranty: Option<str>
+    pub provenance: str
+    pub expected_version: u64
+}
+
+@derive(Eq)
+pub struct RemoveRequest {
+    pub tenant: str
+    pub event_id: str
+    pub host_asset_id: str
+    pub slot_id: str
+    pub expected_component_id: str
+    pub actor: str
+    pub timestamp: str
+    pub reason: str
+    pub work_order_id: Option<str>
+    pub location_id: str
+    pub disposition: Disposition
+    pub evidence: str
+    pub provenance: str
+    pub expected_version: u64
+}
+
+@derive(Eq)
+pub struct SwapRequest {
+    pub tenant: str
+    pub transaction_id: str
+    pub host_asset_id: str
+    pub slot_id: str
+    pub expected_component_id: str
+    pub replacement_component_id: str
+    pub actor: str
+    pub timestamp: str
+    pub reason: str
+    pub work_order_id: Option<str>
+    pub location_id: str
+    pub disposition: Disposition
+    pub evidence: str
+    pub verification: Verification
+    pub provenance: str
+    pub expected_version: u64
+}
+
+pub fn Ledger.new(tenant: str) -> Result<Ledger, RelationshipError> {
+    if !tenant_valid(tenant) { return .Err(.InvalidTenant) }
+    .Ok(Ledger {
+        tenant: tenant.clone(), version: 0, components: [], events: [], swaps: []
+    })
+}
+
+priv fn canonical_asset_exact(value: str) -> bool {
+    match canonical_asset_id(value) {
+        .Some(asset) => asset == value,
+        .None => false
+    }
+}
+
+priv fn canonical_component_exact(value: str) -> bool {
+    match canonical_component_id(value) {
+        .Some(component) => component == value,
+        .None => false
+    }
+}
+
+priv fn optional_token_valid(value: Option<str>) -> bool {
+    match value {
+        .None => true,
+        .Some(text) => token_valid(text)
+    }
+}
+
+priv fn validate_component(component: Component) -> Result<(), RelationshipError> {
+    if !canonical_component_exact(component.id) { return .Err(.InvalidIdentifier) }
+    if !token_valid(component.model) { return .Err(.InvalidComponent) }
+    if !text_valid(component.manufacturer, MAX_NAME_LEN) { return .Err(.InvalidComponent) }
+    if !optional_token_valid(component.serial) ||
+        !optional_token_valid(component.lot) ||
+        !optional_token_valid(component.firmware_revision) ||
+        !optional_token_valid(component.hardware_revision) ||
+        !optional_token_valid(component.warranty) {
+        return .Err(.InvalidComponent)
+    }
+    if !text_valid(component.provenance, MAX_TEXT_LEN) { return .Err(.InvalidMetadata) }
+    .Ok(())
+}
+
+pub fn component_index(components: Vec<Component>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < components.len() {
+        if components[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Ledger.register_component(
+    mut ledger: Ledger,
+    component: Component
+) -> Result<(), RelationshipError> {
+    if component.tenant != ledger.tenant { return .Err(.TenantMismatch) }
+    validate_component(component)?
+    if component_index(ledger.components, component.id) is .Some(_) {
+        return .Err(.DuplicateComponent)
+    }
+    if ledger.components.len() >= MAX_COMPONENTS { return .Err(.ComponentLimit) }
+    if component.serial is .Some(serial) {
+        let i: u64 = 0
+        while i < ledger.components.len() {
+            if ledger.components[i].serial is .Some(existing) {
+                if existing == serial { return .Err(.SerialConflict) }
+            }
+            i += 1
+        }
+    }
+    ledger.components.push(component.clone())
+    .Ok(())
+}
+
+priv struct AuditTrail {
+    actor: str
+    timestamp: str
+    reason: str
+    location_id: str
+    provenance: str
+}
+
+priv fn validate_actor_time(trail: AuditTrail) -> Result<(), RelationshipError> {
+    if !token_valid(trail.actor) || !token_valid(trail.location_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    if !timestamp_valid(trail.timestamp) { return .Err(.InvalidTimestamp) }
+    if !text_valid(trail.reason, MAX_TEXT_LEN) || !text_valid(trail.provenance, MAX_TEXT_LEN) {
+        return .Err(.InvalidMetadata)
+    }
+    .Ok(())
+}
+
+priv fn event_exists(events: Vec<LifecycleEvent>, id: str) -> bool {
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].id == id { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn swap_exists(swaps: Vec<SwapRecord>, id: str) -> bool {
+    let i: u64 = 0
+    while i < swaps.len() {
+        if swaps[i].id == id { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn slot_state_index(states: Vec<SlotState>, host: str, slot: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < states.len() {
+        if states[i].host_asset_id == host && states[i].slot_id == slot {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn slot_state_from_event(event: LifecycleEvent) -> SlotState {
+    SlotState {
+        tenant: event.tenant.clone(),
+        host_asset_id: event.host_asset_id.clone(),
+        slot_id: event.slot_id.clone(),
+        component_id: event.component_id.clone(),
+        model: event.model.clone(),
+        serial: event.serial.clone(),
+        lot: event.lot.clone(),
+        location_id: event.location_id.clone(),
+        installed_at: event.timestamp.clone(),
+        actor: event.actor.clone(),
+        work_order_id: event.work_order_id.clone(),
+        provenance: event.provenance.clone()
+    }
+}
+
+priv fn with_slot_state(states: Vec<SlotState>, state: SlotState) -> Vec<SlotState> {
+    let out: Vec<SlotState> = []
+    let i: u64 = 0
+    while i < states.len() {
+        let current = states[i].clone()
+        if !(current.host_asset_id == state.host_asset_id &&
+            current.slot_id == state.slot_id) {
+            out.push(current)
+        }
+        i += 1
+    }
+    out.push(state.clone())
+    out
+}
+
+priv fn without_slot(states: Vec<SlotState>, host: str, slot: str) -> Vec<SlotState> {
+    let out: Vec<SlotState> = []
+    let i: u64 = 0
+    while i < states.len() {
+        let current = states[i].clone()
+        if !(current.host_asset_id == host && current.slot_id == slot) {
+            out.push(current)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn compare_slot_states(a: SlotState, b: SlotState) -> Ordering {
+    let host = text_order(a.host_asset_id, b.host_asset_id)
+    if host != .Equal { return host }
+    text_order(a.slot_id, b.slot_id)
+}
+
+priv fn replay_events(events: Vec<LifecycleEvent>, as_of: Option<str>) -> Vec<SlotState> {
+    let states: Vec<SlotState> = []
+    let i: u64 = 0
+    while i < events.len() {
+        let event = events[i].clone()
+        i += 1
+        let include = match as_of {
+            .None => true,
+            .Some(cutoff) => text_order(event.timestamp, cutoff) != .Greater
+        }
+        if !include { continue }
+        match event.kind {
+            .Install => {
+                states = with_slot_state(states, slot_state_from_event(event))
+            },
+            .Remove => {
+                states = without_slot(states, event.host_asset_id, event.slot_id)
+            },
+            .Replace => {
+                states = with_slot_state(states, slot_state_from_event(event))
+            }
+        }
+    }
+    states.sort_by { a, b => compare_slot_states(a, b) }
+    states
+}
+
+priv fn last_slot_event_timestamp(
+    events: Vec<LifecycleEvent>,
+    host: str,
+    slot: str
+) -> Option<str> {
+    let found: Option<str> = .None
+    let i: u64 = 0
+    while i < events.len() {
+        let event = events[i]
+        if event.host_asset_id == host && event.slot_id == slot {
+            found = .Some(event.timestamp.clone())
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn serial_option_equal(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => false,
+        .Some(left) => match b {
+            .None => false,
+            .Some(right) => left == right
+        }
+    }
+}
+
+pub fn Ledger.install_component(
+    mut ledger: Ledger,
+    request: InstallRequest
+) -> Result<LifecycleEvent, RelationshipError> {
+    if request.tenant != ledger.tenant { return .Err(.TenantMismatch) }
+    if !token_valid(request.event_id) { return .Err(.InvalidIdentifier) }
+    if !canonical_asset_exact(request.host_asset_id) { return .Err(.InvalidIdentifier) }
+    if !token_valid(request.slot_id) { return .Err(.InvalidIdentifier) }
+    if !canonical_component_exact(request.component_id) { return .Err(.InvalidIdentifier) }
+    validate_actor_time(AuditTrail {
+        actor: request.actor.clone(), timestamp: request.timestamp.clone(),
+        reason: request.reason.clone(), location_id: request.location_id.clone(),
+        provenance: request.provenance.clone()
+    })?
+    if !optional_token_valid(request.work_order_id) ||
+        !optional_token_valid(request.condition) ||
+        !optional_token_valid(request.warranty) {
+        return .Err(.InvalidIdentifier)
+    }
+    let .Some(component_pos) = component_index(ledger.components, request.component_id) else {
+        return .Err(.UnknownComponent)
+    }
+    if event_exists(ledger.events, request.event_id) { return .Err(.DuplicateEvent) }
+    if ledger.events.len() >= MAX_LIFECYCLE_EVENTS { return .Err(.EventLimit) }
+    if request.expected_version != ledger.version { return .Err(.VersionConflict) }
+    let states = replay_events(ledger.events, .None)
+    if slot_state_index(states, request.host_asset_id, request.slot_id) is .Some(_) {
+        return .Err(.SlotOccupied)
+    }
+    let component = ledger.components[component_pos].clone()
+    let i: u64 = 0
+    while i < states.len() {
+        if states[i].component_id == request.component_id {
+            return .Err(.ComponentAlreadyInstalled)
+        }
+        if serial_option_equal(states[i].serial, component.serial) {
+            return .Err(.SerialConflict)
+        }
+        i += 1
+    }
+    if last_slot_event_timestamp(ledger.events, request.host_asset_id, request.slot_id) is .Some(last) {
+        if text_order(request.timestamp, last) == .Less {
+            return .Err(.TimestampOutOfOrder)
+        }
+    }
+    let new_version = ledger.version + 1
+    let warranty: Option<str> = match request.warranty {
+        .Some(value) => .Some(value.clone()),
+        .None => component.warranty.clone()
+    }
+    let event = LifecycleEvent {
+        sequence: ledger.events.len() + 1,
+        id: request.event_id.clone(),
+        tenant: ledger.tenant.clone(),
+        kind: .Install,
+        host_asset_id: request.host_asset_id.clone(),
+        slot_id: request.slot_id.clone(),
+        component_id: component.id.clone(),
+        previous_component_id: .None,
+        model: component.model.clone(),
+        serial: component.serial.clone(),
+        lot: component.lot.clone(),
+        location_id: request.location_id.clone(),
+        actor: request.actor.clone(),
+        timestamp: request.timestamp.clone(),
+        reason: request.reason.clone(),
+        work_order_id: request.work_order_id.clone(),
+        condition: request.condition.clone(),
+        warranty,
+        provenance: request.provenance.clone(),
+        disposition: .None,
+        evidence: .None,
+        swap_id: .None,
+        expected_version: request.expected_version,
+        resulting_version: new_version
+    }
+    ledger.events.push(event.clone())
+    ledger.version = new_version
+    .Ok(event)
+}
+
+pub fn Ledger.remove_component(
+    mut ledger: Ledger,
+    request: RemoveRequest
+) -> Result<LifecycleEvent, RelationshipError> {
+    if request.tenant != ledger.tenant { return .Err(.TenantMismatch) }
+    if !token_valid(request.event_id) { return .Err(.InvalidIdentifier) }
+    if !canonical_asset_exact(request.host_asset_id) { return .Err(.InvalidIdentifier) }
+    if !token_valid(request.slot_id) { return .Err(.InvalidIdentifier) }
+    if !canonical_component_exact(request.expected_component_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    validate_actor_time(AuditTrail {
+        actor: request.actor.clone(), timestamp: request.timestamp.clone(),
+        reason: request.reason.clone(), location_id: request.location_id.clone(),
+        provenance: request.provenance.clone()
+    })?
+    if !optional_token_valid(request.work_order_id) { return .Err(.InvalidIdentifier) }
+    if !text_valid(request.evidence, MAX_TEXT_LEN) { return .Err(.InvalidMetadata) }
+    if event_exists(ledger.events, request.event_id) { return .Err(.DuplicateEvent) }
+    if ledger.events.len() >= MAX_LIFECYCLE_EVENTS { return .Err(.EventLimit) }
+    if request.expected_version != ledger.version { return .Err(.VersionConflict) }
+    let states = replay_events(ledger.events, .None)
+    let .Some(pos) = slot_state_index(states, request.host_asset_id, request.slot_id) else {
+        return .Err(.SlotEmpty)
+    }
+    let occupant = states[pos].clone()
+    if occupant.component_id != request.expected_component_id {
+        return .Err(.SlotOccupantMismatch)
+    }
+    let .Some(component_pos) = component_index(ledger.components, occupant.component_id) else {
+        return .Err(.UnknownComponent)
+    }
+    let component = ledger.components[component_pos].clone()
+    if last_slot_event_timestamp(ledger.events, request.host_asset_id, request.slot_id) is .Some(last) {
+        if text_order(request.timestamp, last) == .Less {
+            return .Err(.TimestampOutOfOrder)
+        }
+    }
+    let new_version = ledger.version + 1
+    let event = LifecycleEvent {
+        sequence: ledger.events.len() + 1,
+        id: request.event_id.clone(),
+        tenant: ledger.tenant.clone(),
+        kind: .Remove,
+        host_asset_id: request.host_asset_id.clone(),
+        slot_id: request.slot_id.clone(),
+        component_id: occupant.component_id.clone(),
+        previous_component_id: .Some(occupant.component_id.clone()),
+        model: component.model.clone(),
+        serial: occupant.serial.clone(),
+        lot: occupant.lot.clone(),
+        location_id: request.location_id.clone(),
+        actor: request.actor.clone(),
+        timestamp: request.timestamp.clone(),
+        reason: request.reason.clone(),
+        work_order_id: request.work_order_id.clone(),
+        condition: .None,
+        warranty: component.warranty.clone(),
+        provenance: request.provenance.clone(),
+        disposition: .Some(request.disposition),
+        evidence: .Some(request.evidence.clone()),
+        swap_id: .None,
+        expected_version: request.expected_version,
+        resulting_version: new_version
+    }
+    ledger.events.push(event.clone())
+    ledger.version = new_version
+    .Ok(event)
+}
+
+pub fn Ledger.replace_component(
+    mut ledger: Ledger,
+    request: SwapRequest
+) -> Result<SwapRecord, RelationshipError> {
+    if request.tenant != ledger.tenant { return .Err(.TenantMismatch) }
+    if !token_valid(request.transaction_id) { return .Err(.InvalidIdentifier) }
+    if !canonical_asset_exact(request.host_asset_id) { return .Err(.InvalidIdentifier) }
+    if !token_valid(request.slot_id) { return .Err(.InvalidIdentifier) }
+    if !canonical_component_exact(request.expected_component_id) ||
+        !canonical_component_exact(request.replacement_component_id) {
+        return .Err(.InvalidIdentifier)
+    }
+    validate_actor_time(AuditTrail {
+        actor: request.actor.clone(), timestamp: request.timestamp.clone(),
+        reason: request.reason.clone(), location_id: request.location_id.clone(),
+        provenance: request.provenance.clone()
+    })?
+    if !optional_token_valid(request.work_order_id) { return .Err(.InvalidIdentifier) }
+    if !text_valid(request.evidence, MAX_TEXT_LEN) { return .Err(.InvalidMetadata) }
+    if request.verification != .Passed { return .Err(.VerificationFailed) }
+    if request.expected_component_id == request.replacement_component_id {
+        return .Err(.InvalidSwap)
+    }
+    if swap_exists(ledger.swaps, request.transaction_id) ||
+        event_exists(ledger.events, request.transaction_id) {
+        return .Err(.DuplicateTransaction)
+    }
+    if ledger.events.len() >= MAX_LIFECYCLE_EVENTS { return .Err(.EventLimit) }
+    if ledger.swaps.len() >= MAX_SWAPS { return .Err(.SwapLimit) }
+    if request.expected_version != ledger.version { return .Err(.VersionConflict) }
+    let .Some(replacement_pos) = component_index(
+        ledger.components, request.replacement_component_id) else {
+        return .Err(.UnknownComponent)
+    }
+    let states = replay_events(ledger.events, .None)
+    let .Some(pos) = slot_state_index(states, request.host_asset_id, request.slot_id) else {
+        return .Err(.SlotEmpty)
+    }
+    let occupant = states[pos].clone()
+    if occupant.component_id != request.expected_component_id {
+        return .Err(.SlotOccupantMismatch)
+    }
+    let replacement = ledger.components[replacement_pos].clone()
+    let i: u64 = 0
+    while i < states.len() {
+        if states[i].component_id == replacement.id {
+            return .Err(.ComponentAlreadyInstalled)
+        }
+        if serial_option_equal(states[i].serial, replacement.serial) {
+            return .Err(.SerialConflict)
+        }
+        i += 1
+    }
+    if last_slot_event_timestamp(ledger.events, request.host_asset_id, request.slot_id) is .Some(last) {
+        if text_order(request.timestamp, last) == .Less {
+            return .Err(.TimestampOutOfOrder)
+        }
+    }
+    let new_version = ledger.version + 1
+    let sequence = ledger.events.len() + 1
+    let event = LifecycleEvent {
+        sequence,
+        id: request.transaction_id.clone(),
+        tenant: ledger.tenant.clone(),
+        kind: .Replace,
+        host_asset_id: request.host_asset_id.clone(),
+        slot_id: request.slot_id.clone(),
+        component_id: replacement.id.clone(),
+        previous_component_id: .Some(occupant.component_id.clone()),
+        model: replacement.model.clone(),
+        serial: replacement.serial.clone(),
+        lot: replacement.lot.clone(),
+        location_id: request.location_id.clone(),
+        actor: request.actor.clone(),
+        timestamp: request.timestamp.clone(),
+        reason: request.reason.clone(),
+        work_order_id: request.work_order_id.clone(),
+        condition: .None,
+        warranty: replacement.warranty.clone(),
+        provenance: request.provenance.clone(),
+        disposition: .Some(request.disposition),
+        evidence: .Some(request.evidence.clone()),
+        swap_id: .Some(request.transaction_id.clone()),
+        expected_version: request.expected_version,
+        resulting_version: new_version
+    }
+    let record = SwapRecord {
+        id: request.transaction_id.clone(),
+        tenant: ledger.tenant.clone(),
+        host_asset_id: request.host_asset_id.clone(),
+        slot_id: request.slot_id.clone(),
+        removed_component_id: occupant.component_id.clone(),
+        installed_component_id: replacement.id.clone(),
+        removed_model: occupant.model.clone(),
+        installed_model: replacement.model.clone(),
+        removed_serial: occupant.serial.clone(),
+        installed_serial: replacement.serial.clone(),
+        removed_lot: occupant.lot.clone(),
+        installed_lot: replacement.lot.clone(),
+        location_id: request.location_id.clone(),
+        actor: request.actor.clone(),
+        timestamp: request.timestamp.clone(),
+        reason: request.reason.clone(),
+        work_order_id: request.work_order_id.clone(),
+        disposition: request.disposition,
+        evidence: request.evidence.clone(),
+        verification: request.verification,
+        expected_version: request.expected_version,
+        resulting_version: new_version,
+        provenance: request.provenance.clone(),
+        event_sequence: sequence
+    }
+    ledger.events.push(event)
+    ledger.swaps.push(record.clone())
+    ledger.version = new_version
+    .Ok(record)
+}
+
+pub fn Ledger.swap_component(
+    mut ledger: Ledger,
+    request: SwapRequest
+) -> Result<SwapRecord, RelationshipError> {
+    ledger.replace_component(request)
+}
+
+// Current and historical views are derived by replaying immutable events.
+pub fn current_installations(ledger: Ledger) -> Vec<SlotState> {
+    replay_events(ledger.events, .None)
+}
+
+pub fn current_installations_for(ledger: Ledger, tenant: str) -> Option<Vec<SlotState>> {
+    if tenant != ledger.tenant { return .None }
+    .Some(replay_events(ledger.events, .None))
+}
+
+pub fn installations_at(
+    ledger: Ledger,
+    tenant: str,
+    as_of: str
+) -> Result<Option<Vec<SlotState>>, RelationshipError> {
+    if tenant != ledger.tenant { return .Ok(.None) }
+    if !timestamp_valid(as_of) { return .Err(.InvalidTimestamp) }
+    .Ok(.Some(replay_events(ledger.events, .Some(as_of.clone()))))
+}
+
+pub fn component_record(ledger: Ledger, tenant: str, component_id: str) -> Option<Component> {
+    if tenant != ledger.tenant { return .None }
+    let .Some(pos) = component_index(ledger.components, component_id) else { return .None }
+    .Some(ledger.components[pos].clone())
+}
+
+pub fn component_history(
+    ledger: Ledger,
+    tenant: str,
+    component_id: str
+) -> Option<Vec<LifecycleEvent>> {
+    if tenant != ledger.tenant { return .None }
+    if component_index(ledger.components, component_id) is .None { return .None }
+    let out: Vec<LifecycleEvent> = []
+    let i: u64 = 0
+    while i < ledger.events.len() {
+        let event = ledger.events[i]
+        let involved = event.component_id == component_id
+        if event.previous_component_id is .Some(previous) {
+            if previous == component_id { involved = true }
+        }
+        if involved { out.push(event.clone()) }
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn slot_history(
+    ledger: Ledger,
+    tenant: str,
+    host_asset_id: str,
+    slot_id: str
+) -> Option<Vec<LifecycleEvent>> {
+    if tenant != ledger.tenant { return .None }
+    let out: Vec<LifecycleEvent> = []
+    let i: u64 = 0
+    while i < ledger.events.len() {
+        let event = ledger.events[i]
+        if event.host_asset_id == host_asset_id && event.slot_id == slot_id {
+            out.push(event.clone())
+        }
+        i += 1
+    }
+    if out.is_empty() { return .None }
+    .Some(out)
+}
+
+pub fn lifecycle_history(ledger: Ledger, tenant: str) -> Option<Vec<LifecycleEvent>> {
+    if tenant != ledger.tenant { return .None }
+    .Some(ledger.events.clone())
+}
+
+pub fn slot_occupant(
+    ledger: Ledger,
+    tenant: str,
+    host_asset_id: str,
+    slot_id: str
+) -> Option<SlotState> {
+    if tenant != ledger.tenant { return .None }
+    let states = replay_events(ledger.events, .None)
+    let .Some(pos) = slot_state_index(states, host_asset_id, slot_id) else { return .None }
+    .Some(states[pos].clone())
+}
+
+@derive(Eq)
+pub struct SlotSelector {
+    pub tenant: str
+    pub host_asset_id: str
+    pub slot_id: str
+}
+
+pub fn slot_occupant_at(
+    ledger: Ledger,
+    selector: SlotSelector,
+    as_of: str
+) -> Result<Option<SlotState>, RelationshipError> {
+    if selector.tenant != ledger.tenant { return .Ok(.None) }
+    if !timestamp_valid(as_of) { return .Err(.InvalidTimestamp) }
+    let states = replay_events(ledger.events, .Some(as_of.clone()))
+    let .Some(pos) = slot_state_index(states, selector.host_asset_id, selector.slot_id) else {
+        return .Ok(.None)
+    }
+    .Ok(.Some(states[pos].clone()))
+}
+
+pub fn swap_record(ledger: Ledger, tenant: str, transaction_id: str) -> Option<SwapRecord> {
+    if tenant != ledger.tenant { return .None }
+    let i: u64 = 0
+    while i < ledger.swaps.len() {
+        if ledger.swaps[i].id == transaction_id {
+            return .Some(ledger.swaps[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+
+// --- Engineering BOM, effective revisions and as-maintained history ----------
+
+@derive(Eq)
+pub struct Substitute {
+    pub component_id: str
+    pub compatibility_class: str
+    pub status: SubstituteStatus
+    pub approved_by: Option<str>
+    pub approved_at: Option<str>
+    pub expires_at: Option<str>
+    pub evidence: str
+    pub provenance: str
+}
+
+@derive(Eq)
+pub struct BomItem {
+    pub position: str
+    pub component_id: str
+    pub quantity: u64
+    pub compatibility_class: str
+    pub substitutes: Vec<Substitute>
+}
+
+@derive(Eq)
+pub struct BomRevision {
+    pub id: str
+    pub tenant: str
+    pub assembly_id: str
+    pub revision: str
+    pub status: BomStatus
+    pub effective_from: Option<str>
+    pub approved_by: Option<str>
+    pub approved_at: Option<str>
+    pub provenance: str
+    pub items: Vec<BomItem>
+}
+
+@derive(Eq)
+pub struct Bom {
+    pub tenant: str
+    pub revisions: Vec<BomRevision>
+}
+
+@derive(Eq)
+pub struct BomRequirement {
+    pub assembly_id: str
+    pub component_id: str
+    pub position: str
+    pub quantity: u64
+    pub depth: u64
+}
+
+@derive(Copy, Eq)
+pub enum MaintenanceStatus { Matches, Substitute, Missing, Mismatch }
+
+pub fn maintenance_status_name(value: MaintenanceStatus) -> str {
+    match value {
+        .Matches => "matches",
+        .Substitute => "substitute",
+        .Missing => "missing",
+        .Mismatch => "mismatch"
+    }
+}
+
+@derive(Eq)
+pub struct AsMaintainedLine {
+    pub position: str
+    pub required_component_id: str
+    pub required_quantity: u64
+    pub required_compatibility_class: str
+    pub installed_component_id: Option<str>
+    pub installed_serial: Option<str>
+    pub installed_lot: Option<str>
+    pub location_id: Option<str>
+    pub installed_at: Option<str>
+    pub status: MaintenanceStatus
+}
+
+@derive(Eq)
+pub struct AsMaintained {
+    pub tenant: str
+    pub assembly_id: str
+    pub as_of: str
+    pub revision: str
+    pub revision_id: str
+    pub lines: Vec<AsMaintainedLine>
+    pub complete: bool
+}
+
+@derive(Eq)
+priv struct BomEdge {
+    from: str
+    to: str
+}
+
+@derive(Eq)
+priv struct ExplodeTask {
+    assembly_id: str
+    multiplier: u64
+    depth: u64
+}
+
+pub fn Bom.new(tenant: str) -> Result<Bom, RelationshipError> {
+    if !tenant_valid(tenant) { return .Err(.InvalidTenant) }
+    .Ok(Bom { tenant: tenant.clone(), revisions: [] })
+}
+
+priv fn validate_substitute(
+    substitute: Substitute,
+    item_component_id: str,
+    item_class: str
+) -> Result<(), RelationshipError> {
+    if !canonical_node_ref(substitute.component_id) { return .Err(.InvalidSubstitute) }
+    if substitute.component_id == item_component_id { return .Err(.InvalidSubstitute) }
+    if !token_valid(substitute.compatibility_class) { return .Err(.InvalidSubstitute) }
+    if substitute.compatibility_class != item_class { return .Err(.IncompatibleSubstitute) }
+    if !optional_token_valid(substitute.approved_by) { return .Err(.InvalidSubstitute) }
+    let approved_at_ok = match substitute.approved_at {
+        .None => true,
+        .Some(value) => timestamp_valid(value)
+    }
+    if !approved_at_ok { return .Err(.InvalidSubstitute) }
+    let expires_ok = match substitute.expires_at {
+        .None => true,
+        .Some(value) => timestamp_valid(value)
+    }
+    if !expires_ok { return .Err(.InvalidSubstitute) }
+    if substitute.status == .Approved {
+        if substitute.approved_by.is_none() || substitute.approved_at.is_none() {
+            return .Err(.InvalidSubstitute)
+        }
+        if substitute.expires_at is .Some(expires) && substitute.approved_at is .Some(at) {
+            if text_order(at, expires) != .Less { return .Err(.InvalidSubstitute) }
+        }
+    }
+    if !text_valid(substitute.evidence, MAX_TEXT_LEN) ||
+        !text_valid(substitute.provenance, MAX_TEXT_LEN) {
+        return .Err(.InvalidMetadata)
+    }
+    .Ok(())
+}
+
+priv fn validate_bom_item(item: BomItem, assembly_id: str) -> Result<(), RelationshipError> {
+    if !token_valid(item.position) { return .Err(.InvalidBomItem) }
+    if !canonical_node_ref(item.component_id) { return .Err(.InvalidBomItem) }
+    if item.component_id == assembly_id { return .Err(.BomCycle) }
+    if item.quantity == 0 || item.quantity > MAX_BOM_QUANTITY {
+        return .Err(.InvalidQuantity)
+    }
+    if !token_valid(item.compatibility_class) { return .Err(.InvalidBomItem) }
+    if item.substitutes.len() > MAX_BOM_SUBSTITUTES { return .Err(.SubstituteLimit) }
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < item.substitutes.len() {
+        let substitute = item.substitutes[i].clone()
+        validate_substitute(substitute, item.component_id, item.compatibility_class)?
+        if seen.contains(substitute.component_id) { return .Err(.DuplicateSubstitute) }
+        seen.push(substitute.component_id.clone())
+        i += 1
+    }
+    .Ok(())
+}
+
+priv fn validate_bom_revision(revision: BomRevision) -> Result<(), RelationshipError> {
+    let .Some(expected_id) = canonical_bom_id(revision.assembly_id, revision.revision) else {
+        return .Err(.InvalidIdentifier)
+    }
+    if expected_id != revision.id { return .Err(.InvalidBomRevision) }
+    if !text_valid(revision.provenance, MAX_TEXT_LEN) { return .Err(.InvalidMetadata) }
+    match revision.status {
+        .Draft => {
+            if revision.effective_from.is_some() || revision.approved_by.is_some() ||
+                revision.approved_at.is_some() {
+                return .Err(.InvalidBomRevision)
+            }
+        },
+        .Approved => {
+            if revision.effective_from.is_none() || revision.approved_by.is_none() ||
+                revision.approved_at.is_none() {
+                return .Err(.InvalidBomRevision)
+            }
+        },
+        .Retired => {
+            if revision.effective_from.is_none() || revision.approved_by.is_none() ||
+                revision.approved_at.is_none() {
+                return .Err(.InvalidBomRevision)
+            }
+        }
+    }
+    if revision.effective_from is .Some(from) {
+        if !timestamp_valid(from) { return .Err(.InvalidBomRevision) }
+    }
+    if revision.approved_by is .Some(by) {
+        if !token_valid(by) { return .Err(.InvalidBomRevision) }
+    }
+    if revision.approved_at is .Some(at) {
+        if !timestamp_valid(at) { return .Err(.InvalidBomRevision) }
+    }
+    if revision.status != .Draft {
+        if revision.effective_from is .Some(from) && revision.approved_at is .Some(at) {
+            if text_order(at, from) == .Greater { return .Err(.InvalidBomRevision) }
+        }
+    }
+    if revision.items.is_empty() || revision.items.len() > MAX_BOM_ITEMS {
+        return .Err(.BomItemLimit)
+    }
+    let positions: Vec<str> = []
+    let assembly_id = revision.assembly_id.clone()
+    let i: u64 = 0
+    while i < revision.items.len() {
+        let item = revision.items[i].clone()
+        validate_bom_item(item, assembly_id)?
+        if positions.contains(item.position) { return .Err(.DuplicateBomPosition) }
+        positions.push(item.position.clone())
+        i += 1
+    }
+    .Ok(())
+}
+
+priv fn bom_reachable(edges: Vec<BomEdge>, start: str, goal: str) -> bool {
+    let seen: Vec<str> = [start.clone()]
+    let queue: Vec<str> = [start.clone()]
+    let head: u64 = 0
+    while head < queue.len() {
+        let current = queue[head].clone()
+        head += 1
+        if current == goal { return true }
+        let i: u64 = 0
+        while i < edges.len() {
+            let e = edges[i]
+            if e.from == current && !seen.contains(e.to) {
+                seen.push(e.to.clone())
+                queue.push(e.to.clone())
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn bom_edges_with(bom: Bom, revision: BomRevision) -> Vec<BomEdge> {
+    let edges: Vec<BomEdge> = []
+    let r: u64 = 0
+    while r < bom.revisions.len() {
+        let existing = bom.revisions[r]
+        let i: u64 = 0
+        while i < existing.items.len() {
+            edges.push(BomEdge {
+                from: existing.assembly_id.clone(),
+                to: existing.items[i].component_id.clone()
+            })
+            i += 1
+        }
+        r += 1
+    }
+    let j: u64 = 0
+    while j < revision.items.len() {
+        edges.push(BomEdge {
+            from: revision.assembly_id.clone(),
+            to: revision.items[j].component_id.clone()
+        })
+        j += 1
+    }
+    edges
+}
+
+priv fn bom_has_cycle(edges: Vec<BomEdge>) -> bool {
+    let i: u64 = 0
+    while i < edges.len() {
+        let e = edges[i]
+        if e.from == e.to { return true }
+        if bom_reachable(edges, e.to, e.from) { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn Bom.add_revision(
+    mut bom: Bom,
+    revision: BomRevision
+) -> Result<(), RelationshipError> {
+    if revision.tenant != bom.tenant { return .Err(.TenantMismatch) }
+    validate_bom_revision(revision)?
+    let existing: Vec<str> = []
+    let per_assembly: u64 = 0
+    let i: u64 = 0
+    while i < bom.revisions.len() {
+        let current = bom.revisions[i]
+        existing.push(current.id.clone())
+        if current.assembly_id == revision.assembly_id { per_assembly += 1 }
+        i += 1
+    }
+    if existing.contains(revision.id) { return .Err(.DuplicateBomRevision) }
+    if bom.revisions.len() >= MAX_BOM_REVISIONS ||
+        per_assembly >= MAX_BOM_REVISIONS_PER_ASSEMBLY {
+        return .Err(.BomRevisionLimit)
+    }
+    let edges = bom_edges_with(bom, revision)
+    if bom_has_cycle(edges) { return .Err(.BomCycle) }
+    bom.revisions.push(revision.clone())
+    .Ok(())
+}
+
+pub fn bom_revision(
+    bom: Bom,
+    tenant: str,
+    assembly_id: str,
+    revision: str
+) -> Option<BomRevision> {
+    if tenant != bom.tenant { return .None }
+    let .Some(id) = canonical_bom_id(assembly_id, revision) else { return .None }
+    let i: u64 = 0
+    while i < bom.revisions.len() {
+        if bom.revisions[i].id == id { return .Some(bom.revisions[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+priv fn compare_option_text(a: Option<str>, b: Option<str>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => .Equal,
+            .Some(_) => .Less
+        },
+        .Some(left) => match b {
+            .None => .Greater,
+            .Some(right) => text_order(left, right)
+        }
+    }
+}
+
+pub fn compare_bom_revisions(a: BomRevision, b: BomRevision) -> Ordering {
+    let date = compare_option_text(a.effective_from, b.effective_from)
+    if date != .Equal { return date }
+    text_order(a.revision, b.revision)
+}
+
+pub fn bom_history(bom: Bom, tenant: str, assembly_id: str) -> Option<Vec<BomRevision>> {
+    if tenant != bom.tenant { return .None }
+    let out: Vec<BomRevision> = []
+    let i: u64 = 0
+    while i < bom.revisions.len() {
+        let revision = bom.revisions[i]
+        if revision.assembly_id == assembly_id { out.push(revision.clone()) }
+        i += 1
+    }
+    if out.is_empty() { return .None }
+    out.sort_by { a, b => compare_bom_revisions(a, b) }
+    .Some(out)
+}
+
+// Effective revision is the latest approved revision with effective_from <= as_of.
+// Draft, pending, retired and future revisions are excluded.
+pub fn effective_bom_revision(
+    bom: Bom,
+    tenant: str,
+    assembly_id: str,
+    as_of: str
+) -> Result<Option<BomRevision>, RelationshipError> {
+    if tenant != bom.tenant { return .Ok(.None) }
+    if !timestamp_valid(as_of) { return .Err(.InvalidTimestamp) }
+    let chosen: Option<BomRevision> = .None
+    let i: u64 = 0
+    while i < bom.revisions.len() {
+        let revision = bom.revisions[i].clone()
+        i += 1
+        if revision.assembly_id != assembly_id || revision.status != .Approved { continue }
+        if revision.effective_from is .Some(from) {
+            if text_order(from, as_of) == .Greater { continue }
+        }
+        let take = match chosen {
+            .None => true,
+            .Some(current) => match current.effective_from {
+                .None => true,
+                .Some(current_from) => match revision.effective_from {
+                    .None => false,
+                    .Some(from) => {
+                        let order = text_order(from, current_from)
+                        if order == .Greater {
+                            true
+                        } else if order == .Less {
+                            false
+                        } else {
+                            text_order(revision.revision, current.revision) == .Greater
+                        }
+                    }
+                }
+            }
+        }
+        if take { chosen = .Some(revision) }
+    }
+    .Ok(chosen)
+}
+
+pub fn substitute_is_approved(substitute: Substitute, as_of: str) -> bool {
+    if substitute.status != .Approved { return false }
+    if !token_valid(substitute.compatibility_class) { return false }
+    let .Some(at) = substitute.approved_at else { return false }
+    if substitute.approved_by.is_none() { return false }
+    if text_order(at, as_of) == .Greater { return false }
+    if substitute.expires_at is .Some(expires) {
+        if text_order(as_of, expires) != .Less { return false }
+    }
+    true
+}
+
+pub fn approved_substitutes(item: BomItem, as_of: str) -> Vec<Substitute> {
+    let out: Vec<Substitute> = []
+    let i: u64 = 0
+    while i < item.substitutes.len() {
+        let substitute = item.substitutes[i].clone()
+        if substitute.compatibility_class == item.compatibility_class &&
+            substitute_is_approved(substitute, as_of) {
+            out.push(substitute)
+        }
+        i += 1
+    }
+    out.sort_by { a, b => text_order(a.component_id, b.component_id) }
+    out
+}
+
+pub fn is_approved_substitute(item: BomItem, component_id: str, as_of: str) -> bool {
+    let i: u64 = 0
+    while i < item.substitutes.len() {
+        let substitute = item.substitutes[i].clone()
+        if substitute.component_id == component_id &&
+            substitute.compatibility_class == item.compatibility_class &&
+            substitute_is_approved(substitute, as_of) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn bom_compatible(graph: Graph, tenant: str, primary: str, substitute: str) -> bool {
+    if tenant != graph.tenant { return false }
+    edge_exists(graph, .CompatibleWith, primary, substitute)
+}
+
+pub fn compare_requirements(a: BomRequirement, b: BomRequirement) -> Ordering {
+    let component = text_order(a.component_id, b.component_id)
+    if component != .Equal { return component }
+    let assembly = text_order(a.assembly_id, b.assembly_id)
+    if assembly != .Equal { return assembly }
+    text_order(a.position, b.position)
+}
+
+pub fn revision_requirements(revision: BomRevision) -> Vec<BomRequirement> {
+    let out: Vec<BomRequirement> = []
+    let i: u64 = 0
+    while i < revision.items.len() {
+        let item = revision.items[i]
+        out.push(BomRequirement {
+            assembly_id: revision.assembly_id.clone(),
+            component_id: item.component_id.clone(),
+            position: item.position.clone(),
+            quantity: item.quantity,
+            depth: 0
+        })
+        i += 1
+    }
+    out.sort_by { a, b => compare_requirements(a, b) }
+    out
+}
+
+// Expand the effective BOM up to max_depth levels. Quantities multiply through
+// nested assemblies and overflow or item-count limits fail closed.
+pub fn explode_bom(
+    bom: Bom,
+    tenant: str,
+    assembly_id: str,
+    as_of: str,
+    max_depth: u64
+) -> Result<Option<Vec<BomRequirement>>, RelationshipError> {
+    if max_depth < 1 || max_depth > MAX_BOM_DEPTH { return .Err(.InvalidLimits) }
+    if !timestamp_valid(as_of) { return .Err(.InvalidTimestamp) }
+    if tenant != bom.tenant { return .Ok(.None) }
+    let root = effective_bom_revision(bom, tenant, assembly_id, as_of)?
+    let .Some(root_revision) = root else { return .Ok(.None) }
+    let queue: Vec<ExplodeTask> = [ExplodeTask {
+        assembly_id: assembly_id.clone(), multiplier: 1, depth: 0
+    }]
+    let out: Vec<BomRequirement> = []
+    let head: u64 = 0
+    let processed: u64 = 0
+    while head < queue.len() {
+        let task = queue[head].clone()
+        head += 1
+        let revision = effective_bom_revision(bom, tenant, task.assembly_id, as_of)?
+        let .Some(current) = revision else { continue }
+        let i: u64 = 0
+        while i < current.items.len() {
+            processed += 1
+            if processed > MAX_BOM_EXPLODE_ITEMS { return .Err(.BomExplosionLimit) }
+            let item = current.items[i]
+            if task.multiplier > MAX_BOM_TOTAL_QUANTITY / item.quantity {
+                return .Err(.QuantityOverflow)
+            }
+            let total = task.multiplier * item.quantity
+            if total > MAX_BOM_TOTAL_QUANTITY { return .Err(.QuantityOverflow) }
+            let child_revision = effective_bom_revision(
+                bom, tenant, item.component_id, as_of)?
+            let expand = task.depth + 1 < max_depth && child_revision is .Some(_)
+            if expand {
+                queue.push(ExplodeTask {
+                    assembly_id: item.component_id.clone(),
+                    multiplier: total, depth: task.depth + 1
+                })
+            } else {
+                out.push(BomRequirement {
+                    assembly_id: task.assembly_id.clone(),
+                    component_id: item.component_id.clone(),
+                    position: item.position.clone(),
+                    quantity: total,
+                    depth: task.depth
+                })
+            }
+            i += 1
+        }
+    }
+    out.sort_by { a, b => compare_requirements(a, b) }
+    .Ok(.Some(out))
+}
+
+pub fn as_maintained(
+    bom: Bom,
+    ledger: Ledger,
+    tenant: str,
+    assembly_id: str,
+    as_of: str
+) -> Result<Option<AsMaintained>, RelationshipError> {
+    if tenant != bom.tenant || tenant != ledger.tenant { return .Ok(.None) }
+    if !timestamp_valid(as_of) { return .Err(.InvalidTimestamp) }
+    let revision_result = effective_bom_revision(bom, tenant, assembly_id, as_of)?
+    let .Some(revision) = revision_result else { return .Ok(.None) }
+    let installations_result = installations_at(ledger, tenant, as_of)?
+    let .Some(installations) = installations_result else { return .Ok(.None) }
+    let items = revision.items.clone()
+    items.sort_by { a, b => text_order(a.position, b.position) }
+    let lines: Vec<AsMaintainedLine> = []
+    let complete = true
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        i += 1
+        let found: Option<SlotState> = .None
+        let s: u64 = 0
+        while s < installations.len() {
+            let state = installations[s]
+            if state.host_asset_id == assembly_id && state.slot_id == item.position {
+                found = .Some(state.clone())
+                break
+            }
+            s += 1
+        }
+        match found {
+            .None => {
+                complete = false
+                lines.push(AsMaintainedLine {
+                    position: item.position.clone(),
+                    required_component_id: item.component_id.clone(),
+                    required_quantity: item.quantity,
+                    required_compatibility_class: item.compatibility_class.clone(),
+                    installed_component_id: .None,
+                    installed_serial: .None,
+                    installed_lot: .None,
+                    location_id: .None,
+                    installed_at: .None,
+                    status: .Missing
+                })
+            },
+            .Some(state) => {
+                let status: MaintenanceStatus = if state.component_id == item.component_id {
+                    .Matches
+                } else if is_approved_substitute(item, state.component_id, as_of) {
+                    .Substitute
+                } else {
+                    .Mismatch
+                }
+                if status == .Mismatch { complete = false }
+                lines.push(AsMaintainedLine {
+                    position: item.position.clone(),
+                    required_component_id: item.component_id.clone(),
+                    required_quantity: item.quantity,
+                    required_compatibility_class: item.compatibility_class.clone(),
+                    installed_component_id: .Some(state.component_id.clone()),
+                    installed_serial: state.serial.clone(),
+                    installed_lot: state.lot.clone(),
+                    location_id: .Some(state.location_id.clone()),
+                    installed_at: .Some(state.installed_at.clone()),
+                    status
+                })
+            }
+        }
+    }
+    .Ok(.Some(AsMaintained {
+        tenant: tenant.clone(),
+        assembly_id: assembly_id.clone(),
+        as_of: as_of.clone(),
+        revision: revision.revision.clone(),
+        revision_id: revision.id.clone(),
+        lines,
+        complete
+    }))
+}
+
+
+// --- Integrated impact and topology queries ---------------------------------
+
+@derive(Eq)
+pub struct ImpactReport {
+    pub start: str
+    pub as_of: str
+    pub impacted: Traversal
+    pub affected_slots: Vec<SlotState>
+    pub impacted_components: Vec<str>
+}
+
+pub fn impact_query(
+    graph: Graph,
+    ledger: Ledger,
+    tenant: str,
+    start: str,
+    as_of: str,
+    limits: TraversalLimits
+) -> Result<Option<ImpactReport>, RelationshipError> {
+    if graph.tenant != tenant || ledger.tenant != tenant { return .Ok(.None) }
+    if !limits_valid(limits) { return .Err(.InvalidLimits) }
+    if !timestamp_valid(as_of) { return .Err(.InvalidTimestamp) }
+    let traversal_result = impact(
+        graph, start, [], limits)?
+    let .Some(traversal) = traversal_result else { return .Ok(.None) }
+    let affected_nodes: Vec<str> = [start.clone()]
+    let i: u64 = 0
+    while i < traversal.items.len() {
+        affected_nodes.push(traversal.items[i].id.clone())
+        i += 1
+    }
+    let installation_result = installations_at(ledger, tenant, as_of)?
+    let .Some(installations) = installation_result else { return .Ok(.None) }
+    let slots: Vec<SlotState> = []
+    let components: Vec<str> = []
+    let j: u64 = 0
+    while j < installations.len() {
+        let state = installations[j].clone()
+        j += 1
+        let on_node = affected_nodes.contains(state.host_asset_id.clone())
+        let is_start_component = state.component_id == start
+        if on_node || is_start_component {
+            if !components.contains(state.component_id) {
+                components.push(state.component_id.clone())
+            }
+            slots.push(state)
+        }
+    }
+    .Ok(.Some(ImpactReport {
+        start: start.clone(),
+        as_of: as_of.clone(),
+        impacted: traversal,
+        affected_slots: slots,
+        impacted_components: sort_texts(components)
+    }))
+}
+
+@derive(Eq)
+pub struct TopologyView {
+    pub tenant: str
+    pub as_of: str
+    pub nodes: Vec<Node>
+    pub edges: Vec<Edge>
+    pub installations: Vec<SlotState>
+    pub truncated: bool
+}
+
+pub fn topology_query(
+    graph: Graph,
+    ledger: Ledger,
+    tenant: str,
+    as_of: str,
+    limits: TraversalLimits
+) -> Result<Option<TopologyView>, RelationshipError> {
+    if graph.tenant != tenant || ledger.tenant != tenant { return .Ok(.None) }
+    if !limits_valid(limits) { return .Err(.InvalidLimits) }
+    if !timestamp_valid(as_of) { return .Err(.InvalidTimestamp) }
+    let all_nodes = nodes_sorted(graph)
+    let all_edges = edges_at(graph, as_of)?
+    let installation_result = installations_at(ledger, tenant, as_of)?
+    let .Some(all_installations) = installation_result else { return .Ok(.None) }
+    let truncated = all_nodes.len() > limits.max_nodes ||
+        all_edges.len() > limits.max_results ||
+        all_installations.len() > limits.max_results
+    let nodes: Vec<Node> = []
+    let i: u64 = 0
+    while i < all_nodes.len() && i < limits.max_nodes {
+        nodes.push(all_nodes[i].clone())
+        i += 1
+    }
+    let edges: Vec<Edge> = []
+    let j: u64 = 0
+    while j < all_edges.len() && j < limits.max_results {
+        edges.push(all_edges[j].clone())
+        j += 1
+    }
+    let installations: Vec<SlotState> = []
+    let k: u64 = 0
+    while k < all_installations.len() && k < limits.max_results {
+        installations.push(all_installations[k].clone())
+        k += 1
+    }
+    .Ok(.Some(TopologyView {
+        tenant: tenant.clone(),
+        as_of: as_of.clone(),
+        nodes, edges, installations, truncated
+    }))
+}
+
+
+// --- Synthetic fixture and trusted read binding -----------------------------
+
+@derive(Eq)
+pub struct FixtureModel {
+    pub graph: Graph
+    pub ledger: Ledger
+    pub bom: Bom
+}
+
+priv fn fixture_asset(
+    tenant: str,
+    id: str,
+    name: str,
+    parent: Option<str>,
+    location: Option<str>
+) -> Node {
+    Node {
+        tenant: tenant.clone(), id: id.clone(), kind: .Asset, name: name.clone(),
+        parent_asset_id: parent.clone(), location_id: location.clone(),
+        provenance: "existing-asset-hierarchy"
+    }
+}
+
+priv fn fixture_component_node(
+    tenant: str,
+    id: str,
+    name: str,
+    location: Option<str>
+) -> Node {
+    Node {
+        tenant: tenant.clone(), id: id.clone(), kind: .Component, name: name.clone(),
+        parent_asset_id: .None, location_id: location.clone(),
+        provenance: "existing-component-record"
+    }
+}
+
+priv fn fixture_edge(
+    tenant: str,
+    source: str,
+    target: str,
+    kind: EdgeKind,
+    from: str,
+    to: Option<str>
+) -> Edge {
+    Edge {
+        tenant: tenant.clone(), source: source.clone(), target: target.clone(), kind,
+        effective_from: from.clone(), effective_to: to.clone(),
+        provenance: "synthetic-topology", created_by: "fixture-seed"
+    }
+}
+
+
+
+
+
+
+
+priv fn build_north() -> Result<FixtureModel, RelationshipError> {
+    let tenant = "north"
+    let graph = Graph.new(tenant)?
+    graph.add_node(fixture_asset(tenant, "asset:SITE-N", "North plant",
+        .None, .Some("SITE-N")))? 
+    graph.add_node(fixture_asset(tenant, "asset:A1", "North pump",
+        .Some("asset:SITE-N"), .Some("L1")))? 
+    graph.add_node(fixture_asset(tenant, "asset:A2", "North pump drive",
+        .Some("asset:A1"), .Some("L1")))? 
+    graph.add_node(fixture_asset(tenant, "asset:A3", "North cooling loop",
+        .Some("asset:SITE-N"), .Some("L1")))? 
+    graph.add_node(fixture_asset(tenant, "asset:A4", "North control cabinet",
+        .Some("asset:SITE-N"), .Some("L1")))? 
+    graph.add_node(fixture_component_node(tenant, "component:C1",
+        "North pump motor", .Some("L1")))? 
+    graph.add_node(fixture_component_node(tenant, "component:C2",
+        "North spare pump motor", .Some("L1")))? 
+    graph.add_node(fixture_component_node(tenant, "component:C3",
+        "North service spare motor", .Some("L1")))? 
+    graph.add_node(fixture_component_node(tenant, "component:C4",
+        "North pump seal cartridge", .Some("L1")))? 
+    graph.add_edge(fixture_edge(tenant, "asset:A1", "asset:A2", .Parent,
+        "2026-01-01T00:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "asset:A3", "asset:A1", .Feeds,
+        "2026-01-01T00:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "asset:A4", "asset:A1", .Controls,
+        "2026-01-01T00:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "component:C1", "asset:A1", .InstalledIn,
+        "2026-01-10T09:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "component:C1", "asset:A1", .ComponentOf,
+        "2026-01-10T09:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "component:C3", "asset:A1", .SpareFor,
+        "2026-01-15T00:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "component:C1", "component:C2", .CompatibleWith,
+        "2026-02-20T00:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "asset:A2", "asset:A3", .ConnectedTo,
+        "2026-01-01T00:00:00Z", .None))? 
+
+    let ledger = Ledger.new(tenant)?
+    ledger.register_component(Component {
+        tenant: tenant.clone(), id: "component:C1", model: "NPM-100",
+        manufacturer: "North Motors", serial: .Some("NTH-SN-001"), lot: .Some("NTH-LOT-1"),
+        firmware_revision: .Some("2.1.0"), hardware_revision: .Some("rev-C"),
+        warranty: .Some("W-2027"), provenance: "manufacturer-record"
+    })? 
+    ledger.register_component(Component {
+        tenant: tenant.clone(), id: "component:C2", model: "NPM-100",
+        manufacturer: "North Motors", serial: .Some("NTH-SN-002"), lot: .Some("NTH-LOT-1"),
+        firmware_revision: .Some("2.1.1"), hardware_revision: .Some("rev-C"),
+        warranty: .Some("W-2027"), provenance: "manufacturer-record"
+    })? 
+    ledger.register_component(Component {
+        tenant: tenant.clone(), id: "component:C3", model: "NPM-100-S",
+        manufacturer: "North Motors", serial: .None, lot: .Some("NTH-LOT-SPARES"),
+        firmware_revision: .None, hardware_revision: .None,
+        warranty: .None, provenance: "field-import-unknown-serial"
+    })? 
+    ledger.register_component(Component {
+        tenant: tenant.clone(), id: "component:C4", model: "NPS-40",
+        manufacturer: "North Seals", serial: .Some("NTH-SN-004"), lot: .Some("NTH-LOT-2"),
+        firmware_revision: .None, hardware_revision: .Some("rev-A"),
+        warranty: .Some("W-2026"), provenance: "manufacturer-record"
+    })? 
+    let _e1 = ledger.install_component(InstallRequest {
+        tenant: tenant.clone(), event_id: "EV-N-INSTALL-1", host_asset_id: "asset:A1",
+        slot_id: "SLOT-MOTOR", component_id: "component:C1", actor: "tech-north-1",
+        timestamp: "2026-01-10T09:00:00Z", reason: "initial commissioning", work_order_id: .Some("WO-N-1"),
+        location_id: "L1", condition: .Some("new"), warranty: .None,
+        provenance: "commissioning-record", expected_version: 0
+    })? 
+    let _e2 = ledger.install_component(InstallRequest {
+        tenant: tenant.clone(), event_id: "EV-N-INSTALL-2", host_asset_id: "asset:A1",
+        slot_id: "SLOT-SEAL", component_id: "component:C4", actor: "tech-north-1",
+        timestamp: "2026-01-10T09:30:00Z", reason: "initial commissioning", work_order_id: .Some("WO-N-1"),
+        location_id: "L1", condition: .Some("new"), warranty: .None,
+        provenance: "commissioning-record", expected_version: 1
+    })? 
+    let _swap = ledger.replace_component(SwapRequest {
+        tenant: tenant.clone(), transaction_id: "SWAP-N-1", host_asset_id: "asset:A1",
+        slot_id: "SLOT-MOTOR", expected_component_id: "component:C1",
+        replacement_component_id: "component:C2", actor: "tech-north-2",
+        timestamp: "2026-06-15T14:00:00Z", reason: "bearing vibration outside tolerance", work_order_id: .Some("WO-N-2"),
+        location_id: "L1", disposition: .Retain, evidence: "vibration trace VT-1002",
+        verification: .Passed, provenance: "field-service-record", expected_version: 2
+    })? 
+
+    let bom = Bom.new(tenant)?
+    bom.add_revision(BomRevision {
+        id: "bom:asset:A1@A", tenant: tenant.clone(),
+        assembly_id: "asset:A1", revision: "A", status: .Approved,
+        effective_from: .Some("2026-01-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2025-12-20T00:00:00Z"),
+        provenance: "release-north-A",
+        items: [
+            BomItem { position: "SLOT-MOTOR", component_id: "component:C1",
+                quantity: 1, compatibility_class: "MOTOR-NPM-100", substitutes: [] },
+            BomItem { position: "SLOT-SEAL", component_id: "component:C4",
+                quantity: 1, compatibility_class: "SEAL-NPS-40", substitutes: [] }
+        ]
+    })? 
+    bom.add_revision(BomRevision {
+        id: "bom:asset:A1@B", tenant: tenant.clone(),
+        assembly_id: "asset:A1", revision: "B", status: .Approved,
+        effective_from: .Some("2026-03-01T00:00:00Z"),
+        approved_by: .Some("eng-north"),
+        approved_at: .Some("2026-02-20T00:00:00Z"),
+        provenance: "release-north-B",
+        items: [
+            BomItem { position: "SLOT-MOTOR", component_id: "component:C1",
+                quantity: 1, compatibility_class: "MOTOR-NPM-100",
+                substitutes: [
+                    Substitute { component_id: "component:C2",
+                        compatibility_class: "MOTOR-NPM-100", status: .Approved,
+                        approved_by: .Some("eng-north"),
+                        approved_at: .Some("2026-02-20T00:00:00Z"),
+                        expires_at: .None, evidence: "compatibility report CR-NPM-100",
+                        provenance: "engineering-change" },
+                    Substitute { component_id: "component:C3",
+                        compatibility_class: "MOTOR-NPM-100", status: .Pending,
+                        approved_by: .None, approved_at: .None, expires_at: .None,
+                        evidence: "pending bench validation",
+                        provenance: "engineering-change" }
+                ] },
+            BomItem { position: "SLOT-SEAL", component_id: "component:C4",
+                quantity: 1, compatibility_class: "SEAL-NPS-40", substitutes: [] }
+        ]
+    })? 
+    bom.add_revision(BomRevision {
+        id: "bom:asset:A1@C", tenant: tenant.clone(),
+        assembly_id: "asset:A1", revision: "C", status: .Draft,
+        effective_from: .None, approved_by: .None, approved_at: .None,
+        provenance: "draft-north-C",
+        items: [
+            BomItem { position: "SLOT-MOTOR", component_id: "component:C2",
+                quantity: 1, compatibility_class: "MOTOR-NPM-100", substitutes: [] }
+        ]
+    })? 
+    .Ok(FixtureModel { graph, ledger, bom })
+}
+
+priv fn build_south() -> Result<FixtureModel, RelationshipError> {
+    let tenant = "south"
+    let graph = Graph.new(tenant)?
+    graph.add_node(fixture_asset(tenant, "asset:SITE-S", "South plant",
+        .None, .Some("SITE-S")))? 
+    graph.add_node(fixture_asset(tenant, "asset:A1", "South fan",
+        .Some("asset:SITE-S"), .Some("L1")))? 
+    graph.add_node(fixture_asset(tenant, "asset:A2", "South fan blade",
+        .Some("asset:A1"), .Some("L1")))? 
+    graph.add_node(fixture_asset(tenant, "asset:A3", "South coolant loop",
+        .Some("asset:SITE-S"), .Some("L2")))? 
+    graph.add_node(fixture_asset(tenant, "asset:A4", "South control panel",
+        .Some("asset:SITE-S"), .Some("L1")))? 
+    graph.add_node(fixture_component_node(tenant, "component:C1",
+        "South fan motor", .Some("L1")))? 
+    graph.add_node(fixture_component_node(tenant, "component:C2",
+        "South spare fan motor", .Some("L1")))? 
+    graph.add_node(fixture_component_node(tenant, "component:C3",
+        "South fan seal", .Some("L1")))? 
+    graph.add_node(fixture_component_node(tenant, "component:C4",
+        "South control relay", .Some("L1")))? 
+    graph.add_edge(fixture_edge(tenant, "asset:A1", "asset:A2", .Parent,
+        "2026-01-01T00:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "asset:A3", "asset:A1", .Feeds,
+        "2026-01-01T00:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "asset:A4", "asset:A1", .Controls,
+        "2026-01-01T00:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "component:C1", "asset:A1", .InstalledIn,
+        "2026-02-01T08:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "component:C1", "asset:A1", .ComponentOf,
+        "2026-02-01T08:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "component:C2", "asset:A1", .SpareFor,
+        "2026-02-01T08:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "component:C1", "component:C2", .CompatibleWith,
+        "2026-01-10T00:00:00Z", .None))? 
+    graph.add_edge(fixture_edge(tenant, "asset:A2", "asset:A4", .ConnectedTo,
+        "2026-01-01T00:00:00Z", .None))? 
+
+    let ledger = Ledger.new(tenant)?
+    ledger.register_component(Component {
+        tenant: tenant.clone(), id: "component:C1", model: "SFM-200",
+        manufacturer: "South Dynamics", serial: .Some("STH-SN-101"), lot: .Some("STH-LOT-1"),
+        firmware_revision: .Some("1.4.0"), hardware_revision: .Some("rev-B"),
+        warranty: .Some("W-2027"), provenance: "manufacturer-record"
+    })? 
+    ledger.register_component(Component {
+        tenant: tenant.clone(), id: "component:C2", model: "SFM-200",
+        manufacturer: "South Dynamics", serial: .Some("STH-SN-102"), lot: .Some("STH-LOT-1"),
+        firmware_revision: .Some("1.4.0"), hardware_revision: .Some("rev-B"),
+        warranty: .Some("W-2027"), provenance: "manufacturer-record"
+    })? 
+    ledger.register_component(Component {
+        tenant: tenant.clone(), id: "component:C3", model: "SFS-10",
+        manufacturer: "South Seals", serial: .None, lot: .Some("STH-LOT-SPARES"),
+        firmware_revision: .None, hardware_revision: .None,
+        warranty: .None, provenance: "field-import-unknown-serial"
+    })? 
+    ledger.register_component(Component {
+        tenant: tenant.clone(), id: "component:C4", model: "SPC-3",
+        manufacturer: "South Controls", serial: .Some("STH-SN-104"), lot: .Some("STH-LOT-2"),
+        firmware_revision: .Some("0.9.0"), hardware_revision: .Some("rev-A"),
+        warranty: .Some("W-2026"), provenance: "manufacturer-record"
+    })? 
+    let _e1 = ledger.install_component(InstallRequest {
+        tenant: tenant.clone(), event_id: "EV-S-INSTALL-1", host_asset_id: "asset:A1",
+        slot_id: "SLOT-MOTOR", component_id: "component:C1", actor: "tech-south-1",
+        timestamp: "2026-02-01T08:00:00Z", reason: "initial commissioning", work_order_id: .Some("WO-S-1"),
+        location_id: "L1", condition: .Some("new"), warranty: .None,
+        provenance: "commissioning-record", expected_version: 0
+    })? 
+    let _e2 = ledger.install_component(InstallRequest {
+        tenant: tenant.clone(), event_id: "EV-S-INSTALL-2", host_asset_id: "asset:A1",
+        slot_id: "SLOT-SEAL", component_id: "component:C3", actor: "tech-south-1",
+        timestamp: "2026-02-01T08:20:00Z", reason: "initial commissioning", work_order_id: .Some("WO-S-1"),
+        location_id: "L1", condition: .Some("new"), warranty: .None,
+        provenance: "commissioning-record", expected_version: 1
+    })? 
+    let _swap = ledger.replace_component(SwapRequest {
+        tenant: tenant.clone(), transaction_id: "SWAP-S-1", host_asset_id: "asset:A1",
+        slot_id: "SLOT-MOTOR", expected_component_id: "component:C1",
+        replacement_component_id: "component:C2", actor: "tech-south-2",
+        timestamp: "2026-08-10T11:00:00Z", reason: "motor winding corrosion found during service", work_order_id: .Some("WO-S-2"),
+        location_id: "L1", disposition: .Rma, evidence: "RMA-4481 inspection photo set",
+        verification: .Passed, provenance: "field-service-record", expected_version: 2
+    })? 
+
+    let bom = Bom.new(tenant)?
+    bom.add_revision(BomRevision {
+        id: "bom:asset:A1@S", tenant: tenant.clone(),
+        assembly_id: "asset:A1", revision: "S", status: .Approved,
+        effective_from: .Some("2026-01-15T00:00:00Z"),
+        approved_by: .Some("eng-south"),
+        approved_at: .Some("2026-01-10T00:00:00Z"),
+        provenance: "release-south-S",
+        items: [
+            BomItem { position: "SLOT-MOTOR", component_id: "component:C1",
+                quantity: 1, compatibility_class: "MOTOR-SFM-200",
+                substitutes: [
+                    Substitute { component_id: "component:C2",
+                        compatibility_class: "MOTOR-SFM-200", status: .Approved,
+                        approved_by: .Some("eng-south"),
+                        approved_at: .Some("2026-01-10T00:00:00Z"),
+                        expires_at: .None, evidence: "compatibility report CR-SFM-200",
+                        provenance: "engineering-change" }
+                ] },
+            BomItem { position: "SLOT-SEAL", component_id: "component:C3",
+                quantity: 1, compatibility_class: "SEAL-SFS-10", substitutes: [] }
+        ]
+    })? 
+    .Ok(FixtureModel { graph, ledger, bom })
+}
+
+pub fn fixture(organization: str, key: str) -> Option<FixtureModel> {
+    if key != "G1" { return .None }
+    let built = match organization {
+        "north" => build_north(),
+        "south" => build_south(),
+        _ => { return .None }
+    }
+    match built {
+        .Ok(model) => .Some(model),
+        .Err(_) => .None
+    }
+}
+
+@derive(std.Json)
+priv struct WireNode {
+    id: str
+    kind: str
+    name: str
+    parent_asset_id: Option<str>
+    location_id: Option<str>
+    provenance: str
+}
+
+@derive(std.Json)
+priv struct WireEdge {
+    id: str
+    source: str
+    target: str
+    kind: str
+    effective_from: str
+    effective_to: Option<str>
+    provenance: str
+    created_by: str
+}
+
+@derive(std.Json)
+priv struct WireComponent {
+    id: str
+    model: str
+    manufacturer: str
+    serial: Option<str>
+    lot: Option<str>
+    firmware_revision: Option<str>
+    hardware_revision: Option<str>
+    warranty: Option<str>
+    provenance: str
+}
+
+@derive(std.Json)
+priv struct WireInstall {
+    host_asset_id: str
+    slot_id: str
+    component_id: str
+    model: str
+    serial: Option<str>
+    lot: Option<str>
+    location_id: str
+    installed_at: str
+    actor: str
+    work_order_id: Option<str>
+    provenance: str
+}
+
+@derive(std.Json)
+priv struct WireEvent {
+    sequence: u64
+    id: str
+    kind: str
+    host_asset_id: str
+    slot_id: str
+    component_id: str
+    previous_component_id: Option<str>
+    model: str
+    serial: Option<str>
+    lot: Option<str>
+    location_id: str
+    actor: str
+    timestamp: str
+    reason: str
+    work_order_id: Option<str>
+    condition: Option<str>
+    warranty: Option<str>
+    provenance: str
+    disposition: Option<str>
+    evidence: Option<str>
+    swap_id: Option<str>
+    expected_version: u64
+    resulting_version: u64
+}
+
+@derive(std.Json)
+priv struct WireSwap {
+    id: str
+    host_asset_id: str
+    slot_id: str
+    removed_component_id: str
+    installed_component_id: str
+    removed_serial: Option<str>
+    installed_serial: Option<str>
+    disposition: str
+    evidence: str
+    verification: str
+    actor: str
+    timestamp: str
+    work_order_id: Option<str>
+    expected_version: u64
+    resulting_version: u64
+}
+
+@derive(std.Json)
+priv struct WireSubstitute {
+    component_id: str
+    compatibility_class: str
+    status: str
+    approved_by: Option<str>
+    approved_at: Option<str>
+    expires_at: Option<str>
+    evidence: str
+    provenance: str
+}
+
+@derive(std.Json)
+priv struct WireBomLine {
+    position: str
+    component_id: str
+    quantity: u64
+    compatibility_class: str
+    substitutes: Vec<WireSubstitute>
+}
+
+@derive(std.Json)
+priv struct WireBom {
+    assembly_id: str
+    revision: str
+    revision_id: str
+    status: str
+    effective_from: Option<str>
+    approved_by: Option<str>
+    approved_at: Option<str>
+    lines: Vec<WireBomLine>
+}
+
+@derive(std.Json)
+priv struct WireGraph {
+    schema_version: u64
+    tenant: str
+    as_of: str
+    nodes: Vec<WireNode>
+    edges: Vec<WireEdge>
+    components: Vec<WireComponent>
+    current_installations: Vec<WireInstall>
+    lifecycle: Vec<WireEvent>
+    swaps: Vec<WireSwap>
+    effective_bom: Option<WireBom>
+}
+
+@derive(std.Json)
+priv struct GraphDetail { data: WireGraph }
+
+priv fn wire_bom(revision: BomRevision) -> WireBom {
+    let items = revision.items.clone()
+    items.sort_by { a, b => text_order(a.position, b.position) }
+    let lines: Vec<WireBomLine> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i].clone()
+        let substitutes: Vec<WireSubstitute> = []
+        let s: u64 = 0
+        while s < item.substitutes.len() {
+            let sub = item.substitutes[s].clone()
+            substitutes.push(WireSubstitute {
+                component_id: sub.component_id.clone(),
+                compatibility_class: sub.compatibility_class.clone(),
+                status: substitute_status_name(sub.status).clone(),
+                approved_by: sub.approved_by.clone(), approved_at: sub.approved_at.clone(),
+                expires_at: sub.expires_at.clone(), evidence: sub.evidence.clone(),
+                provenance: sub.provenance.clone()
+            })
+            s += 1
+        }
+        lines.push(WireBomLine {
+            position: item.position.clone(), component_id: item.component_id.clone(),
+            quantity: item.quantity, compatibility_class: item.compatibility_class.clone(),
+            substitutes
+        })
+        i += 1
+    }
+    WireBom {
+        assembly_id: revision.assembly_id.clone(), revision: revision.revision.clone(),
+        revision_id: revision.id.clone(), status: bom_status_name(revision.status).clone(),
+        effective_from: revision.effective_from.clone(), approved_by: revision.approved_by.clone(),
+        approved_at: revision.approved_at.clone(), lines
+    }
+}
+
+priv fn encode_site(model: FixtureModel, as_of: str) -> Result<WireGraph, RelationshipError> {
+    let tenant = model.graph.tenant.clone()
+    let nodes: Vec<WireNode> = []
+    let sorted_nodes = nodes_sorted(model.graph)
+    let n: u64 = 0
+    while n < sorted_nodes.len() {
+        let value = sorted_nodes[n].clone()
+        nodes.push(WireNode {
+            id: value.id.clone(), kind: node_kind_name(value.kind).clone(),
+            name: value.name.clone(), parent_asset_id: value.parent_asset_id.clone(),
+            location_id: value.location_id.clone(), provenance: value.provenance.clone()
+        })
+        n += 1
+    }
+    let edges: Vec<WireEdge> = []
+    let active_edges = edges_at(model.graph, as_of)?
+    let e: u64 = 0
+    while e < active_edges.len() {
+        let value = active_edges[e].clone()
+        edges.push(WireEdge {
+            id: canonical_edge_id(value.kind, value.source, value.target),
+            source: value.source.clone(), target: value.target.clone(),
+            kind: edge_kind_name(value.kind).clone(),
+            effective_from: value.effective_from.clone(),
+            effective_to: value.effective_to.clone(),
+            provenance: value.provenance.clone(), created_by: value.created_by.clone()
+        })
+        e += 1
+    }
+    let components_list = model.ledger.components.clone()
+    components_list.sort_by { a, b => text_order(a.id, b.id) }
+    let components: Vec<WireComponent> = []
+    let c: u64 = 0
+    while c < components_list.len() {
+        let value = components_list[c].clone()
+        components.push(WireComponent {
+            id: value.id.clone(), model: value.model.clone(),
+            manufacturer: value.manufacturer.clone(), serial: value.serial.clone(),
+            lot: value.lot.clone(), firmware_revision: value.firmware_revision.clone(),
+            hardware_revision: value.hardware_revision.clone(), warranty: value.warranty.clone(),
+            provenance: value.provenance.clone()
+        })
+        c += 1
+    }
+    let current_installations: Vec<WireInstall> = []
+    let states = current_installations_of(model.ledger)
+    let s: u64 = 0
+    while s < states.len() {
+        let state = states[s].clone()
+        current_installations.push(WireInstall {
+            host_asset_id: state.host_asset_id.clone(), slot_id: state.slot_id.clone(),
+            component_id: state.component_id.clone(), model: state.model.clone(),
+            serial: state.serial.clone(), lot: state.lot.clone(),
+            location_id: state.location_id.clone(), installed_at: state.installed_at.clone(),
+            actor: state.actor.clone(), work_order_id: state.work_order_id.clone(),
+            provenance: state.provenance.clone()
+        })
+        s += 1
+    }
+    let lifecycle: Vec<WireEvent> = []
+    let event_index: u64 = 0
+    while event_index < model.ledger.events.len() {
+        let event = model.ledger.events[event_index].clone()
+        let disposition: Option<str> = match event.disposition {
+            .None => .None,
+            .Some(value) => .Some(disposition_name(value).clone())
+        }
+        lifecycle.push(WireEvent {
+            sequence: event.sequence, id: event.id.clone(),
+            kind: event_kind_name(event.kind).clone(),
+            host_asset_id: event.host_asset_id.clone(), slot_id: event.slot_id.clone(),
+            component_id: event.component_id.clone(),
+            previous_component_id: event.previous_component_id.clone(),
+            model: event.model.clone(), serial: event.serial.clone(), lot: event.lot.clone(),
+            location_id: event.location_id.clone(), actor: event.actor.clone(),
+            timestamp: event.timestamp.clone(), reason: event.reason.clone(),
+            work_order_id: event.work_order_id.clone(), condition: event.condition.clone(),
+            warranty: event.warranty.clone(), provenance: event.provenance.clone(),
+            disposition, evidence: event.evidence.clone(), swap_id: event.swap_id.clone(),
+            expected_version: event.expected_version, resulting_version: event.resulting_version
+        })
+        event_index += 1
+    }
+    let swaps: Vec<WireSwap> = []
+    let swap_index: u64 = 0
+    while swap_index < model.ledger.swaps.len() {
+        let swap = model.ledger.swaps[swap_index].clone()
+        swaps.push(WireSwap {
+            id: swap.id.clone(), host_asset_id: swap.host_asset_id.clone(),
+            slot_id: swap.slot_id.clone(), removed_component_id: swap.removed_component_id.clone(),
+            installed_component_id: swap.installed_component_id.clone(),
+            removed_serial: swap.removed_serial.clone(),
+            installed_serial: swap.installed_serial.clone(),
+            disposition: disposition_name(swap.disposition).clone(),
+            evidence: swap.evidence.clone(),
+            verification: verification_name(swap.verification).clone(),
+            actor: swap.actor.clone(), timestamp: swap.timestamp.clone(),
+            work_order_id: swap.work_order_id.clone(),
+            expected_version: swap.expected_version, resulting_version: swap.resulting_version
+        })
+        swap_index += 1
+    }
+    let effective = effective_bom_revision(
+        model.bom, tenant, "asset:A1", as_of)?
+    let effective_bom: Option<WireBom> = match effective {
+        .None => .None,
+        .Some(revision) => .Some(wire_bom(revision))
+    }
+    .Ok(WireGraph {
+        schema_version: 1, tenant, as_of: as_of.clone(), nodes, edges, components,
+        current_installations, lifecycle, swaps, effective_bom
+    })
+}
+
+priv fn current_installations_of(ledger: Ledger) -> Vec<SlotState> {
+    current_installations(ledger)
+}
+
+priv fn health() -> sdk.Health {
+    sdk.healthy()
+}
+
+priv fn error_text(code: sdk.ErrorCode) -> str {
+    sdk.error_text(code)
+}
+
+priv fn emit_log(sink: sdk.Sink, code: str) -> bool {
+    sdk.emit_log(sink, code)
+}
+
+priv fn emit_metric(sink: sdk.Sink, code: str, value: u64) -> bool {
+    sdk.emit_metric(sink, code, value)
+}
+
+priv fn emit_trace(sink: sdk.Sink, traceparent: Option<str>, code: str) -> bool {
+    sdk.emit_trace(sink, traceparent, code)
+}
+
+priv fn emit_audit(sink: sdk.AuditSink, code: str) -> bool {
+    sdk.emit_audit(sink, code)
+}
+
+pub fn binding() -> sdk.Binding {
+    sdk.Binding {
+        expected: sdk.Descriptor {
+            id: "sip-relationships", version: "0.1.0", sip_version: "0.1.0",
+            plugin_type: "functional", enabled_by_default: false,
+            permissions: ["asset:read"], capabilities: ["sip_relationships_get"],
+            dependencies: []
+        },
+        lookup: find,
+        telemetry: .Some(sdk.Telemetry {
+            interface_version: 1,
+            health: health,
+            errors: error_text,
+            log: emit_log,
+            metric: emit_metric,
+            trace: emit_trace,
+            audit: emit_audit
+        })
+    }
+}
+
+pub fn find(organization: str, key: str) -> Option<str> {
+    let .Some(model) = fixture(organization, key) else { return .None }
+    let encoded = encode_site(model, "2026-12-28T12:00:00Z")
+    match encoded {
+        .Ok(data) => .Some(std.json.encode(GraphDetail { data })),
+        .Err(_) => .None
+    }
+}
