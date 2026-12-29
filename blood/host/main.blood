@@ -1,0 +1,14 @@
+namespace host
+
+// Minimal empty host entry point. It links only the SDK, kernel, manifest
+// parser and replaceable local state adapter; no domain plugin, collector or
+// audit package is part of this build.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let comp = Composition {
+        name: "empty",
+        candidates: [],
+        providers: [],
+        organizations: []
+    }
+    run(std.os.args(), comp)?
+}

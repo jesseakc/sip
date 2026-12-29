@@ -1,4 +1,4 @@
 Workspace {
-    members: ["sdk", "kernel", "manifest", "collector", "assistant", "audit_store", "alerts", "bundle", "diagnostics", "viewer", "plugins/*", "app"]
+    members: ["sdk", "kernel", "manifest", "collector", "assistant", "audit_store", "alerts", "bundle", "diagnostics", "viewer", "state_store", "host", "asset_host", "plugins/*", "app"]
     toolchain: "0.0.23"
 }

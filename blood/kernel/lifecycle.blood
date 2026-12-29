@@ -1,0 +1,631 @@
+namespace kernel
+
+// Durable installation and per-tenant selection model. This file is pure: the
+// kernel owns validation, transition rules, version compatibility and
+// readiness, while concrete storage adapters live outside the kernel.
+
+pub const STATE_SCHEMA_VERSION: u64 = 1
+pub const HOST_CONTRACT_VERSION: str = "0.1.0"
+
+@derive(Copy, Eq)
+pub enum LifecycleError {
+    InvalidState,
+    InvalidDescriptor,
+    IncompatibleVersion,
+    AlreadyInstalled,
+    NotInstalled,
+    AlreadyEnabled,
+    NotEnabled,
+    DependencyMissing,
+    DependencyDisabled,
+    DependencyInUse,
+    DependencyCycle,
+    PermissionExpansion,
+    CapabilityChanged,
+    NotSelected,
+    GrantMissing,
+    NoBackup,
+    InvalidTenant,
+    InvalidGrant
+}
+
+pub fn lifecycle_error_code(error: LifecycleError) -> str {
+    match error {
+        .InvalidState => "invalid_state",
+        .InvalidDescriptor => "invalid_descriptor",
+        .IncompatibleVersion => "incompatible_version",
+        .AlreadyInstalled => "already_installed",
+        .NotInstalled => "not_installed",
+        .AlreadyEnabled => "already_enabled",
+        .NotEnabled => "not_enabled",
+        .DependencyMissing => "dependency_missing",
+        .DependencyDisabled => "dependency_disabled",
+        .DependencyInUse => "dependency_in_use",
+        .DependencyCycle => "dependency_cycle",
+        .PermissionExpansion => "permission_expansion",
+        .CapabilityChanged => "capability_changed",
+        .NotSelected => "not_selected",
+        .GrantMissing => "grant_missing",
+        .NoBackup => "no_backup",
+        .InvalidTenant => "invalid_tenant",
+        .InvalidGrant => "invalid_grant"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DataDisposition { Preserve, Purge }
+
+@derive(Eq, std.Json)
+pub struct RetiredPlugin {
+    pub id: str
+    pub version: str
+    pub data_preserved: bool
+}
+
+@derive(Eq, std.Json)
+pub struct InstalledPlugin {
+    pub id: str
+    pub version: str
+    pub enabled: bool
+    pub permissions: Vec<str>
+    pub capabilities: Vec<str>
+    pub dependencies: Vec<str>
+    pub providers: Vec<str>
+}
+
+@derive(Eq, std.Json)
+pub struct TenantSelection {
+    pub organization: str
+    pub enabled: Vec<str>
+    pub grants: Vec<str>
+}
+
+@derive(Eq, std.Json)
+pub struct SelectionState {
+    pub schema_version: u64
+    pub revision: u64
+    pub installation: Vec<InstalledPlugin>
+    pub tenants: Vec<TenantSelection>
+    pub retired: Vec<RetiredPlugin>
+}
+
+@derive(Eq, std.Json)
+pub struct HostState {
+    pub schema_version: u64
+    pub current: SelectionState
+    pub previous: Option<SelectionState>
+}
+
+@derive(Copy, Eq)
+pub struct VersionParts {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+@derive(std.Json)
+pub struct ProviderHealth {
+    pub id: str
+    pub required: bool
+    pub status: str
+    pub code: str
+}
+
+@derive(std.Json)
+pub struct PluginHealth {
+    pub id: str
+    pub installed: bool
+    pub enabled: bool
+    pub ready: bool
+    pub code: str
+}
+
+@derive(std.Json)
+pub struct HealthReport {
+    pub schema_version: u64
+    pub status: str
+    pub ready: bool
+    pub providers: Vec<ProviderHealth>
+    pub plugins: Vec<PluginHealth>
+}
+
+pub fn empty_selection() -> SelectionState {
+    SelectionState {
+        schema_version: STATE_SCHEMA_VERSION,
+        revision: 0,
+        installation: [],
+        tenants: [],
+        retired: []
+    }
+}
+
+pub fn empty_host_state() -> HostState {
+    HostState {
+        schema_version: STATE_SCHEMA_VERSION,
+        current: empty_selection(),
+        previous: .None
+    }
+}
+
+priv fn token_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+        (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46
+}
+
+pub fn token_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for i in 0..value.len() {
+        if !token_char(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn stable_list_valid(items: Vec<str>) -> bool {
+    let seen: Vec<str> = []
+    for item in items {
+        if !sdk.stable_code_valid(item) || seen.contains(item) { return false }
+        seen.push(item.clone())
+    }
+    true
+}
+
+priv fn token_list_valid(items: Vec<str>, allow_empty: bool) -> bool {
+    if items.is_empty() { return allow_empty }
+    let seen: Vec<str> = []
+    for item in items {
+        if !token_valid(item) || seen.contains(item) { return false }
+        seen.push(item.clone())
+    }
+    true
+}
+
+pub fn version_parse(text: str) -> Option<VersionParts> {
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    let major = std.num.parse_u64(parts[0]) ?? return .None
+    let minor = std.num.parse_u64(parts[1]) ?? return .None
+    let patch = std.num.parse_u64(parts[2]) ?? return .None
+    .Some(VersionParts { major, minor, patch })
+}
+
+pub fn version_supported(text: str) -> bool {
+    if version_parse(text).is_none() { return false }
+    true
+}
+
+// Upgrades keep the host contract exact. Pre-1.0 releases also keep the minor
+// line stable; post-1.0 releases may change minor/patch within the major line.
+pub fn version_compatible(from: str, to: str) -> bool {
+    let .Some(a) = version_parse(from) else { return false }
+    let .Some(b) = version_parse(to) else { return false }
+    if b.major < a.major { return false }
+    if b.major > a.major { return false }
+    if b.major == a.major && b.major == 0 && b.minor != a.minor { return false }
+    if b.minor < a.minor && b.major == a.major {
+        if b.major > 0 { return false }
+        return false
+    }
+    if b.minor == a.minor && b.patch < a.patch { return false }
+    true
+}
+
+pub fn descriptor_supported(descriptor: sdk.Descriptor) -> bool {
+    descriptor.sip_version == HOST_CONTRACT_VERSION && version_supported(descriptor.version)
+}
+
+pub fn selection_has_cycle(installation: Vec<InstalledPlugin>) -> bool {
+    let resolved: Vec<str> = []
+    for _ in 0..installation.len() {
+        let before = resolved.len()
+        for item in installation {
+            if !resolved.contains(item.id) && includes(resolved, item.dependencies) {
+                resolved.push(item.id.clone())
+            }
+        }
+        if resolved.len() == before { break }
+    }
+    resolved.len() != installation.len()
+}
+
+pub fn selection_valid(state: SelectionState) -> bool {
+    if state.schema_version != STATE_SCHEMA_VERSION { return false }
+    let ids: Vec<str> = []
+    for item in state.installation {
+        if !token_valid(item.id) || !version_supported(item.version) { return false }
+        if ids.contains(item.id) { return false }
+        if !stable_list_valid(item.permissions) { return false }
+        if !token_list_valid(item.capabilities, false) { return false }
+        if !token_list_valid(item.dependencies, true) { return false }
+        if item.dependencies.contains(item.id) { return false }
+        if !token_list_valid(item.providers, true) { return false }
+        ids.push(item.id.clone())
+    }
+    for item in state.installation {
+        for dep in item.dependencies {
+            if !ids.contains(dep) { return false }
+        }
+    }
+    if selection_has_cycle(state.installation) { return false }
+    let orgs: Vec<str> = []
+    for tenant in state.tenants {
+        if !token_valid(tenant.organization) || orgs.contains(tenant.organization) {
+            return false
+        }
+        if !token_list_valid(tenant.enabled, true) { return false }
+        for id in tenant.enabled {
+            if !ids.contains(id) { return false }
+        }
+        if !stable_list_valid(tenant.grants) { return false }
+        orgs.push(tenant.organization.clone())
+    }
+    let retired_ids: Vec<str> = []
+    for item in state.retired {
+        if !token_valid(item.id) || !version_supported(item.version) { return false }
+        if retired_ids.contains(item.id) || ids.contains(item.id) { return false }
+        retired_ids.push(item.id.clone())
+    }
+    true
+}
+
+pub fn host_state_valid(state: HostState) -> bool {
+    if state.schema_version != STATE_SCHEMA_VERSION { return false }
+    if !selection_valid(state.current) { return false }
+    match state.previous {
+        .Some(previous) => selection_valid(previous),
+        .None => true
+    }
+}
+
+priv fn find_installed(state: SelectionState, id: str) -> Option<u64> {
+    for i in 0..state.installation.len() {
+        if state.installation[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_tenant(state: SelectionState, organization: str) -> Option<u64> {
+    for i in 0..state.tenants.len() {
+        if state.tenants[i].organization == organization { return .Some(i) }
+    }
+    .None
+}
+
+// All transitions derive a fresh state and never mutate their input. A
+// rejected transition leaves the caller's last compatible state intact.
+priv fn commit(previous: SelectionState, next: SelectionState) -> HostState {
+    let out = next.clone()
+    out.revision = previous.revision + 1
+    HostState {
+        schema_version: STATE_SCHEMA_VERSION,
+        current: out,
+        previous: .Some(previous.clone())
+    }
+}
+
+pub fn install_plugin(
+    state: HostState,
+    descriptor: sdk.Descriptor,
+    providers: Vec<str>
+) -> Result<HostState, LifecycleError> {
+    if !host_state_valid(state) { return .Err(.InvalidState) }
+    if descriptor.sip_version != HOST_CONTRACT_VERSION ||
+        !version_supported(descriptor.version) { return .Err(.IncompatibleVersion) }
+    if !sdk.plugin_descriptor_valid(descriptor) { return .Err(.InvalidDescriptor) }
+    if !token_list_valid(providers, true) { return .Err(.InvalidDescriptor) }
+    if find_installed(state.current, descriptor.id).is_some() {
+        return .Err(.AlreadyInstalled)
+    }
+    let existing_ids: Vec<str> = []
+    for item in state.current.installation {
+        existing_ids.push(item.id.clone())
+    }
+    for dep in descriptor.dependencies {
+        if !existing_ids.contains(dep) { return .Err(.DependencyMissing) }
+    }
+    let next = state.current.clone()
+    next.installation.push(InstalledPlugin {
+        id: descriptor.id.clone(),
+        version: descriptor.version.clone(),
+        enabled: false,
+        permissions: descriptor.permissions.clone(),
+        capabilities: descriptor.capabilities.clone(),
+        dependencies: descriptor.dependencies.clone(),
+        providers: providers.clone()
+    })
+    let kept: Vec<RetiredPlugin> = []
+    for item in next.retired {
+        if item.id != descriptor.id { kept.push(item.clone()) }
+    }
+    next.retired = kept
+    if selection_has_cycle(next.installation) { return .Err(.DependencyCycle) }
+    if !selection_valid(next) { return .Err(.InvalidState) }
+    .Ok(commit(state.current, next))
+}
+
+pub fn enable_plugin(state: HostState, id: str) -> Result<HostState, LifecycleError> {
+    if !host_state_valid(state) { return .Err(.InvalidState) }
+    let .Some(index) = find_installed(state.current, id) else {
+        return .Err(.NotInstalled)
+    }
+    if state.current.installation[index].enabled { return .Err(.AlreadyEnabled) }
+    for dep in state.current.installation[index].dependencies {
+        let .Some(dep_index) = find_installed(state.current, dep) else {
+            return .Err(.DependencyMissing)
+        }
+        if !state.current.installation[dep_index].enabled {
+            return .Err(.DependencyDisabled)
+        }
+    }
+    let next = state.current.clone()
+    next.installation[index].enabled = true
+    .Ok(commit(state.current, next))
+}
+
+pub fn disable_plugin(state: HostState, id: str) -> Result<HostState, LifecycleError> {
+    if !host_state_valid(state) { return .Err(.InvalidState) }
+    let .Some(index) = find_installed(state.current, id) else {
+        return .Err(.NotInstalled)
+    }
+    if !state.current.installation[index].enabled { return .Err(.NotEnabled) }
+    let next = state.current.clone()
+    next.installation[index].enabled = false
+    .Ok(commit(state.current, next))
+}
+
+pub fn upgrade_plugin(
+    state: HostState,
+    descriptor: sdk.Descriptor
+) -> Result<HostState, LifecycleError> {
+    if !host_state_valid(state) { return .Err(.InvalidState) }
+    let .Some(index) = find_installed(state.current, descriptor.id) else {
+        return .Err(.NotInstalled)
+    }
+    if descriptor.sip_version != HOST_CONTRACT_VERSION ||
+        !version_supported(descriptor.version) { return .Err(.IncompatibleVersion) }
+    if !sdk.plugin_descriptor_valid(descriptor) { return .Err(.InvalidDescriptor) }
+    let current = state.current.installation[index]
+    if !version_compatible(current.version, descriptor.version) {
+        return .Err(.IncompatibleVersion)
+    }
+    if descriptor.capabilities != current.capabilities {
+        return .Err(.CapabilityChanged)
+    }
+    for permission in descriptor.permissions {
+        if !current.permissions.contains(permission) { return .Err(.PermissionExpansion) }
+    }
+    let existing_ids: Vec<str> = []
+    for item in state.current.installation {
+        existing_ids.push(item.id.clone())
+    }
+    for dep in descriptor.dependencies {
+        if !existing_ids.contains(dep) { return .Err(.DependencyMissing) }
+    }
+    let next = state.current.clone()
+    next.installation[index].version = descriptor.version.clone()
+    next.installation[index].permissions = descriptor.permissions.clone()
+    next.installation[index].dependencies = descriptor.dependencies.clone()
+    if selection_has_cycle(next.installation) { return .Err(.DependencyCycle) }
+    if !selection_valid(next) { return .Err(.InvalidState) }
+    .Ok(commit(state.current, next))
+}
+
+pub fn rollback(state: HostState) -> Result<HostState, LifecycleError> {
+    if !host_state_valid(state) { return .Err(.InvalidState) }
+    let .Some(previous) = state.previous else { return .Err(.NoBackup) }
+    if !selection_valid(previous) { return .Err(.InvalidState) }
+    let restored = previous.clone()
+    restored.revision = state.current.revision + 1
+    .Ok(HostState {
+        schema_version: STATE_SCHEMA_VERSION,
+        current: restored,
+        previous: .None
+    })
+}
+
+pub fn remove_plugin(
+    state: HostState,
+    id: str,
+    disposition: DataDisposition
+) -> Result<HostState, LifecycleError> {
+    if !host_state_valid(state) { return .Err(.InvalidState) }
+    let .Some(index) = find_installed(state.current, id) else {
+        return .Err(.NotInstalled)
+    }
+    for item in state.current.installation {
+        if item.dependencies.contains(id) { return .Err(.DependencyInUse) }
+    }
+    let next = state.current.clone()
+    let removed = next.installation[index].clone()
+    let kept_install: Vec<InstalledPlugin> = []
+    for i in 0..next.installation.len() {
+        if i != index { kept_install.push(next.installation[i].clone()) }
+    }
+    next.installation = kept_install
+    let kept_tenants: Vec<TenantSelection> = []
+    for tenant in next.tenants {
+        let kept: Vec<str> = []
+        for selected in tenant.enabled {
+            if selected != id { kept.push(selected.clone()) }
+        }
+        kept_tenants.push(TenantSelection {
+            organization: tenant.organization.clone(),
+            enabled: kept,
+            grants: tenant.grants.clone()
+        })
+    }
+    next.tenants = kept_tenants
+    let kept_retired: Vec<RetiredPlugin> = []
+    for item in next.retired {
+        if item.id != id { kept_retired.push(item.clone()) }
+    }
+    let preserved = match disposition {
+        .Preserve => true,
+        .Purge => false
+    }
+    kept_retired.push(RetiredPlugin {
+        id: removed.id.clone(),
+        version: removed.version.clone(),
+        data_preserved: preserved
+    })
+    next.retired = kept_retired
+    if !selection_valid(next) { return .Err(.InvalidState) }
+    .Ok(commit(state.current, next))
+}
+
+priv fn ensure_tenant(state: SelectionState, organization: str) -> Result<SelectionState, LifecycleError> {
+    if !token_valid(organization) { return .Err(.InvalidTenant) }
+    if find_tenant(state, organization).is_some() { return .Ok(state.clone()) }
+    let next = state.clone()
+    next.tenants.push(TenantSelection {
+        organization: organization.clone(),
+        enabled: [],
+        grants: []
+    })
+    .Ok(next)
+}
+
+pub fn tenant_select(
+    state: HostState,
+    organization: str,
+    id: str
+) -> Result<HostState, LifecycleError> {
+    if !host_state_valid(state) { return .Err(.InvalidState) }
+    if !token_valid(organization) { return .Err(.InvalidTenant) }
+    let .Some(plugin_index) = find_installed(state.current, id) else {
+        return .Err(.NotInstalled)
+    }
+    let plugin = state.current.installation[plugin_index]
+    if !plugin.enabled { return .Err(.DependencyDisabled) }
+    for dep in plugin.dependencies {
+        let .Some(dep_index) = find_installed(state.current, dep) else {
+            return .Err(.DependencyMissing)
+        }
+        if !state.current.installation[dep_index].enabled {
+            return .Err(.DependencyDisabled)
+        }
+    }
+    let next = match ensure_tenant(state.current, organization) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    let .Some(t_index) = find_tenant(next, organization) else {
+        return .Err(.InvalidTenant)
+    }
+    if next.tenants[t_index].enabled.contains(id) { return .Err(.AlreadyEnabled) }
+    for dep in plugin.dependencies {
+        if !next.tenants[t_index].enabled.contains(dep) {
+            return .Err(.DependencyMissing)
+        }
+    }
+    next.tenants[t_index].enabled.push(id.clone())
+    if !selection_valid(next) { return .Err(.InvalidState) }
+    .Ok(commit(state.current, next))
+}
+
+pub fn tenant_deselect(
+    state: HostState,
+    organization: str,
+    id: str
+) -> Result<HostState, LifecycleError> {
+    if !host_state_valid(state) { return .Err(.InvalidState) }
+    let .Some(t_index) = find_tenant(state.current, organization) else {
+        return .Err(.InvalidTenant)
+    }
+    if !state.current.tenants[t_index].enabled.contains(id) {
+        return .Err(.NotSelected)
+    }
+    // Refuse to leave a tenant with a selected dependent whose dependency is
+    // being removed; the operator must disable the dependent first.
+    for item in state.current.installation {
+        if item.dependencies.contains(id) &&
+            state.current.tenants[t_index].enabled.contains(item.id) {
+            return .Err(.DependencyInUse)
+        }
+    }
+    let next = state.current.clone()
+    let kept: Vec<str> = []
+    for selected in next.tenants[t_index].enabled {
+        if selected != id { kept.push(selected.clone()) }
+    }
+    next.tenants[t_index].enabled = kept
+    .Ok(commit(state.current, next))
+}
+
+pub fn tenant_grant(
+    state: HostState,
+    organization: str,
+    permission: str
+) -> Result<HostState, LifecycleError> {
+    if !host_state_valid(state) { return .Err(.InvalidState) }
+    if !sdk.stable_code_valid(permission) { return .Err(.InvalidGrant) }
+    if !token_valid(organization) { return .Err(.InvalidTenant) }
+    let next = match ensure_tenant(state.current, organization) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error)
+    }
+    let .Some(t_index) = find_tenant(next, organization) else {
+        return .Err(.InvalidTenant)
+    }
+    if next.tenants[t_index].grants.contains(permission) { return .Err(.AlreadyEnabled) }
+    next.tenants[t_index].grants.push(permission.clone())
+    .Ok(commit(state.current, next))
+}
+
+pub fn tenant_revoke(
+    state: HostState,
+    organization: str,
+    permission: str
+) -> Result<HostState, LifecycleError> {
+    if !host_state_valid(state) { return .Err(.InvalidState) }
+    let .Some(t_index) = find_tenant(state.current, organization) else {
+        return .Err(.InvalidTenant)
+    }
+    if !state.current.tenants[t_index].grants.contains(permission) {
+        return .Err(.GrantMissing)
+    }
+    let next = state.current.clone()
+    let kept: Vec<str> = []
+    for grant in next.tenants[t_index].grants {
+        if grant != permission { kept.push(grant.clone()) }
+    }
+    next.tenants[t_index].grants = kept
+    .Ok(commit(state.current, next))
+}
+
+pub fn tenant_policy(state: SelectionState, organization: str) -> Policy {
+    let enabled: Vec<str> = []
+    for tenant in state.tenants {
+        if tenant.organization == organization {
+            for id in tenant.enabled {
+                enabled.push(id.clone())
+            }
+        }
+    }
+    Policy { organization: organization.clone(), enabled }
+}
+
+pub fn tenant_permissions(state: SelectionState, organization: str) -> Vec<str> {
+    let permissions: Vec<str> = []
+    for tenant in state.tenants {
+        if tenant.organization == organization {
+            for grant in tenant.grants {
+                permissions.push(grant.clone())
+            }
+        }
+    }
+    permissions
+}
+
+pub fn installed_plugin(state: SelectionState, id: str) -> Option<InstalledPlugin> {
+    match find_installed(state, id) {
+        .Some(index) => .Some(state.installation[index].clone()),
+        .None => .None
+    }
+}
+
+pub fn tenant_selection(state: SelectionState, organization: str) -> Option<TenantSelection> {
+    match find_tenant(state, organization) {
+        .Some(index) => .Some(state.tenants[index].clone()),
+        .None => .None
+    }
+}

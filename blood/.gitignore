@@ -2,3 +2,4 @@
 out/
 *.o
 *.obj
+.sip-host-state/

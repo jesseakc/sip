@@ -4,8 +4,10 @@ Package {
     caps: [.Env, .Fs, .Stdio, .Clock, .Random]
     deps: [
         Dep { name: "sdk", caps: [] }
+        Dep { name: "host", caps: [.Env, .Fs, .Stdio, .Clock, .Random] }
         Dep { name: "kernel", caps: [] }
         Dep { name: "manifest", caps: [] }
+        Dep { name: "state_store", caps: [.Fs] }
         Dep { name: "collector", caps: [] }
         Dep { name: "assistant", caps: [] }
         Dep { name: "audit_store", caps: [.Fs] }

@@ -13,6 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SIP = ROOT.parent
 BIN = ROOT / "out/sip"
+EMPTY = ROOT / "out/sip-host"
+ASSETS = ROOT / "out/sip-assets"
 EVENTS = json.loads((ROOT / "tests/expected_events.json").read_text())
 TRACEPARENT = re.compile(
     r"00-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-(?:00|01)")
@@ -22,18 +24,23 @@ CONTROLLED_ENV = (
     "SIP_DIAGNOSTICS", "SIP_DEMO_SESSION", "SIP_DEMO_TRACE",
     "TRACEPARENT", "SIP_REFERENCE_TIME", "SIP_SYNTHETIC_REFERENCE_TIME",
     "SIP_CLOCK_DEGRADED_MS", "SIP_CLOCK_SKEWED_MS", "SIP_DEMO_ROLE",
+    "SIP_HOST_STATE_DIR",
 )
 
 
-def run(*args, cwd=ROOT, rc=0, env=None):
+def run_bin(binary, *args, cwd=ROOT, rc=0, env=None):
     merged = {k: v for k, v in os.environ.items() if k not in CONTROLLED_ENV}
     if env:
         merged.update(env)
-    p = subprocess.run([BIN, *args], capture_output=True, text=True, cwd=cwd,
+    p = subprocess.run([binary, *args], capture_output=True, text=True, cwd=cwd,
                        timeout=10, env=merged)
     if p.returncode != rc:
-        raise AssertionError((args, p.returncode, p.stderr, p.stdout))
+        raise AssertionError((binary, args, p.returncode, p.stderr, p.stdout))
     return p
+
+
+def run(*args, cwd=ROOT, rc=0, env=None):
+    return run_bin(BIN, *args, cwd=cwd, rc=rc, env=env)
 
 
 def check_timestamp(value):
@@ -1029,6 +1036,200 @@ class Contracts(unittest.TestCase):
         viewer_package = (ROOT / "viewer/package.blood").read_text()
         self.assertEqual(re.findall(r'Dep\s*\{', viewer_package), [])
         self.assertRegex(viewer_package, r'caps:\s*\[\s*\]')
+
+    def test_empty_host_links_no_domain_package_and_serves_no_business_capability(self):
+        def deps(folder):
+            package = (ROOT / folder / "package.blood").read_text()
+            return re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', package)
+
+        self.assertEqual(deps("host"), ["sdk", "kernel", "manifest", "state_store"])
+        self.assertEqual(deps("state_store"), ["sdk", "kernel"])
+        self.assertEqual(deps("asset_host"), ["sdk", "kernel", "host", "assets"])
+        for domain in ("assets", "orders", "collector", "audit_store"):
+            self.assertNotIn(f'name: "{domain}"', (ROOT / "host/package.blood").read_text())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"SIP_HOST_STATE_DIR": str(Path(tmp) / "state")}
+            # Minimal host starts offline with no plugin files or services.
+            health = json.loads(run_bin(EMPTY, "health", cwd=tmp, env=env).stdout)
+            self.assertEqual(health["schema_version"], 1)
+            self.assertEqual(health["status"], "healthy")
+            self.assertTrue(health["ready"])
+            self.assertEqual(health["state"], "seeded")
+            self.assertEqual(health["providers"], [])
+            self.assertEqual(health["plugins"], [])
+            self.assertEqual(json.loads(run_bin(EMPTY, "list", "north", cwd=tmp, env=env).stdout), [])
+            refused = run_bin(EMPTY, "get", "north", "sip_assets_get", "A1",
+                              cwd=tmp, env=env, rc=1)
+            self.assertEqual(refused.stdout, "")
+            check_event(parse_stderr(refused), EVENTS["events"]["public_refusal"])
+            # Read-only startup does not create durable state.
+            self.assertFalse((Path(tmp) / "state").exists())
+            # The demo-only transition command and business registrations are absent.
+            self.assertEqual(len(run("transitions").stdout.splitlines()), 100)
+            absent = run_bin(EMPTY, "transitions", cwd=tmp, env=env, rc=2)
+            self.assertEqual(absent.stdout, "")
+            self.assertNotIn("transitions", absent.stderr)
+
+    def test_asset_only_composition_resolves_asset_and_rejects_orders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"SIP_HOST_STATE_DIR": str(Path(tmp) / "state")}
+            self.assertEqual(json.loads(run_bin(ASSETS, "list", "north", env=env).stdout),
+                             ["sip_assets_get"])
+            asset = json.loads(run_bin(ASSETS, "get", "north", "sip_assets_get", "A1",
+                                       env=env).stdout)
+            self.assertEqual(asset, {"id": "A1", "name": "North pump"})
+            south = json.loads(run_bin(ASSETS, "get", "south", "sip_assets_get", "A1",
+                                       env=env).stdout)
+            self.assertEqual(south, {"id": "A1", "name": "South fan"})
+            refused = run_bin(ASSETS, "get", "north", "sip_work_orders_get", "W1",
+                              env=env, rc=1)
+            self.assertEqual(refused.stdout, "")
+            check_event(parse_stderr(refused), EVENTS["events"]["public_refusal"])
+
+    def test_durable_lifecycle_restart_selection_grants_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            env = {"SIP_HOST_STATE_DIR": str(state_dir)}
+
+            def lifecycle(*args, rc=0):
+                p = run(*args, env=env, rc=rc)
+                return json.loads(p.stdout) if p.stdout.strip() else None
+
+            def listing(org="north", binary=BIN):
+                return json.loads(run_bin(binary, "list", org, env=env).stdout)
+
+            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+            self.assertEqual(json.loads(run("health", env=env).stdout)["status"], "healthy")
+
+            # Incompatible upgrade is rejected and leaves selections unchanged.
+            bad_upgrade = lifecycle("upgrade", "sip-work-orders", "9.9.9", rc=1)
+            self.assertEqual(bad_upgrade["ok"], False)
+            self.assertEqual(bad_upgrade["code"], "incompatible_version")
+            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+
+            # Durable tenant opt-out survives a fresh process.
+            reply = lifecycle("tenant-disable", "north", "sip-work-orders")
+            self.assertTrue(reply["ok"])
+            self.assertEqual(listing(), ["sip_assets_get"])
+            refused = run("get", "north", "sip_work_orders_get", "W1", env=env, rc=1)
+            self.assertEqual(refused.stdout, "")
+            check_event(parse_stderr(refused), EVENTS["events"]["public_refusal"])
+            health = json.loads(run("health", env=env).stdout)
+            self.assertEqual(health["state"], "loaded")
+            self.assertEqual(listing(), ["sip_assets_get"])
+
+            # Rollback restores the last compatible selection snapshot.
+            rollback = lifecycle("rollback")
+            self.assertTrue(rollback["ok"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+
+            # Grant revocation and restoration take effect across restarts.
+            self.assertTrue(lifecycle("revoke", "north", "work_order:read")["ok"])
+            self.assertEqual(listing(), ["sip_assets_get"])
+            run("get", "north", "sip_work_orders_get", "W1", env=env, rc=1)
+            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertTrue(lifecycle("grant", "north", "work_order:read")["ok"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+
+            # Installation-level disable/enable hides and restores without data loss.
+            self.assertTrue(lifecycle("disable", "sip-work-orders")["ok"])
+            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertTrue(lifecycle("enable", "sip-work-orders")["ok"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+
+            # Removing a dependency in use is refused with no state mutation.
+            in_use = lifecycle("remove", "sip-assets", "preserve", rc=1)
+            self.assertFalse(in_use["ok"])
+            self.assertEqual(in_use["code"], "dependency_in_use")
+            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+
+            # Removal requires an explicit data decision; preserved data is
+            # recorded and the capability disappears for all tenants.
+            self.assertEqual(lifecycle("remove", "sip-work-orders", rc=1)["code"],
+                             "data_decision_required")
+            removed = lifecycle("remove", "sip-work-orders", "preserve")
+            self.assertTrue(removed["ok"])
+            state = json.loads((state_dir / "host-state.json").read_text())
+            self.assertEqual(state["current"]["retired"],
+                             [{"id": "sip-work-orders", "version": "0.1.0",
+                               "data_preserved": True}])
+            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertEqual(listing("south"), ["sip_assets_get"])
+            run("get", "north", "sip_work_orders_get", "W1", env=env, rc=1)
+
+            # Reinstall requires enable + tenant selection before serving again.
+            self.assertTrue(lifecycle("install", "sip-work-orders")["ok"])
+            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertTrue(lifecycle("enable", "sip-work-orders")["ok"])
+            self.assertEqual(listing(), ["sip_assets_get"])
+            self.assertTrue(lifecycle("tenant-enable", "north", "sip-work-orders")["ok"])
+            self.assertEqual(listing(), ["sip_assets_get", "sip_work_orders_get"])
+            self.assertEqual(listing("south"), ["sip_assets_get"])
+
+            # An explicit purge records the data-removal decision.
+            self.assertTrue(lifecycle("remove", "sip-work-orders", "purge")["ok"])
+            state = json.loads((state_dir / "host-state.json").read_text())
+            self.assertEqual(state["current"]["retired"],
+                             [{"id": "sip-work-orders", "version": "0.1.0",
+                               "data_preserved": False}])
+
+        # A selection naming an unlinked handler fails closed rather than
+        # inventing a business capability from metadata.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir()
+            crafted = {
+                "schema_version": 1,
+                "current": {
+                    "schema_version": 1, "revision": 0, "retired": [],
+                    "installation": [{
+                        "id": "sip-assets", "version": "0.1.0", "enabled": True,
+                        "permissions": ["asset:read"],
+                        "capabilities": ["sip_assets_get"],
+                        "dependencies": [], "providers": [],
+                    }],
+                    "tenants": [{
+                        "organization": "north", "enabled": ["sip-assets"],
+                        "grants": ["asset:read"],
+                    }],
+                },
+                "previous": None,
+            }
+            (state_dir / "host-state.json").write_text(json.dumps(crafted))
+            env = {"SIP_HOST_STATE_DIR": str(state_dir)}
+            health = json.loads(run_bin(EMPTY, "health", env=env).stdout)
+            self.assertEqual(health["state"], "loaded")
+            self.assertEqual(health["status"], "degraded")
+            self.assertEqual(health["plugins"], [{
+                "id": "sip-assets", "installed": True, "enabled": True,
+                "ready": False, "code": "handler_missing",
+            }])
+            self.assertEqual(json.loads(run_bin(EMPTY, "list", "north", env=env).stdout), [])
+            run_bin(EMPTY, "get", "north", "sip_assets_get", "A1", env=env, rc=1)
+
+        # Corrupt durable state fails closed without being overwritten or
+        # silently replaced by composition defaults.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            env = {"SIP_HOST_STATE_DIR": str(state_dir)}
+            self.assertTrue(json.loads(run("tenant-disable", "north", "sip-work-orders",
+                                           env=env).stdout)["ok"])
+            path = state_dir / "host-state.json"
+            path.write_text("{broken")
+            broken = run("health", env=env, rc=1)
+            health = json.loads(broken.stdout)
+            self.assertEqual(health["status"], "unavailable")
+            self.assertFalse(health["ready"])
+            self.assertEqual(health["state"], "corrupt")
+            self.assertEqual(json.loads(run("list", "north", env=env).stdout), [])
+            refused = run("get", "north", "sip_assets_get", "A1", env=env, rc=1)
+            self.assertEqual(refused.stdout, "")
+            check_event(parse_stderr(refused), EVENTS["events"]["public_refusal"])
+            failed = json.loads(run("enable", "sip-work-orders", env=env, rc=1).stdout)
+            self.assertEqual(failed["ok"], False)
+            self.assertEqual(failed["code"], "state_corrupt")
+            self.assertEqual(path.read_text(), "{broken")
 
 
 if __name__ == "__main__":
