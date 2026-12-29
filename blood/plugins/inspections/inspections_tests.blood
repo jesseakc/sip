@@ -1,0 +1,815 @@
+namespace inspections
+
+// Native tests for the removable inspections service plugin: manifest and SDK
+// conformance, synthetic tenant fixtures, domain validation and transitions.
+
+priv fn repeated(unit: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(unit)
+    }
+    out
+}
+
+priv fn evidence() -> PhotoEvidence {
+    PhotoEvidence {
+        reference: "evidence://north/I1/bearing.jpg",
+        content_type: "image/jpeg",
+        size_bytes: 184320
+    }
+}
+
+priv fn all_kinds_template() -> ChecklistTemplate {
+    ChecklistTemplate {
+        id: "T1", name: "Test template", version: 1,
+        items: [
+            TemplateItem {
+                id: "TI1", key: "visual_leak", kind: .PassFail,
+                prompt: "Any visible fluid leak?", required: true,
+                min: .None, max: .None, unit: .None, max_length: .None
+            },
+            TemplateItem {
+                id: "TI2", key: "belt_tension", kind: .Numeric,
+                prompt: "Measure belt tension", required: true,
+                min: .Some(45.0), max: .Some(55.0), unit: .Some("PSI"),
+                max_length: .None
+            },
+            TemplateItem {
+                id: "TI3", key: "technician_note", kind: .Text,
+                prompt: "Record condition notes", required: true,
+                min: .None, max: .None, unit: .None, max_length: .Some(32)
+            },
+            TemplateItem {
+                id: "TI4", key: "bearing_photo", kind: .Photo,
+                prompt: "Attach bearing evidence reference", required: true,
+                min: .None, max: .None, unit: .None, max_length: .None
+            }
+        ],
+        created_at: "2026-02-01T00:00:00Z",
+        updated_at: "2026-02-02T00:00:00Z"
+    }
+}
+
+priv fn answer_base(id: str, key: str, result: Option<ItemOutcome>) -> ItemAnswer {
+    ItemAnswer {
+        id: id.clone(), key: key.clone(), result,
+        numeric_value: .None, text_value: .None, photo: .None, finding: .None
+    }
+}
+
+priv fn draft_record() -> InspectionRecord {
+    InspectionRecord {
+        id: "I1", template_id: "T1",
+        asset_id: .Some("A1"), work_order_id: .Some("W1"),
+        status: .Draft,
+        items: [],
+        completed_at: .None, rejection_reason: .None,
+        created_at: "2026-02-01T00:00:00Z",
+        updated_at: "2026-02-01T00:00:00Z"
+    }
+}
+
+priv fn valid_completed_record() -> InspectionRecord {
+    let numeric = answer_base("TI2", "belt_tension", .Some(.Pass))
+    numeric.numeric_value = .Some(50.0)
+    let text = answer_base("TI3", "technician_note", .Some(.Pass))
+    text.text_value = .Some("All clear")
+    let photo = answer_base("TI4", "bearing_photo", .Some(.Pass))
+    photo.photo = .Some(evidence())
+    InspectionRecord {
+        id: "I1", template_id: "T1",
+        asset_id: .Some("A1"), work_order_id: .Some("W1"),
+        status: .Completed,
+        items: [
+            answer_base("TI1", "visual_leak", .Some(.Pass)),
+            numeric, text, photo
+        ],
+        completed_at: .Some("2026-02-01T01:00:00Z"),
+        rejection_reason: .None,
+        created_at: "2026-02-01T00:00:00Z",
+        updated_at: "2026-02-01T01:00:00Z"
+    }
+}
+
+priv fn in_progress_answered_record() -> InspectionRecord {
+    let record = valid_completed_record()
+    record.status = .InProgress
+    record.completed_at = .None
+    record.updated_at = "2026-02-01T00:30:00Z"
+    record
+}
+
+priv fn remove_answer(record: InspectionRecord, id: str) -> InspectionRecord {
+    let next = record.clone()
+    let kept: Vec<ItemAnswer> = []
+    for item in record.items {
+        if item.id != id { kept.push(item.clone()) }
+    }
+    next.items = kept
+    next
+}
+
+priv fn expect_ok(result: Result<(), InspectionError>) {
+    match result {
+        .Ok(_) => {}
+        .Err(error) => {
+            assert false
+            assert error == .InvalidIdentifier
+        }
+    }
+}
+
+priv fn expect_err(result: Result<(), InspectionError>, expected: InspectionError) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn unwrap_text(result: Result<str, InspectionError>) -> str {
+    match result {
+        .Ok(text) => text.clone(),
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn expect_text_err(result: Result<str, InspectionError>, expected: InspectionError) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+priv fn expect_transition_err(
+    result: Result<InspectionRecord, InspectionError>,
+    expected: InspectionError
+) {
+    match result {
+        .Ok(_) => assert false,
+        .Err(error) => assert error == expected
+    }
+}
+
+test "binding descriptor matches manifest and SDK conformance passes" {
+    let b = binding()
+    assert b.expected.id == "sip-inspections"
+    assert b.expected.version == "0.1.0"
+    assert b.expected.sip_version == "0.1.0"
+    assert b.expected.plugin_type == "functional"
+    assert !b.expected.enabled_by_default
+    assert b.expected.permissions == ["inspection:read"]
+    assert b.expected.capabilities == ["sip_inspections_get"]
+    assert b.expected.dependencies.is_empty()
+    assert sdk.plugin_descriptor_valid(b.expected)
+    let report = sdk.check_conformance(b)
+    assert report.failed.is_empty()
+    assert report.passed.len() == 12
+    assert report.passed.contains("descriptor")
+    assert report.passed.contains("telemetry_interface")
+    assert report.passed.contains("errors")
+    assert report.passed.contains("audit")
+}
+
+test "synthetic north and south fixtures isolate tenants and serialize deterministically" {
+    let lookup = binding().lookup
+    let .Some(north_inspection) = lookup("north", "I1") else {
+        assert false
+        return
+    }
+    let .Some(north_inspection_again) = lookup("north", "I1") else {
+        assert false
+        return
+    }
+    let .Some(south_inspection) = lookup("south", "I1") else {
+        assert false
+        return
+    }
+    let .Some(north_template) = lookup("north", "T1") else {
+        assert false
+        return
+    }
+    let .Some(south_template) = lookup("south", "T1") else {
+        assert false
+        return
+    }
+    assert north_inspection == north_inspection_again
+    assert north_inspection != south_inspection
+    assert north_template != south_template
+    assert north_template.contains("\"id\":\"T1\"")
+    assert north_template.contains("\"name\":\"North pump inspection\"")
+    assert north_template.contains("\"kind\":\"PASS_FAIL\"")
+    assert north_template.contains("\"kind\":\"NUMERIC\"")
+    assert north_template.contains("\"kind\":\"TEXT\"")
+    assert north_template.contains("\"kind\":\"PHOTO\"")
+    assert north_inspection.contains("\"id\":\"I1\"")
+    assert north_inspection.contains("\"template_id\":\"T1\"")
+    assert north_inspection.contains("\"asset_id\":\"A1\"")
+    assert north_inspection.contains("\"work_order_id\":\"W1\"")
+    assert north_inspection.contains("\"status\":\"COMPLETED\"")
+    assert north_inspection.contains("\"completed_at\":\"2026-01-03T12:30:00Z\"")
+    assert north_inspection.contains("\"created_at\":\"2026-01-03T12:00:00Z\"")
+    assert north_inspection.contains("\"updated_at\":\"2026-01-03T12:30:00Z\"")
+    assert north_inspection.contains("\"failed_count\":1")
+    assert north_inspection.contains("\"completion\":\"COMPLETED_WITH_FAILURES\"")
+    assert !north_inspection.contains("base64")
+    assert !north_inspection.contains("data:image")
+    assert south_inspection.contains("\"status\":\"IN_PROGRESS\"")
+    assert south_inspection.contains("\"completed_at\":null")
+    assert lookup("north", "I9").is_none()
+    assert lookup("north", "T9").is_none()
+    assert lookup("east", "I1").is_none()
+    assert lookup("east", "T1").is_none()
+    assert lookup("", "I1").is_none()
+
+    let .Some(nt) = fixture_template("north") else {
+        assert false
+        return
+    }
+    let .Some(nr) = fixture_inspection("north") else {
+        assert false
+        return
+    }
+    let .Some(st) = fixture_template("south") else {
+        assert false
+        return
+    }
+    let .Some(sr) = fixture_inspection("south") else {
+        assert false
+        return
+    }
+    expect_ok(validate_template(nt))
+    expect_ok(validate_result(nt, nr))
+    expect_ok(validate_template(st))
+    expect_ok(validate_result(st, sr))
+    assert tenant_visible("north", "north")
+    assert !tenant_visible("north", "south")
+    assert !tenant_visible("", "north")
+    assert fixture_template("east").is_none()
+    assert fixture_inspection("east").is_none()
+    assert failed_item_count(nr) == 1
+    assert completion_outcome(nr) == "COMPLETED_WITH_FAILURES"
+    assert completion_outcome(sr) == "IN_PROGRESS"
+    assert unwrap_text(serialize_template(nt)) == north_template
+    assert unwrap_text(serialize_inspection(nt, nr)) == north_inspection
+}
+
+test "checklist template validates all item kinds and rejects invalid definitions" {
+    expect_ok(validate_template(all_kinds_template()))
+
+    let duplicate_id = all_kinds_template()
+    duplicate_id.items[1].id = "TI1"
+    expect_err(validate_template(duplicate_id), .DuplicateItemId)
+
+    let duplicate_key = all_kinds_template()
+    duplicate_key.items[1].key = "visual_leak"
+    expect_err(validate_template(duplicate_key), .DuplicateItemKey)
+
+    let empty = all_kinds_template()
+    let no_items: Vec<TemplateItem> = []
+    empty.items = no_items
+    expect_err(validate_template(empty), .InvalidItemCount)
+
+    let many = all_kinds_template()
+    for _ in 0..MAX_ITEMS {
+        many.items.push(all_kinds_template().items[0].clone())
+    }
+    expect_err(validate_template(many), .InvalidItemCount)
+
+    let no_min = all_kinds_template()
+    no_min.items[1].min = .None
+    expect_err(validate_template(no_min), .InvalidNumericBounds)
+
+    let inverted = all_kinds_template()
+    inverted.items[1].min = .Some(60.0)
+    expect_err(validate_template(inverted), .InvalidNumericBounds)
+
+    let no_unit = all_kinds_template()
+    no_unit.items[1].unit = .None
+    expect_err(validate_template(no_unit), .InvalidNumericUnit)
+
+    let numeric_text = all_kinds_template()
+    numeric_text.items[1].max_length = .Some(10)
+    expect_err(validate_template(numeric_text), .UnsupportedField)
+
+    let text_extra = all_kinds_template()
+    text_extra.items[2].min = .Some(1.0)
+    expect_err(validate_template(text_extra), .UnsupportedField)
+
+    let zero_text = all_kinds_template()
+    zero_text.items[2].max_length = .Some(0)
+    expect_err(validate_template(zero_text), .InvalidTextLength)
+
+    let huge_text = all_kinds_template()
+    huge_text.items[2].max_length = .Some(MAX_TEXT_LEN + 1)
+    expect_err(validate_template(huge_text), .InvalidTextLength)
+
+    let passfail_extra = all_kinds_template()
+    passfail_extra.items[0].min = .Some(1.0)
+    expect_err(validate_template(passfail_extra), .UnsupportedField)
+
+    let photo_extra = all_kinds_template()
+    photo_extra.items[3].unit = .Some("ea")
+    expect_err(validate_template(photo_extra), .UnsupportedField)
+
+    let bad_id = all_kinds_template()
+    bad_id.items[0].id = "bad id"
+    expect_err(validate_template(bad_id), .InvalidIdentifier)
+
+    let bad_key = all_kinds_template()
+    bad_key.items[0].key = "bad/key"
+    expect_err(validate_template(bad_key), .InvalidIdentifier)
+
+    let bad_prompt = all_kinds_template()
+    bad_prompt.items[0].prompt = "   "
+    expect_err(validate_template(bad_prompt), .InvalidPrompt)
+
+    let huge_prompt = all_kinds_template()
+    huge_prompt.items[0].prompt = repeated("p", MAX_PROMPT_LEN + 1)
+    expect_err(validate_template(huge_prompt), .InvalidPrompt)
+
+    let bad_name = all_kinds_template()
+    bad_name.name = repeated("n", MAX_NAME_LEN + 1)
+    expect_err(validate_template(bad_name), .InvalidName)
+
+    let bad_version = all_kinds_template()
+    bad_version.version = 0
+    expect_err(validate_template(bad_version), .InvalidVersion)
+
+    let bad_time = all_kinds_template()
+    bad_time.created_at = "not-a-time"
+    expect_err(validate_template(bad_time), .InvalidTimestamp)
+
+    let inverted_time = all_kinds_template()
+    inverted_time.updated_at = "2026-01-31T00:00:00Z"
+    expect_err(validate_template(inverted_time), .InvalidTimestamp)
+}
+
+test "inspection result validates answers and rejects invalid payloads" {
+    let template = all_kinds_template()
+    let base = valid_completed_record()
+    expect_ok(validate_result(template, base))
+
+    let mismatch = valid_completed_record()
+    mismatch.template_id = "T9"
+    expect_err(validate_result(template, mismatch), .TemplateMismatch)
+
+    let bad_id = valid_completed_record()
+    bad_id.id = "bad id"
+    expect_err(validate_result(template, bad_id), .InvalidIdentifier)
+
+    let no_subject = valid_completed_record()
+    no_subject.asset_id = .None
+    no_subject.work_order_id = .None
+    expect_err(validate_result(template, no_subject), .MissingSubject)
+
+    let bad_subject = valid_completed_record()
+    bad_subject.work_order_id = .Some("bad id")
+    expect_err(validate_result(template, bad_subject), .InvalidSubject)
+
+    let bad_time = valid_completed_record()
+    bad_time.completed_at = .Some("not-a-time")
+    expect_err(validate_result(template, bad_time), .InvalidTimestamp)
+
+    let early_completed = valid_completed_record()
+    early_completed.completed_at = .Some("2026-01-31T00:00:00Z")
+    expect_err(validate_result(template, early_completed), .InvalidTimestamp)
+
+    let missing_completed = valid_completed_record()
+    missing_completed.completed_at = .None
+    expect_err(validate_result(template, missing_completed), .CompletedAtMismatch)
+
+    let progress_with_completion = in_progress_answered_record()
+    progress_with_completion.completed_at = .Some("2026-02-01T00:30:00Z")
+    expect_err(
+        validate_result(template, progress_with_completion),
+        .CompletedAtMismatch
+    )
+
+    let missing_required = remove_answer(valid_completed_record(), "TI4")
+    expect_err(validate_result(template, missing_required), .RequiredUnanswered)
+
+    let required_na = valid_completed_record()
+    required_na.items[0].result = .Some(.NotApplicable)
+    expect_err(validate_result(template, required_na), .RequiredNotApplicable)
+
+    let passfail_value = valid_completed_record()
+    passfail_value.items[0].numeric_value = .Some(1.0)
+    expect_err(validate_result(template, passfail_value), .UnexpectedAnswerValue)
+
+    let numeric_text = valid_completed_record()
+    numeric_text.items[1].text_value = .Some("text")
+    expect_err(validate_result(template, numeric_text), .UnexpectedAnswerValue)
+
+    let numeric_missing = valid_completed_record()
+    numeric_missing.items[1].numeric_value = .None
+    expect_err(validate_result(template, numeric_missing), .InvalidNumericValue)
+
+    let numeric_high = valid_completed_record()
+    numeric_high.items[1].numeric_value = .Some(55.1)
+    expect_err(validate_result(template, numeric_high), .OutOfRange)
+
+    let numeric_low = valid_completed_record()
+    numeric_low.items[1].numeric_value = .Some(44.9)
+    expect_err(validate_result(template, numeric_low), .OutOfRange)
+
+    let boundary_low = valid_completed_record()
+    boundary_low.items[1].numeric_value = .Some(45.0)
+    expect_ok(validate_result(template, boundary_low))
+
+    let boundary_high = valid_completed_record()
+    boundary_high.items[1].numeric_value = .Some(55.0)
+    expect_ok(validate_result(template, boundary_high))
+
+    let text_missing = valid_completed_record()
+    text_missing.items[2].text_value = .None
+    expect_err(validate_result(template, text_missing), .InvalidTextValue)
+
+    let text_empty = valid_completed_record()
+    text_empty.items[2].text_value = .Some("   ")
+    expect_err(validate_result(template, text_empty), .InvalidTextValue)
+
+    let text_long = valid_completed_record()
+    text_long.items[2].text_value = .Some(repeated("t", 33))
+    expect_err(validate_result(template, text_long), .InvalidTextValue)
+
+    let text_extra = valid_completed_record()
+    text_extra.items[2].numeric_value = .Some(1.0)
+    expect_err(validate_result(template, text_extra), .UnexpectedAnswerValue)
+
+    let photo_missing = valid_completed_record()
+    photo_missing.items[3].photo = .None
+    expect_err(validate_result(template, photo_missing), .InvalidPhotoEvidence)
+
+    let photo_raw = valid_completed_record()
+    photo_raw.items[3].photo = .Some(PhotoEvidence {
+        reference: "data:image/png;base64,AAAA",
+        content_type: "image/png", size_bytes: 128
+    })
+    expect_err(validate_result(template, photo_raw), .RawPhotoBytes)
+
+    let photo_type = valid_completed_record()
+    photo_type.items[3].photo = .Some(PhotoEvidence {
+        reference: "evidence://north/I1/bearing.bin",
+        content_type: "application/octet-stream", size_bytes: 128
+    })
+    expect_err(validate_result(template, photo_type), .InvalidPhotoEvidence)
+
+    let photo_zero = valid_completed_record()
+    photo_zero.items[3].photo = .Some(PhotoEvidence {
+        reference: "evidence://north/I1/bearing.jpg",
+        content_type: "image/jpeg", size_bytes: 0
+    })
+    expect_err(validate_result(template, photo_zero), .InvalidPhotoEvidence)
+
+    let photo_extra = valid_completed_record()
+    photo_extra.items[3].text_value = .Some("link")
+    expect_err(validate_result(template, photo_extra), .UnexpectedAnswerValue)
+
+    let unknown = valid_completed_record()
+    unknown.items[0].id = "TI9"
+    unknown.items[0].key = "missing"
+    expect_err(validate_result(template, unknown), .UnknownItem)
+
+    let key_mismatch = valid_completed_record()
+    key_mismatch.items[0].key = "wrong_key"
+    expect_err(validate_result(template, key_mismatch), .KeyMismatch)
+
+    let duplicate_id = valid_completed_record()
+    duplicate_id.items[1].id = "TI1"
+    expect_err(validate_result(template, duplicate_id), .DuplicateItemId)
+
+    let duplicate_key = valid_completed_record()
+    duplicate_key.items[1].key = "visual_leak"
+    expect_err(validate_result(template, duplicate_key), .DuplicateItemKey)
+
+    let extra_answer = valid_completed_record()
+    extra_answer.items.push(answer_base("TI5", "extra", .Some(.Pass)))
+    expect_err(validate_result(template, extra_answer), .InvalidItemCount)
+
+    let unanswered = valid_completed_record()
+    unanswered.items[0].result = .None
+    expect_err(validate_result(template, unanswered), .RequiredUnanswered)
+
+    let junk_unanswered = valid_completed_record()
+    junk_unanswered.items[0].result = .None
+    junk_unanswered.items[0].numeric_value = .Some(5.0)
+    expect_err(
+        validate_result(template, junk_unanswered),
+        .UnexpectedAnswerValue
+    )
+
+    let optional_template = all_kinds_template()
+    optional_template.items[1].required = false
+    let optional_omitted = remove_answer(valid_completed_record(), "TI2")
+    expect_ok(validate_result(optional_template, optional_omitted))
+    let optional_na = valid_completed_record()
+    optional_na.items[1].result = .Some(.NotApplicable)
+    optional_na.items[1].numeric_value = .None
+    expect_ok(validate_result(optional_template, optional_na))
+}
+
+test "fail answers require bounded findings while completion preserves failures" {
+    let template = all_kinds_template()
+    let missing = valid_completed_record()
+    missing.items[0].result = .Some(.Fail)
+    expect_err(validate_result(template, missing), .FindingRequired)
+
+    let blank = valid_completed_record()
+    blank.items[0].result = .Some(.Fail)
+    blank.items[0].finding = .Some("   ")
+    expect_err(validate_result(template, blank), .InvalidFinding)
+
+    let long = valid_completed_record()
+    long.items[0].result = .Some(.Fail)
+    long.items[0].finding = .Some(repeated("f", MAX_FINDING_LEN + 1))
+    expect_err(validate_result(template, long), .InvalidFinding)
+
+    let bounded = valid_completed_record()
+    bounded.items[0].result = .Some(.Fail)
+    bounded.items[0].finding = .Some(repeated("f", MAX_FINDING_LEN))
+    expect_ok(validate_result(template, bounded))
+
+    let failed = valid_completed_record()
+    failed.items[0].result = .Some(.Fail)
+    failed.items[0].finding = .Some("Cracked housing seam")
+    expect_ok(validate_result(template, failed))
+    assert failed_item_count(failed) == 1
+    assert completion_outcome(failed) == "COMPLETED_WITH_FAILURES"
+
+    let passed = valid_completed_record()
+    expect_ok(validate_result(template, passed))
+    assert failed_item_count(passed) == 0
+    assert completion_outcome(passed) == "COMPLETED_PASS"
+
+    let numeric_fail = valid_completed_record()
+    numeric_fail.items[1].result = .Some(.Fail)
+    numeric_fail.items[1].numeric_value = .Some(30.0)
+    numeric_fail.items[1].finding = .Some("Below 45 PSI specification")
+    expect_ok(validate_result(template, numeric_fail))
+    assert failed_item_count(numeric_fail) == 1
+
+    let numeric_fail_no_value = valid_completed_record()
+    numeric_fail_no_value.items[1].result = .Some(.Fail)
+    numeric_fail_no_value.items[1].numeric_value = .None
+    numeric_fail_no_value.items[1].finding = .Some("Below specification")
+    expect_err(
+        validate_result(template, numeric_fail_no_value),
+        .InvalidNumericValue
+    )
+}
+
+test "transition rules enforce the state machine and completion requirements" {
+    let statuses: Vec<InspectionStatus> = [
+        .Draft, .InProgress, .Completed, .Rejected, .Cancelled
+    ]
+    for current in statuses {
+        for next in statuses {
+            let expected = (current == .Draft &&
+                (next == .InProgress || next == .Cancelled)) ||
+                (current == .InProgress &&
+                (next == .Completed || next == .Rejected || next == .Cancelled))
+            assert can_transition(current, next) == expected
+        }
+    }
+
+    let template = all_kinds_template()
+    let draft = draft_record()
+    expect_transition_err(
+        transition(template, draft, .Completed, "2026-02-01T01:00:00Z", .None),
+        .InvalidTransition
+    )
+    expect_transition_err(
+        transition(template, draft, .InProgress, "not-a-time", .None),
+        .InvalidTimestamp
+    )
+
+    let .Ok(progress) = transition(
+        template, draft, .InProgress, "2026-02-01T00:10:00Z", .None
+    ) else {
+        assert false
+        return
+    }
+    assert progress.status == .InProgress
+    assert progress.completed_at.is_none()
+    assert draft.status == .Draft
+    assert draft.items.is_empty()
+
+    expect_transition_err(
+        transition(template, progress, .Completed, "2026-02-01T01:00:00Z", .None),
+        .RequiredUnanswered
+    )
+    expect_transition_err(
+        transition(template, progress, .Rejected, "2026-02-01T00:40:00Z", .None),
+        .RejectionReasonRequired
+    )
+    expect_transition_err(
+        transition(
+            template, progress, .Rejected, "2026-02-01T00:40:00Z", .Some("   ")
+        ),
+        .InvalidRejectionReason
+    )
+    let .Ok(rejected) = transition(
+        template, progress, .Rejected, "2026-02-01T00:40:00Z",
+        .Some("Synthetic scope change")
+    ) else {
+        assert false
+        return
+    }
+    assert rejected.status == .Rejected
+    assert rejected.completed_at.is_none()
+    assert rejected.rejection_reason.is_some()
+    assert rejected.updated_at == "2026-02-01T00:40:00Z"
+    expect_transition_err(
+        transition(
+            template, rejected, .InProgress, "2026-02-01T00:50:00Z", .None
+        ),
+        .InvalidTransition
+    )
+
+    let .Ok(cancelled_draft) = transition(
+        template, draft, .Cancelled, "2026-02-01T00:05:00Z", .None
+    ) else {
+        assert false
+        return
+    }
+    assert cancelled_draft.status == .Cancelled
+    assert cancelled_draft.completed_at.is_none()
+    let .Ok(cancelled_progress) = transition(
+        template, progress, .Cancelled, "2026-02-01T00:45:00Z",
+        .Some("Ignored on cancellation")
+    ) else {
+        assert false
+        return
+    }
+    assert cancelled_progress.status == .Cancelled
+    assert cancelled_progress.rejection_reason.is_none()
+    expect_transition_err(
+        transition(
+            template, cancelled_draft, .InProgress, "2026-02-01T00:20:00Z", .None
+        ),
+        .InvalidTransition
+    )
+
+    let answered = in_progress_answered_record()
+    let .Ok(completed) = transition(
+        template, answered, .Completed, "2026-02-01T01:00:00Z", .None
+    ) else {
+        assert false
+        return
+    }
+    assert completed.status == .Completed
+    assert completed.completed_at.is_some()
+    assert completed.rejection_reason.is_none()
+    assert completed.updated_at == "2026-02-01T01:00:00Z"
+    assert failed_item_count(completed) == 0
+    assert completion_outcome(completed) == "COMPLETED_PASS"
+    expect_transition_err(
+        transition(
+            template, completed, .Rejected, "2026-02-01T01:10:00Z",
+            .Some("Too late")
+        ),
+        .InvalidTransition
+    )
+
+    let failed = in_progress_answered_record()
+    failed.items[0].result = .Some(.Fail)
+    failed.items[0].finding = .Some("Seal leak observed")
+    let .Ok(completed_fail) = transition(
+        template, failed, .Completed, "2026-02-01T01:00:00Z", .None
+    ) else {
+        assert false
+        return
+    }
+    assert failed_item_count(completed_fail) == 1
+    assert completion_outcome(completed_fail) == "COMPLETED_WITH_FAILURES"
+
+    let bad_fail = in_progress_answered_record()
+    bad_fail.items[0].result = .Some(.Fail)
+    expect_transition_err(
+        transition(template, bad_fail, .Completed, "2026-02-01T01:00:00Z", .None),
+        .FindingRequired
+    )
+}
+
+test "validation and serialization are deterministic and bounded" {
+    assert identifier_valid(repeated("a", MAX_ID_LEN))
+    assert !identifier_valid(repeated("a", MAX_ID_LEN + 1))
+    assert !identifier_valid("bad id")
+    assert timestamp_valid("2026-02-01T00:00:00Z")
+    assert !timestamp_valid("2026-02-01 00:00:00")
+    assert !timestamp_valid("2026-02-01T00:00:00+01:00")
+    assert tenant_visible("north", "north")
+    assert !tenant_visible("north", "south")
+    assert !tenant_visible("north", "")
+
+    let template = all_kinds_template()
+    let prompt_item = all_kinds_template()
+    prompt_item.items[0].prompt = repeated("p", MAX_PROMPT_LEN)
+    expect_ok(validate_template(prompt_item))
+    let long_prompt = all_kinds_template()
+    long_prompt.items[0].prompt = repeated("p", MAX_PROMPT_LEN + 1)
+    expect_err(validate_template(long_prompt), .InvalidPrompt)
+
+    let unit_item = all_kinds_template()
+    unit_item.items[1].unit = .Some(repeated("u", MAX_UNIT_LEN))
+    expect_ok(validate_template(unit_item))
+    let long_unit = all_kinds_template()
+    long_unit.items[1].unit = .Some(repeated("u", MAX_UNIT_LEN + 1))
+    expect_err(validate_template(long_unit), .InvalidNumericUnit)
+
+    let max_text = all_kinds_template()
+    max_text.items[2].max_length = .Some(MAX_TEXT_LEN)
+    expect_ok(validate_template(max_text))
+    let too_much_text = all_kinds_template()
+    too_much_text.items[2].max_length = .Some(MAX_TEXT_LEN + 1)
+    expect_err(validate_template(too_much_text), .InvalidTextLength)
+
+    expect_ok(validate_photo(evidence()))
+    expect_ok(validate_photo(PhotoEvidence {
+        reference: "evidence://${repeated("r", MAX_PHOTO_REF_LEN - 11)}",
+        content_type: "image/webp", size_bytes: MAX_PHOTO_BYTES
+    }))
+    expect_err(
+        validate_photo(PhotoEvidence {
+            reference: "evidence://${repeated("r", MAX_PHOTO_REF_LEN - 10)}",
+            content_type: "image/webp", size_bytes: 1
+        }),
+        .InvalidPhotoEvidence
+    )
+    expect_err(
+        validate_photo(PhotoEvidence {
+            reference: "https://example.invalid/photo.jpg",
+            content_type: "image/jpeg", size_bytes: 10
+        }),
+        .InvalidPhotoEvidence
+    )
+    expect_err(
+        validate_photo(PhotoEvidence {
+            reference: "evidence://north/I1/photo one.jpg",
+            content_type: "image/jpeg", size_bytes: 10
+        }),
+        .InvalidPhotoEvidence
+    )
+    expect_err(
+        validate_photo(PhotoEvidence {
+            reference: "data:image/jpeg;base64,AAAA",
+            content_type: "image/jpeg", size_bytes: 10
+        }),
+        .RawPhotoBytes
+    )
+    expect_err(
+        validate_photo(PhotoEvidence {
+            reference: "evidence://north/I1/base64-photo.jpg",
+            content_type: "image/jpeg", size_bytes: 10
+        }),
+        .RawPhotoBytes
+    )
+    expect_err(
+        validate_photo(PhotoEvidence {
+            reference: "evidence://north/I1/photo.jpg",
+            content_type: "image/jpeg", size_bytes: MAX_PHOTO_BYTES + 1
+        }),
+        .InvalidPhotoEvidence
+    )
+
+    let t1 = unwrap_text(serialize_template(template))
+    let t2 = unwrap_text(serialize_template(template))
+    assert t1 == t2
+    assert t1.starts_with(
+        "{\"data\":{\"id\":\"T1\",\"name\":\"Test template\",\"version\":1,\"items\":["
+    )
+    assert t1.contains("\"kind\":\"PASS_FAIL\"")
+    assert t1.contains("\"kind\":\"NUMERIC\"")
+    assert t1.contains("\"kind\":\"TEXT\"")
+    assert t1.contains("\"kind\":\"PHOTO\"")
+
+    let record = valid_completed_record()
+    let r1 = unwrap_text(serialize_inspection(template, record))
+    let r2 = unwrap_text(serialize_inspection(template, record))
+    assert r1 == r2
+    assert r1.contains("\"id\":\"I1\"")
+    assert r1.contains("\"template_id\":\"T1\"")
+    assert r1.contains("\"asset_id\":\"A1\"")
+    assert r1.contains("\"work_order_id\":\"W1\"")
+    assert r1.contains("\"status\":\"COMPLETED\"")
+    assert r1.contains("\"items\":[")
+    assert r1.contains("\"completed_at\":\"2026-02-01T01:00:00Z\"")
+    assert r1.contains("\"created_at\":\"2026-02-01T00:00:00Z\"")
+    assert r1.contains("\"updated_at\":\"2026-02-01T01:00:00Z\"")
+    assert r1.contains("\"result\":\"PASS\"")
+    assert r1.contains("\"reference\":\"evidence://north/I1/bearing.jpg\"")
+    assert !r1.contains("base64")
+    assert !r1.contains("data:image")
+
+    let invalid_record = valid_completed_record()
+    invalid_record.items[0].result = .Some(.Fail)
+    expect_text_err(
+        serialize_inspection(template, invalid_record), .FindingRequired
+    )
+    let invalid_template = all_kinds_template()
+    invalid_template.items[0].prompt = ""
+    expect_text_err(serialize_template(invalid_template), .InvalidPrompt)
+}
